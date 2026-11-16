@@ -54,8 +54,6 @@ indicator, and a session waiting on a permission request still counts as running
   always sets it. `queue` runs after the current reply, inside the same execution. `steer` joins
   the running execution at the next step boundary together with every other pending steer item,
   possibly answered in one reply. On an idle session either starts an execution.
-- Idle steer is refused (`E_PRECONDITION`) after a check of the active list, which can race an
-  execution that is just starting.
 - A message is `pending` while in the session's inbox and `running` once delivered. A lookup reads
   the inbox before history, so a message moving from one to the other is not missed.
 - Queue items pending at a user interrupt stay dormant until another execution runs; after a

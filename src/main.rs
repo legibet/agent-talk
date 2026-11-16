@@ -150,8 +150,8 @@ enum Cmd {
         handle: String,
         /// The message.
         text: String,
-        /// Deliver into the running turn instead of after it; refused when the session is
-        /// idle.
+        /// Deliver the message into the running turn instead of after the current reply. When
+        /// the session is idle, the message starts a new turn, as a plain send does
         #[arg(long)]
         steer: bool,
         #[command(flatten)]

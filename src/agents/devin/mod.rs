@@ -626,12 +626,6 @@ impl Agent for Devin<'_> {
 
     async fn send(&self, id: &str, req: &SendRequest<'_>, wait: Wait) -> Result<Outcome> {
         let h = handle(id);
-        if req.steer {
-            return Err(Error::new(
-                ErrorCode::NoSteer,
-                "Devin joins a prompt into a running turn only on the connection that runs it, and its session lock keeps every other process out; send without --steer",
-            ));
-        }
         let row = self.session_row(&self.db()?, id)?;
         if !Path::new(&row.cwd).is_dir() {
             return Err(Error::new(

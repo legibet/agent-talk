@@ -50,8 +50,9 @@ an own run lives, else `unknown`.
 - **Turn id.** The id of the user message's entry. pi appends the entry before it writes the user
   `message_end` event, so the receipt is accepted at that event and the entry found by its
   `message.timestamp` and text.
-- **No queue, no steer.** A send while an own run lives is `E_LOCKED`. `--steer` is `E_NO_STEER`:
-  pi takes messages into a running turn only on that process's stdin, which agent-talk closed.
+- **No queue, no steer.** A send while an own run lives is `E_LOCKED`, with or without
+  `--steer`, because pi takes messages into a running turn only on that process's stdin, which
+  agent-talk closed.
 - **Own turns** end at `agent_settled`, not at an assistant message without tool calls, since an
   extension can continue a run after one. The status comes from the newest assistant message's
   `stopReason`. While the process lives, `wait` reads only its run log, because the file may hold

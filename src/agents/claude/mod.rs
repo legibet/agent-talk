@@ -686,12 +686,6 @@ impl Agent for Claude<'_> {
     async fn send(&self, id: &str, req: &SendRequest<'_>, wait: Wait) -> Result<Outcome> {
         let deadline = wait.deadline();
         check_id(id)?;
-        if req.steer {
-            return Err(Error::new(
-                ErrorCode::NoSteer,
-                "Claude sessions cannot be steered (agent-talk keeps no long-lived claude process); send without --steer",
-            ));
-        }
         let h = handle(id);
         let path = self.require_transcript(id)?;
         let _lock = lock(&h, SECOND_WRITER)?;

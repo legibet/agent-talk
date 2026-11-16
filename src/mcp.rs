@@ -136,7 +136,7 @@ struct SendParams {
     handle: String,
     /// The message.
     text: String,
-    /// Add the message to the running turn. Defaults to false. Supported on Codex, OpenCode and Grok through a live leader. Refused when the session is idle.
+    /// Add the message to the running turn instead of queuing it after the current reply. The agent reads it at its next step, and wait=true then returns when that turn ends. On an idle session the message starts a turn like any send. Codex, OpenCode and Grok through a live leader support this. Other agents refuse a send while a turn runs. Defaults to false.
     steer: Option<bool>,
     /// Switch the session to this model ID (from `models`) from this message on. Only on sessions created by agent-talk.
     model: Option<String>,
@@ -379,7 +379,7 @@ impl Server {
         title = "Send message",
         output_schema = schema_for_type::<Outcome>(),
         annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false),
-        description = "Continue an existing session by sending a message. On Codex, OpenCode and Grok through a live leader, a message sent during a turn is queued by default. model, effort and full_access change the session's settings first; they work only on sessions created by agent-talk and not with steer. Returns a receipt. With wait=true, waits for the turn to end and includes its result, with the reply in turn.final_text. With wait=false, returns once the agent accepts the message; wait with the receipt returns the result. One OpenCode reply can cover several queued messages. Use read to see them in the conversation."
+        description = "Continue an existing session by sending a message. By default, a message sent while the session is running a turn waits until the current reply ends. With steer, the message goes into the running turn instead. model, effort and full_access change the session's settings first; they work only on sessions created by agent-talk and not with steer. Returns a receipt. With wait=true, waits for the turn to end and includes its result, with the reply in turn.final_text. With wait=false, returns once the agent accepts the message; wait with the receipt returns the result. One OpenCode reply can cover several queued messages. Use read to see them in the conversation."
     )]
     async fn send(
         &self,

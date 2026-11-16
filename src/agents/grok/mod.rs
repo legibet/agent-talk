@@ -119,7 +119,8 @@ async fn configure(conn: &Conn, id: &str, settings: &Settings) -> Result<Option<
 struct Listed {
     session_id: String,
     resident: bool,
-    /// `working`, `idle`, `dormant`; `unknown` when the row names none.
+    /// `working`, `needs_input` (a permission request waits), `idle`, `dormant`; `unknown`
+    /// when the row names none.
     activity: String,
 }
 
@@ -174,8 +175,8 @@ struct Leader {
 /// How this command reaches a session (docs/agents/grok.md#interface).
 enum Route {
     /// Through the live leader, which holds the session; clients of one leader do not
-    /// exclude each other.
-    Leader(Leader),
+    /// exclude each other. `running`: a turn of the session runs there, which a steer joins.
+    Leader { leader: Leader, running: bool },
     /// A `--no-leader` child that holds the session while the command runs, under
     /// agent-talk's lock.
     Direct { _lock: File },
@@ -360,21 +361,25 @@ impl<'a> Grok<'a> {
         Ok(())
     }
 
-    /// How a queued send reaches the session, and the connection: through the leader
-    /// only when the leader lists the session resident (a listed but dormant session may
-    /// be held in process by a TUI); otherwise directly, under agent-talk's lock and only
-    /// while no other process holds the session.
+    /// How a send reaches the session, and the connection: through the leader only when
+    /// the leader lists the session resident (a listed but dormant session may be held in
+    /// process by a TUI); otherwise directly, under agent-talk's lock and only while no
+    /// other process holds the session.
     async fn route(&self, id: &str, dir: &Path, cwd: &Path) -> Result<(Route, Conn)> {
         if let Some(leader) = self.leader()? {
             let conn = self.connect(cwd, true).await?;
-            let resident = self.listed(&conn).await.map(|l| {
-                l.iter()
-                    .find(|s| s.session_id == id)
-                    .is_some_and(|s| s.resident)
-            });
-            match resident {
-                Ok(true) => return Ok((Route::Leader(leader), conn)),
-                Ok(false) => conn.close().await,
+            let listed = self
+                .listed(&conn)
+                .await
+                .map(|l| l.into_iter().find(|s| s.session_id == id && s.resident));
+            match listed {
+                Ok(Some(s)) => {
+                    // A turn waiting on a permission request runs too: an interject joins
+                    // it (docs/agents/grok.md#sending-and-turn-end).
+                    let running = matches!(s.activity.as_str(), "working" | "needs_input");
+                    return Ok((Route::Leader { leader, running }, conn));
+                }
+                Ok(None) => conn.close().await,
                 Err(e) => {
                     conn.close().await;
                     return Err(e);
@@ -437,7 +442,7 @@ impl<'a> Grok<'a> {
             )
             .await
             .map_err(|e| reject_unstarted(self.store, intent.receipt_id, e))?;
-        let shared = matches!(route, Route::Leader(_));
+        let shared = matches!(route, Route::Leader { .. });
         let mut w = Watch::prompt(
             self.store,
             id,
@@ -477,7 +482,7 @@ impl<'a> Grok<'a> {
         let mut res = bounded(deadline, observe).await;
         let stopped = |e: &Error| matches!(e.code, ErrorCode::Timeout | ErrorCode::Interrupted);
         let note = match route {
-            Route::Leader(leader) => {
+            Route::Leader { leader, .. } => {
                 if let Err(e) = &mut res
                     && stopped(e)
                 {
@@ -548,118 +553,79 @@ impl<'a> Grok<'a> {
         Ok(r)
     }
 
-    /// `send --steer`: `_x.ai/interject` on a session working in the leader.
+    /// `send --steer` on a session whose turn runs in the leader: `_x.ai/interject` joins
+    /// it, or starts a fallback turn if it ended meanwhile
+    /// (docs/agents/grok.md#sending-and-turn-end). The caller closes `conn`.
     async fn steer(
         &self,
+        conn: &mut Conn,
         id: &str,
         cwd: &str,
         req: &SendRequest<'_>,
-        policy: ApprovalPolicy,
         deadline: Option<Instant>,
+        leader: &Leader,
     ) -> Result<Outcome> {
         let h = handle(id);
-        let Some(leader) = self.leader()? else {
-            return Err(Error::new(
-                ErrorCode::NoSteer,
-                format!(
-                    "Grok steers only through a live leader ({} does not answer), and in direct mode no process of an earlier command survives to steer; send without --steer",
-                    self.socket().display()
-                ),
-            ));
-        };
-        let mut conn = self.connect(Path::new(cwd), true).await?;
-        let res = async {
-            let listed = self.listed(&conn).await?;
-            match listed.iter().find(|s| s.session_id == id) {
-                Some(l) if l.resident && l.activity == "working" => {}
-                Some(l) if l.resident => {
-                    return Err(Error::new(
-                        ErrorCode::Precondition,
-                        format!(
-                            "{h} is {} in the leader; steer needs a turn that is working; send without --steer",
-                            l.activity
-                        ),
-                    ));
-                }
-                _ => {
-                    return Err(Error::new(
-                        ErrorCode::NoSteer,
-                        format!(
-                            "{h} is not resident in the Grok leader, so no running turn can be joined; send without --steer"
-                        ),
-                    ));
-                }
+        let policy = approval_policy(self.store, &h)?;
+        let loaded = self.session_load(conn, id, cwd, false).await?;
+        let running = loaded["_meta"]["x.ai/runningPromptId"]
+            .as_str()
+            .map(String::from);
+        let receipt_id = uuid::Uuid::new_v4().to_string();
+        let client_msg_id = uuid::Uuid::new_v4().to_string();
+        self.store.insert_intent(&NewIntent {
+            receipt_id: &receipt_id,
+            handle: &h,
+            client_msg_id: &client_msg_id,
+            message: &req.message,
+        })?;
+        let params = json!({"sessionId": id, "text": req.message.delivered});
+        // Bounded like the observation below: a deadline or a signal leaves the receipt
+        // `unknown` instead of `pending`.
+        bounded(deadline, conn.request("_x.ai/interject", params))
+            .await
+            .map_err(|e| reject(self.store, &receipt_id, e))?;
+        // The ack (`status: queued`) is the acceptance; the turn it joined comes with
+        // `_x.ai/session/interjection`.
+        self.store.accept(&receipt_id, None, None, None)?;
+        let mut w = Watch::steer(
+            self.store,
+            id,
+            &receipt_id,
+            req.message.delivered,
+            running,
+            policy,
+        );
+        let observe = async {
+            if deadline.is_some() {
+                w.finish(conn).await.map(Some)
+            } else {
+                // Without --wait: only until the joined turn is known.
+                let joined = w.until_running(conn);
+                let _ = tokio::time::timeout(Duration::from_secs(5), joined).await;
+                Ok(None)
             }
-            let loaded = self.session_load(&mut conn, id, cwd, false).await?;
-            let running = loaded["_meta"]["x.ai/runningPromptId"]
-                .as_str()
-                .map(String::from);
-            let receipt_id = uuid::Uuid::new_v4().to_string();
-            let client_msg_id = uuid::Uuid::new_v4().to_string();
-            self.store.insert_intent(&NewIntent {
-                receipt_id: &receipt_id,
-                handle: &h,
-                client_msg_id: &client_msg_id,
-                message: &req.message,
-            })?;
-            let params = json!({"sessionId": id, "text": req.message.delivered});
-            // Bounded like the observation below: a deadline or a signal leaves the receipt
-            // `unknown` instead of `pending`.
-            bounded(deadline, conn.request("_x.ai/interject", params))
-                .await
-                .map_err(|e| reject(self.store, &receipt_id, e))?;
-            // The ack (`status: queued`) is the acceptance; the turn it joined comes with
-            // `_x.ai/session/interjection`.
-            self.store.accept(&receipt_id, None, None, None)?;
-            let mut w = Watch::steer(
-                self.store,
-                id,
-                &receipt_id,
-                req.message.delivered,
-                running,
-                policy,
-            );
-            let observe = async {
-                if deadline.is_some() {
-                    w.finish(&mut conn).await.map(Some)
-                } else {
-                    // Without --wait: only until the joined turn is known.
-                    let joined = w.until_running(&mut conn);
-                    let _ = tokio::time::timeout(Duration::from_secs(5), joined).await;
-                    Ok(None)
-                }
-            };
-            let res = bounded(deadline, observe).await;
-            let note = self.leader_change(&leader);
-            // A steer message's turn ends with the joined turn's
-            // `_x.ai/session/prompt_complete`, or a fallback turn's `turn_completed`, never
-            // an error.
-            let res = res.map(|end| match end {
-                Some(End {
-                    turn_id,
-                    result: Ok(v),
-                }) => Some(w.turn(
-                    h.clone(),
-                    turn_id,
-                    &v,
-                    "the joined turn's end, reported by the leader",
-                    note.as_deref(),
-                )),
-                _ => None,
-            });
-            let progress = w.progress();
-            settle(
-                self.store,
+        };
+        let res = bounded(deadline, observe).await;
+        let note = self.leader_change(leader);
+        // A steer message's turn ends with the joined turn's
+        // `_x.ai/session/prompt_complete`, or a fallback turn's `turn_completed`, never
+        // an error.
+        let res = res.map(|end| match end {
+            Some(End {
+                turn_id,
+                result: Ok(v),
+            }) => Some(w.turn(
                 h.clone(),
-                res,
-                Some(&receipt_id),
-                w.approvals,
-                progress,
-            )
-        }
-        .await;
-        conn.close().await;
-        res
+                turn_id,
+                &v,
+                "the joined turn's end, reported by the leader",
+                note.as_deref(),
+            )),
+            _ => None,
+        });
+        let progress = w.progress();
+        settle(self.store, h, res, Some(&receipt_id), w.approvals, progress)
     }
 
     /// An `ls` row for the session in `dir`.
@@ -868,7 +834,10 @@ impl Agent for Grok<'_> {
                 })?;
             let h = handle(id);
             let route = match leader {
-                Some(leader) => Route::Leader(leader),
+                Some(leader) => Route::Leader {
+                    leader,
+                    running: false,
+                },
                 None => Route::Direct {
                     _lock: lock(&h, SECOND_WRITER)?,
                 },
@@ -907,12 +876,21 @@ impl Agent for Grok<'_> {
         let h = handle(id);
         let dir = sessions::require(&self.home, id)?;
         let cwd = Self::session_cwd(&dir)?;
-        let policy = approval_policy(self.store, &h)?;
-        if req.steer {
-            return self.steer(id, &cwd, req, policy, wait.deadline()).await;
-        }
         let (route, mut conn) = self.route(id, &dir, Path::new(&cwd)).await?;
         let res = async {
+            // Only a turn running in the leader can be joined; otherwise a steer starts a
+            // turn like any send (docs/behaviour.md#sending).
+            if req.steer
+                && let Route::Leader {
+                    leader,
+                    running: true,
+                } = &route
+            {
+                return self
+                    .steer(&mut conn, id, &cwd, req, wait.deadline(), leader)
+                    .await;
+            }
+            let policy = approval_policy(self.store, &h)?;
             let direct = matches!(route, Route::Direct { .. });
             // yoloMode only in direct mode: on a session resident in a leader it would reach
             // every client's turns and could not be taken back

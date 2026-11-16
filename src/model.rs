@@ -76,7 +76,6 @@ string_enum! {
         Precondition = "E_PRECONDITION",
         Locked = "E_LOCKED",
         ForeignLive = "E_FOREIGN_LIVE",
-        NoSteer = "E_NO_STEER",
         MaxHops = "E_MAX_HOPS",
         Timeout = "E_TIMEOUT",
         /// Ctrl-C or SIGTERM during an observation; outcome unknown like a timeout.

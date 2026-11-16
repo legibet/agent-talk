@@ -93,8 +93,8 @@ a killed run or a turn in an `agy acp` process.
   `wait` observes a turn that looks `unknown` once more before it reports that. A TUI keeps the
   lock after its turn, so the turn stays `running` for `wait` until the TUI moves to another
   conversation or exits.
-- A line written during a turn becomes the next turn: there is no steer (`E_NO_STEER`). A send
-  while a turn runs meets the lock and is refused.
+- A line written during a turn becomes the next turn, so Antigravity has no steer. A send while
+  a turn runs meets the lock and is refused, with or without `--steer`.
 
 ## Approvals
 

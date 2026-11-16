@@ -275,7 +275,8 @@ pub struct StartRequest<'a> {
 
 pub struct SendRequest<'a> {
     pub message: Outgoing<'a>,
-    /// Into the running turn (`send --steer`) instead of queued after it.
+    /// Into the running turn (`send --steer`) instead of queued after it; a turn of its own
+    /// when idle.
     pub steer: bool,
     /// The settings this send was given, applied even where they equal the stored ones, since
     /// the user may have changed the session since (docs/behaviour.md#settings); empty unless

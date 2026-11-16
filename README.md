@@ -50,10 +50,11 @@ agent-talk status
 ```
 
 Each session is identified by a handle such as `codex:<thread id>`, which `ls` and `new` print.
-Every command accepts `--json` for machine-readable output. By default, `send` queues the message
-to run after the current reply. `--steer` adds the message to the running turn instead.
-Steering works on Codex, on OpenCode and on Grok CLI through the leader, and it is refused when the
-session is idle.
+Every command accepts `--json` for machine-readable output. By default, a message sent while the
+session is running a turn waits until the current reply ends. On Codex, on OpenCode and on Grok
+CLI through the leader, `--steer` delivers the message into the running turn, and the agent reads
+it at its next step. When the session is idle, a steered message starts a new turn like any other
+message.
 
 When an agent sends a message to another agent, agent-talk adds the first line
 `[from <handle> via agent-talk; answer in your final response]`, so that the receiving agent can

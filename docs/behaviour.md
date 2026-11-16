@@ -40,15 +40,21 @@ anything reaches the agent.
   the end anyway, and the MCP server returns at acceptance and keeps the turn
   ([MCP server](#mcp-server)).
 - Where a shared agent process holds the session (Codex daemon, OpenCode service, Grok leader),
-  `send` queues: the message runs after the current reply. `--steer` joins the running turn
-  instead, and is refused when the session is idle, because the agent would otherwise silently
-  start a new turn with it. Without a shared process, `--steer` is refused with `E_NO_STEER`.
+  a message sent during a turn is queued and runs after the current reply. With `--steer`, the
+  message joins the running turn instead, and the agent reads the message at its next step. When
+  the session is idle, a queued and a steered message both start a turn at once. Queue is the
+  default because a new task or question should not change the work in progress. Steer is for
+  information that work needs while it runs, such as progress, a blocker or an answer the agent is
+  waiting for. A queued message waits for the end of the current reply, which can be many minutes
+  away during a long task.
 - A session another live process holds is written only when that process shares the session with
   agent-talk (a Codex TUI in the daemon, any OpenCode client, a Grok TUI in the leader).
   Otherwise the send is refused with `E_FOREIGN_LIVE`, or with `E_LOCKED` when the holder is an
   agent-talk command or child. So on the agents driven through one child per command (Claude,
   Grok in direct mode, Antigravity, pi, Devin), a send while a turn runs is refused rather than
-  queued.
+  queued. A steered send is refused the same way and with the same code, because the caller's
+  remedy is the same: send once the turn ends. `status` reports `steer` as unavailable on the
+  agents where no running turn can be joined.
 
 ## Receipts
 
@@ -114,7 +120,7 @@ refuse a bad value only when the turn runs). They are explicit options with help
 a generic option map, so the CLI documents itself.
 
 `new` sets them. `send` changes them from its message on, but only on a session agent-talk
-started and never with `--steer`, which has no turn of its own; otherwise it is refused with
+started and never with `--steer`, which may join a running turn; otherwise it is refused with
 `E_PRECONDITION`. Changing settings is limited to owned sessions because on every agent but
 Antigravity a model given for one turn stays with the session, so there is no per-turn override
 to offer on the user's sessions.
@@ -185,8 +191,8 @@ the `initialize` handshake of earlier versions. Logging goes to stderr only.
 `new` and `send` with `wait=false` return once the agent accepted the message. A Grok or Devin
 turn needs agent-talk until it ends ([Sending](#sending)), so the server keeps the turn a prompt
 starts: the call returns the receipt at acceptance, and the server goes on observing the turn,
-declining permission requests on sessions agent-talk started, until it ends. A steer message
-joins a turn that a prompt started and is observed only until it joined. A client's cancellation
+declining permission requests on sessions agent-talk started, until it ends. A steer message that
+joins a running turn is observed only until it joined. A client's cancellation
 or tool timeout ends only the client's wait: the call runs on to its own end and never interrupts
 a turn. When the client closes stdin, the server exits once its running calls and kept turns have
 ended, however long that takes (a turn on the user's session may wait for the user to answer an
@@ -206,10 +212,9 @@ Every refusal has a stable code; the agent's `code`, `message` and `data` are ke
 | ---------------- | --------------------------------------------------------------------------------------------- |
 | `E_NO_DAEMON`    | the agent's shared daemon or service is not running, or its registration is stale             |
 | `E_CAP_MISSING`  | a capability the operation needs is missing from the installed agent                          |
-| `E_PRECONDITION` | the agent rejected the request (stale turn, idle steer, unknown session or receipt), or a settings change agent-talk does not allow |
+| `E_PRECONDITION` | the agent rejected the request (stale turn, unknown session or receipt), or a settings change agent-talk does not allow |
 | `E_LOCKED`       | another agent-talk command or child holds the session                                         |
 | `E_FOREIGN_LIVE` | a process agent-talk cannot talk to holds the session                                         |
-| `E_NO_STEER`     | the agent, or the session's current holder, cannot steer                                      |
 | `E_MAX_HOPS`     | hop depth exceeded                                                                            |
 | `E_TIMEOUT`      | the deadline passed before the turn ended; the outcome is unknown until `wait` reports it     |
 | `E_INTERRUPTED`  | Ctrl-C or SIGTERM while observing; the outcome is unknown until `wait` reports it             |

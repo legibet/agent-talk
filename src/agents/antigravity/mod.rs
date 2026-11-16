@@ -742,12 +742,6 @@ impl Agent for Antigravity<'_> {
     async fn send(&self, id: &str, req: &SendRequest<'_>, wait: Wait) -> Result<Outcome> {
         let deadline = wait.deadline();
         check_id(id)?;
-        if req.steer {
-            return Err(Error::new(
-                ErrorCode::NoSteer,
-                "Antigravity conversations cannot be steered (a line written during a turn becomes the next turn); send without --steer",
-            ));
-        }
         let h = handle(id);
         let summary = self.require_conversation(id)?;
         let _lock = lock(&h, SECOND_WRITER)?;

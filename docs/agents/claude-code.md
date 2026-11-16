@@ -63,9 +63,9 @@ the listing, since a dropped entry could be the writer; an absent one is accepte
   turn whose last assistant line is one Claude wrote for a refused API request
   (`isApiErrorMessage`) is `failed`, though the TUI closes it with `turn_duration` too.
   Liveness is checked before the read, so a read after every writer is gone is complete.
-- No steer (`E_NO_STEER`): a line written to a running process is absorbed into the turn or
-  becomes the next one at Claude's discretion. No queue: a running turn's process holds the
-  session, so a send is refused as above.
+- Claude has no steer and no queue. A running turn's process holds the session, so a send is
+  refused as above, with or without `--steer`. A line written to that process's stdin would be
+  absorbed into the turn or become the next turn, at Claude's discretion.
 
 ## Approvals
 

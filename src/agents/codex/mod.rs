@@ -6,9 +6,8 @@ mod transport;
 use self::protocol::{
     ALL_SOURCE_KINDS, AgentMessage, AgentPhase, CursorPage, DEFAULT_SOURCE_KINDS, Item,
     ItemNotification, ModelInfo, QueuedEntry, Thread, ThreadQueueAddResponse, ThreadStartResponse,
-    ThreadStatus, TurnCompletedNotification, TurnResponse, TurnStartParams, TurnSteerResponse,
-    deny_response, history_not_ready, nothing_dormant, resume_error, resume_latest_turn,
-    text_input,
+    ThreadStatus, TurnCompletedNotification, TurnResponse, TurnStartParams, deny_response,
+    history_not_ready, nothing_dormant, resume_error, resume_latest_turn, text_input,
 };
 use self::transport::{Conn, Event, ServerRequest, decode};
 use crate::agents::child::{agent_cmd, cli_version};
@@ -179,29 +178,6 @@ impl<'a> Codex<'a> {
         self.store
             .accept(intent.receipt_id, None, Some(&started.turn.id), None)?;
         Ok(Target::Turn(started.turn.id))
-    }
-
-    /// `turn/steer` into `expected_turn`, accepted with that turn.
-    async fn steer(
-        &self,
-        conn: &Conn,
-        thread_id: &str,
-        intent: &NewIntent<'_>,
-        expected_turn: &str,
-    ) -> Result<Target> {
-        let params = json!({
-            "threadId": thread_id,
-            "expectedTurnId": expected_turn,
-            "input": text_input(intent.message.delivered),
-            "clientUserMessageId": intent.client_msg_id,
-        });
-        let steered: TurnSteerResponse = conn
-            .call("turn/steer", params)
-            .await
-            .map_err(|e| reject(self.store, intent.receipt_id, e))?;
-        self.store
-            .accept(intent.receipt_id, None, Some(&steered.turn_id), None)?;
-        Ok(Target::Turn(steered.turn_id))
     }
 
     /// `thread/queue/add`, accepted with the queue id. On an `idle` thread this also runs
@@ -641,25 +617,13 @@ impl Agent for Codex<'_> {
 
     async fn status(&self) -> AgentStatus {
         let version = cli_version("codex").await.ok();
-        let (shared, daemon, queue, steer) = match self.connect().await {
+        let (shared, daemon, queue) = match self.connect().await {
             Ok(conn) => {
                 let queue = self
                     .probe(
                         &conn,
                         "thread/queue/list",
                         json!({"threadId": DUMMY_THREAD}),
-                    )
-                    .await;
-                let steer = self
-                    .probe(
-                        &conn,
-                        "turn/steer",
-                        json!({
-                            "threadId": DUMMY_THREAD,
-                            "expectedTurnId": DUMMY_THREAD,
-                            "input": text_input(""),
-                            "clientUserMessageId": DUMMY_THREAD,
-                        }),
                     )
                     .await;
                 conn.close().await;
@@ -677,7 +641,7 @@ impl Agent for Codex<'_> {
                     Some(v) => format!("daemon running (app-server {v})"),
                     None => "daemon running".into(),
                 };
-                (shared, Ok(()), queue, steer)
+                (shared, Ok(()), queue)
             }
             Err(e) => {
                 let shared = match e.code {
@@ -685,7 +649,7 @@ impl Agent for Codex<'_> {
                     _ => "daemon not reachable",
                 };
                 let daemon: Check = Err(e.message);
-                (shared.into(), daemon.clone(), daemon.clone(), daemon)
+                (shared.into(), daemon.clone(), daemon)
             }
         };
         AgentStatus {
@@ -698,7 +662,8 @@ impl Agent for Codex<'_> {
                 Operation::new("send", &queue),
                 Operation::new("read", &daemon),
                 Operation::new("wait", &daemon),
-                Operation::new("steer", &steer),
+                // Steer is turn/start, which `new` uses too.
+                Operation::new("steer", &daemon),
                 Operation::new("name", &daemon),
             ],
         }
@@ -864,21 +829,11 @@ impl Agent for Codex<'_> {
             //   (docs/agents/codex.md#sending-and-turn-end);
             // - with --wait, no event of the resulting turn may be missed;
             // - the response carries the newest turn: whether the thread is idle (queue
-            //   then checks for a dormant submission) and which turn steer targets.
-            let newest = self.subscribe(&conn, thread_id).await?;
-            let idle = newest
-                .as_ref()
+            //   then checks for a dormant submission, a settings change needs it idle).
+            let idle = self
+                .subscribe(&conn, thread_id)
+                .await?
                 .is_none_or(|t| t.status != protocol::TurnStatus::InProgress);
-            let steer_into = match (req.steer, newest) {
-                (false, _) => None,
-                (true, Some(t)) => Some(t.id),
-                (true, None) => {
-                    return Err(Error::new(
-                        ErrorCode::Precondition,
-                        "thread has no turn to steer",
-                    ));
-                }
-            };
             // A settings change needs turn/start: thread/queue/add ignores those fields
             // and a busy turn/start would join the running turn
             // (docs/agents/codex.md#settings).
@@ -891,15 +846,15 @@ impl Agent for Codex<'_> {
                 ));
             }
             self.store.insert_intent(&intent)?;
-            let submitted = match steer_into {
-                Some(turn) => self.steer(&conn, thread_id, &intent, &turn).await?,
-                // The sandbox stays only until the thread unloads, so subscribe passes it
-                // again (docs/agents/codex.md#settings).
-                None if change => {
-                    self.start_turn(&conn, thread_id, &intent, req.change)
-                        .await?
-                }
-                None => self.queue(&mut conn, &mut w, &intent, idle).await?,
+            // turn/start joins the running turn or starts one on an idle thread, which is
+            // what --steer asks for (docs/agents/codex.md#sending-and-turn-end). The sandbox
+            // a change sets stays only until the thread unloads, so subscribe passes it again
+            // (docs/agents/codex.md#settings).
+            let submitted = if req.steer || change {
+                self.start_turn(&conn, thread_id, &intent, req.change)
+                    .await?
+            } else {
+                self.queue(&mut conn, &mut w, &intent, idle).await?
             };
             let target = target.insert(submitted);
             if deadline.is_none() {

@@ -32,8 +32,8 @@ covers many unrelated refusals, so errors are told apart by method and message.
   prompts, sub-agent activity and review and compaction markers are skipped. A prompt's time is
   its item's start, a reply's or tool call's its item's end (0.167.0); an item without them, as
   every item was on 0.160.0, gets its turn's start or end. A prompt's sender is looked up by
-  `userMessage.clientId`, which holds the `clientUserMessageId` of the `turn/start`,
-  `turn/steer` or `thread/queue/add` that delivered the message (0.166.0).
+  `userMessage.clientId`, which holds the `clientUserMessageId` of the `turn/start` or
+  `thread/queue/add` that delivered the message (0.166.0).
 - `thread/list` returns only interactive sources unless source kinds are named (`ls --all` adds
   sub-agent and unknown kinds). It has one row per rollout file, so a thread resumed into a new
   file repeats and only its newest row counts. The state-DB-only listing avoids the repeats but
@@ -71,8 +71,7 @@ covers many unrelated refusals, so errors are told apart by method and message.
 ## Sending and turn end
 
 Every send resumes the thread first: an add to a thread that is not loaded stays dormant until
-some client resumes, and the response's newest turn tells whether the thread is idle and which
-turn a steer targets.
+some client resumes, and the response's newest turn tells whether the thread is idle.
 
 - **Queue** is `thread/queue/add`, drained FIFO as separate turns. Correlation is the client's
   `clientUserMessageId`, found as `userMessage.clientId` in the containing turn.
@@ -87,11 +86,14 @@ turn a steer targets.
   belong to a dormant item queued ahead, and on a cold thread the `userMessage` that ties a turn
   to the message comes seconds after `turn/started` (hooks run first; 0.165.0); until then the
   state is `unknown`.
-- **Steer** is `turn/steer {expectedTurnId}` against the newest turn; the input lands at the next
-  model step. A stale turn id or an idle thread is refused (`E_PRECONDITION`).
-- A busy `turn/start` is not refused and creates no turn: its input joins the active turn and its
-  settings apply at once. A turn that starts between the resume and a settings `turn/start` is
-  joined; that window is not closed.
+- **Steer** is `turn/start` without settings. On a busy thread, `turn/start` is not refused and
+  creates no turn. It returns the active turn's id, and the message joins that turn at the next
+  model step. On an idle thread, `turn/start` starts a turn. agent-talk does not use
+  `turn/steer {expectedTurnId}`, because that method refuses an idle thread and a stale turn id
+  (`E_PRECONDITION`). A turn that ended between the resume and the steer would then refuse the
+  message.
+- The settings of a busy `turn/start` apply at once, to the running turn. A turn that starts
+  between the resume and a settings `turn/start` is joined; that window is not closed.
 - A turn ends at `turn/completed` with matching thread and turn id; the `idle` status change
   before it is not a turn end. `wait` observes a turn an accepted receipt names even while
   history is still empty, and refuses a turn id nobody vouches for.

@@ -34,8 +34,9 @@ leader sessions.
   and no user line, and reads as a turn of its own.
 - `session/prompt` takes the client's `_meta.promptId`, which Grok persists as
   `turn_completed.prompt_id`: agent-talk's client message id is the turn id.
-- A steer message is a user line with `interjection: true` inside the running turn. Its text is
-  wrapped in instructions to the model; `read` shows the original (`content._meta.displayText`).
+- A steer message that joined a running turn is a user line with `interjection: true` inside that
+  turn. Its text is wrapped in instructions to the model; `read` shows the original
+  (`content._meta.displayText`).
 - `summary.json` has id, cwd, title and `session_kind` (`headless` for `-p`, null or absent for
   TUI, ACP and leader sessions alike), so `ls` shows origin `headless` or `grok`.
 
@@ -74,14 +75,19 @@ leader lists it `idle`, else `unknown`.
   it. The `session/prompt` response ends the turn, possibly before `turn_completed` is persisted,
   so the reply comes from the prompt's live message chunks. A permission cancellation is an
   accepted prompt whose turn ended `cancelled`.
-- Steer is `_x.ai/interject` on a session `working` in a live leader (`E_NO_STEER` without one,
-  `E_PRECONDITION` when it is idle or waiting on a permission request). It has no client id and no
-  expected-turn check: the ack is acceptance, the turn comes from `_x.ai/session/interjection`, and
-  if the turn ended meanwhile Grok starts a fallback turn that the receipt then names. The steer
-  message's turn ends at the joined turn's `_x.ai/session/prompt_complete`, a fallback turn at its
-  `turn_completed` notification, since Grok sends no `prompt_complete` for it. A steer receipt
-  accepted before the interjection was seen names no turn, and `wait --receipt` on it is refused
-  (`E_PRECONDITION`, pointing at `read`), since nothing in the session store carries its id.
+- Steer is `_x.ai/interject` when the session's turn runs in a live leader, with the activity
+  `working`, or `needs_input` while a permission request waits. The interjection joins a waiting
+  turn as well. If the request is then rejected, the turn ends cancelled, and the model reads the
+  steered text in the next turn (1.0.77). Every other steer is sent as a `session/prompt`, like a
+  message without `--steer`, and on an idle session the prompt starts a turn at once. An interject
+  on an idle session would also start a turn, but as a fallback turn without agent-talk's prompt
+  id. Interject has no client id and no expected-turn check: the ack is acceptance, the turn comes
+  from `_x.ai/session/interjection`, and if the turn ended meanwhile Grok starts a fallback turn
+  that the receipt then names. The steer message's turn ends at the joined turn's
+  `_x.ai/session/prompt_complete`, and a fallback turn at its `turn_completed` notification, since
+  Grok sends no `prompt_complete` for it. A steer receipt accepted before the interjection was seen
+  names no turn, and `wait --receipt` on it is refused (`E_PRECONDITION`, pointing at `read`),
+  since nothing in the session store carries its id.
 - In direct mode the turn dies with the child: closing stdin makes Grok cancel it and write
   `turn_completed {stop_reason: cancelled}` (on 1.0.46 it died within about two seconds with no
   `turn_completed`, and a `session/cancel` sent before the prompt was running was ignored).
@@ -150,6 +156,11 @@ session); `tools/call` `_meta` carries no session
   a permission request it raises.
 - A steer receipt whose outcome is unknown and that names no turn is not refused by `wait
   --receipt`: it polls the session to the deadline.
+- agent-talk routes a steer by the activity that `_x.ai/sessions/list` reports just before the
+  send. If another client starts a turn between that list call and the `session/prompt` of a steer
+  to an idle session, the steered message queues behind that turn. An interject on idle sessions
+  would close this window, but it would lose the prompt id that lets `wait --receipt` recover the
+  message.
 - Unverified: leader behaviour with a grok.com subscription login (it may open a relay); whether
   `/new` in a leader TUI keeps the old session resident; the effect of `GROK_DISABLE_AUTOUPDATER` on
   a stdio agent.

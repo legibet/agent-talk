@@ -503,12 +503,6 @@ impl Agent for Pi<'_> {
         let deadline = wait.deadline();
         check_id(id)?;
         self.check_layout()?;
-        if req.steer {
-            return Err(Error::new(
-                ErrorCode::NoSteer,
-                "pi sessions cannot be steered (agent-talk keeps no long-lived pi process); send without --steer",
-            ));
-        }
         let h = handle(id);
         let path = self.require_file(id)?;
         let _lock = lock(&h, SECOND_WRITER)?;

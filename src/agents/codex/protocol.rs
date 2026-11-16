@@ -127,12 +127,6 @@ pub struct ThreadResumeResponse {
 
 #[derive(Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
-pub struct TurnSteerResponse {
-    pub turn_id: String,
-}
-
-#[derive(Deserialize, Debug)]
-#[serde(rename_all = "camelCase")]
 pub struct ThreadQueueAddResponse {
     pub queued_submission: QueuedEntry,
 }

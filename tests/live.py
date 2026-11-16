@@ -321,7 +321,6 @@ class Agent:
     name: str
     model: str
     caller_var: str  # the session variable an agent sets for its own shells (else the pin)
-    steer_code: str  # refusal of --steer on an idle session
     bogus_turn: str  # a well-formed turn id that does not exist
     slow: str = COUNT  # a prompt whose turn outlasts `slow_timeout`
     slow_timeout: str = "3"
@@ -337,21 +336,17 @@ AGENTS = {
         "codex",
         CODEX_MODEL,
         "CODEX_THREAD_ID",
-        "E_PRECONDITION",
         "bogus",
         slow="run `sleep 15` with your shell tool, then reply done",
         held_by_child=False,
     ),
-    "claude": Agent("claude", CLAUDE_MODEL, "CLAUDE_CODE_SESSION_ID", "E_NO_STEER", str(uuid.uuid4())),
-    "opencode": Agent(
-        "opencode", OPENCODE_MODEL, "OPENCODE_SESSION_ID", "E_PRECONDITION", "msg_bogus", held_by_child=False
-    ),
+    "claude": Agent("claude", CLAUDE_MODEL, "CLAUDE_CODE_SESSION_ID", str(uuid.uuid4())),
+    "opencode": Agent("opencode", OPENCODE_MODEL, "OPENCODE_SESSION_ID", "msg_bogus", held_by_child=False),
     # Direct mode: the command's deadline cancels the turn, and no child outlives it.
     "grok": Agent(
         "grok",
         GROK_MODEL,
         "GROK_SESSION_ID",
-        "E_NO_STEER",
         "bogus",
         slow_timeout="5",
         held_by_child=False,
@@ -363,20 +358,18 @@ AGENTS = {
         "antigravity",
         ANTIGRAVITY_MODEL,
         "ANTIGRAVITY_CONVERSATION_ID",
-        "E_NO_STEER",
         "999",
         slow_timeout="1",
         names=False,
         new_args=("--effort", "low"),
     ),
-    "pi": Agent("pi", PI_MODEL, "PI_SESSION_ID", "E_NO_STEER", "nothere", new_args=("--effort", "low")),
+    "pi": Agent("pi", PI_MODEL, "PI_SESSION_ID", "nothere", new_args=("--effort", "low")),
     # Devin sets no session variable, so the sender is pinned. The child dies with the command:
     # the deadline cancels the turn.
     "devin": Agent(
         "devin",
         DEVIN_MODEL,
         "AGENT_TALK_CALLER",
-        "E_NO_STEER",
         str(uuid.uuid4()),
         slow_timeout="5",
         held_by_child=False,
@@ -413,13 +406,14 @@ def start(a: Agent):
 
 
 def converse(a: Agent):
-    """send from an agent's shell: attribution and provenance header; read and wait --turn find
-    the same turn; refusals of an unknown turn and of an idle steer; paging covers history."""
+    """send --steer from an agent's shell, on an idle session: a turn like any send, with attribution
+    and provenance header; read and wait --turn find the same turn; an unknown turn is refused;
+    paging covers history."""
     h = need(a.name)
     caller = f"{a.name}:{uuid.uuid4()}"
     header = f"[from {caller} via agent-talk; answer in your final response]"
     pin = caller if a.caller_var == "AGENT_TALK_CALLER" else native(caller)
-    out = cli("send", h, "reply with the single word kiwi", "--wait", env={**a.env, a.caller_var: pin})
+    out = cli("send", h, "reply with the single word kiwi", "--steer", "--wait", env={**a.env, a.caller_var: pin})
     expect(out["from"].get("session") == caller, f"from.session == {caller}")
     expect(out["turn"]["status"] == "completed" and "kiwi" in final(out), "completed ~ kiwi")
     turn = out["turn"]["turn_id"]
@@ -432,8 +426,6 @@ def converse(a: Agent):
     expect((again.get("receipt") or {}).get("receipt_id") == out["receipt"]["receipt_id"], "wait --turn: receipt")
     out = cli("wait", h, "--turn", a.bogus_turn, "--timeout", "5", env=a.env, expect_exit=2)
     expect(code(out) == "E_PRECONDITION", "unknown turn: E_PRECONDITION")
-    out = cli("send", h, "x", "--steer", env=a.env, expect_exit=2)
-    expect(code(out) == a.steer_code, f"idle steer: {a.steer_code}")
     full = cli("read", h, "--all", "--limit", "1000", env=a.env)["messages"]
     pages = paged(h, 2, env=a.env)
     expect([m["item_id"] for m in pages] == [m["item_id"] for m in full], "pages of 2 add up to the history")
@@ -441,7 +433,7 @@ def converse(a: Agent):
 
 def recover(a: Agent):
     """A deadline before the turn ends: E_TIMEOUT with the receipt, the session refused while
-    agent-talk's child holds it, then wait --receipt finds the turn, delivered once."""
+    agent-talk's child holds it (a steer too), then wait --receipt finds the turn, delivered once."""
     h = need(a.name)
     out = cli("send", h, a.slow, "--wait", "--timeout", a.slow_timeout, env=a.env, expect_exit=(0, 3))
     if not err(out):
@@ -450,8 +442,8 @@ def recover(a: Agent):
     rec = err(out).get("receipt") or {}
     expect(rec.get("receipt_id"), "the error carries the receipt")
     if a.held_by_child:
-        out = cli("send", h, "x", env=a.env, expect_exit=2)
-        expect(code(out) == "E_LOCKED", "E_LOCKED while agent-talk's child runs")
+        out = cli("send", h, "x", "--steer", env=a.env, expect_exit=2)
+        expect(code(out) == "E_LOCKED", "a steer is E_LOCKED while agent-talk's child runs")
     out = cli("wait", h, "--receipt", rec["receipt_id"], "--timeout", "180", env=a.env)
     t, r = out["turn"], out["receipt"]
     expect(t["status"] in a.recovered, f"turn ended {'/'.join(a.recovered)}, got {t['status']}")
@@ -522,7 +514,6 @@ def offline():
             (("read", "nohandle"), "E_PRECONDITION"),
             (("ls", "--cursor", "x"), "E_PRECONDITION"),
             (("send", "codex:x", "hi", "--from", "bogus"), "E_PRECONDITION"),
-            (("send", f"claude:{uuid.uuid4()}", "x", "--steer"), "E_NO_STEER"),
             (("send", f"claude:{uuid.uuid4()}", "x", "--effort", "low"), "E_PRECONDITION"),
         ):
             out = cli(*args, env=home, expect_exit=2)

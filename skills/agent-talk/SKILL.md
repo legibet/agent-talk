@@ -49,9 +49,10 @@ message on, also when the user changed them in their own client. These options a
 sessions created outside agent-talk and together with `--steer`. On Codex such a send is refused
 while a turn is running, and full access cannot be given to a Grok session held by its leader.
 
-On Codex, OpenCode and Grok through a live leader, `send` queues the message after the current
-reply. `--steer` adds it to the running turn instead and is refused when the session is idle.
-Other agents refuse `--steer` with `E_NO_STEER`; Devin also refuses a send while a turn runs.
+On Codex, OpenCode and Grok through a live leader, `send` queues a message after the current
+reply. `--steer` adds it to the running turn, where the agent reads it at its next step, and
+`--wait` then returns when that turn ends. On an idle session, `--steer` starts a turn like any
+send. Other agents refuse a send while a turn runs, with or without `--steer`.
 
 A session open in another client accepts messages when that client shares it with agent-talk: a
 Codex TUI attached to the shared app-server daemon (one started with `--no-daemon` or most `-c`
@@ -102,8 +103,8 @@ with `wait`; resending may duplicate the message. If `new` did not print a handl
 identifies sessions it created with `origin=agent-talk`. Grok without a leader and Devin cancel
 the turn when the command times out or is interrupted, and approval requests it left waiting for
 the user are then cancelled too (`approval cancelled`, `state: waiting`); `wait` reports how that
-turn ended and does not restart it. A Grok `--steer` receipt left before its turn was seen cannot
-be waited on; `read` the session to find the turn it joined.
+turn ended and does not restart it. A Grok `--steer` receipt that joined a running turn and was
+left before that turn was seen cannot be waited on; `read` the session to find the turn.
 
 Exit code 2 reports a refused request with an `E_*` code and an explanation of the cause. Exit
 code 4 reports a transport failure, which can occur before or after delivery. If the error

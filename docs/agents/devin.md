@@ -76,7 +76,8 @@ it does not say.
   prompts.
 - Devin admits one process per session, so there is no queue: a send while a turn runs is refused
   by the lock. A second `session/prompt` on the holding connection would join the running turn,
-  but no later command can reach that connection, so `--steer` is refused (`E_NO_STEER`).
+  but no later command can reach that connection. A steered send is therefore refused by the lock
+  like any other send.
 - The echoed `user_message_chunk` is the acceptance. The `session/prompt` response
   (`stopReason: end_turn | cancelled`) ends the turn; the reply is the agent text after the last
   tool call. An error response before acceptance rejects the receipt, one after it fails the

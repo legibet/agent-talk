@@ -337,8 +337,8 @@ impl<'a> OpenCode<'a> {
         }
     }
 
-    /// Record the intent, submit it (into the running execution with `steer`), and
-    /// optionally observe the resulting turn.
+    /// Record the intent, submit it (with `steer`, into the running execution, or as a new
+    /// one on an idle session), and optionally observe the resulting turn.
     async fn submit(
         &self,
         svc: &Service,
@@ -357,12 +357,6 @@ impl<'a> OpenCode<'a> {
             Delivery::Unsent,
         );
         let work = async {
-            if steer && !svc.active().await?.contains(session_id) {
-                return Err(Error::new(
-                    ErrorCode::Precondition,
-                    "no running execution to steer (the service would silently start a new one); send without --steer",
-                ));
-            }
             // Subscribe before submitting: the stream replays nothing.
             let mut events = match deadline {
                 Some(_) => Some(svc.events().await?),
@@ -377,7 +371,8 @@ impl<'a> OpenCode<'a> {
             let body = json!({
                 "id": msg_id,
                 "text": message.delivered,
-                // Always explicit: the service defaults to steer.
+                // Always explicit: the service defaults to steer
+                // (docs/agents/opencode.md#sending-and-turn-end).
                 "delivery": if steer { "steer" } else { "queue" },
                 "metadata": {"agent-talk": {
                     "receipt": receipt_id,

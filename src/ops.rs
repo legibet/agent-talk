@@ -61,7 +61,7 @@ pub struct NewArgs {
 pub struct SendArgs {
     pub handle: String,
     pub text: String,
-    /// Into the running turn instead of queued after it.
+    /// Into the running turn instead of queued after it; a turn of its own when idle.
     pub steer: bool,
     /// Settings to apply before the message; only on a session agent-talk started.
     pub settings: Settings,
@@ -224,7 +224,7 @@ pub async fn send(store: &Store, a: SendArgs) -> Result<Outcome> {
     if a.steer && !change.is_empty() {
         return Err(Error::new(
             ErrorCode::Precondition,
-            "--steer delivers into the running turn; send the change without it",
+            "--steer may join a running turn, which a settings change cannot reach; send the change without it",
         ));
     }
     let depth = hop_depth(store, &a.from)?;
@@ -247,7 +247,15 @@ pub async fn send(store: &Store, a: SendArgs) -> Result<Outcome> {
         change: &change,
         settings: settings.as_ref(),
     };
-    let res = agent.send(id, &req, a.wait).await;
+    let res = agent.send(id, &req, a.wait).await.map_err(|mut e| {
+        // A steer is refused like any send while another process holds the session
+        // (docs/behaviour.md#sending).
+        if a.steer && matches!(e.code, ErrorCode::Locked | ErrorCode::ForeignLive) {
+            e.message
+                .push_str("; --steer cannot join a turn another process holds");
+        }
+        e
+    });
     if let Err(e) = &res
         && let (Some(c), Some(_)) = (&current, updated)
         && e.receipt
