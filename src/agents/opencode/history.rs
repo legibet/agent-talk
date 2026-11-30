@@ -11,7 +11,7 @@
 use super::handle;
 use super::transport::Service;
 use crate::agents::history::RemoteHistory;
-use crate::model::{self, Message, Phase, Result, Role, TurnStatus};
+use crate::model::{self, Error, ErrorCode, Message, Phase, Result, Role, TurnStatus};
 use serde_json::Value;
 
 /// How many history pages (newest first) `find_span` scans for a user message. An older
@@ -209,6 +209,72 @@ pub async fn find_span(svc: &Service, session_id: &str, msg_id: &str) -> Result<
     Ok(None)
 }
 
+/// The id of the user message that started the execution answering the user message
+/// `msg_id`, for `stop` (docs/agents/opencode.md#sending-and-turn-end). `None` when
+/// something else started it, or when its start lies beyond `SPAN_PAGES`.
+pub async fn execution_start(
+    svc: &Service,
+    session_id: &str,
+    msg_id: &str,
+) -> Result<Option<String>> {
+    let mut rows: Vec<Value> = Vec::new(); // newest first
+    let mut cursor: Option<String> = None;
+    for _ in 0..SPAN_PAGES {
+        let (page, next) = svc.history(session_id, cursor.as_deref()).await?;
+        rows.extend(page);
+        if let Some(execution) = execution(&rows, msg_id, next.is_none()) {
+            return Ok(starter(execution)?.map(String::from));
+        }
+        match next {
+            Some(c) => cursor = Some(c),
+            None => break,
+        }
+    }
+    Ok(None)
+}
+
+/// In `rows` (newest first, `whole` when they are all of history), the rows since the
+/// execution before the one answering the user message `msg_id` ended: at an `idle` row, or
+/// at an aborted step directly followed by a user message. `None` when the message is not
+/// there (only a user message names a turn) or the rows do not reach back that far.
+fn execution<'a>(rows: &'a [Value], msg_id: &str, whole: bool) -> Option<&'a [Value]> {
+    let at = rows
+        .iter()
+        .position(|r| id(r) == msg_id && r["type"] == "user")?;
+    let before = (at + 1..rows.len()).find(|&i| {
+        rows[i]["type"] == "idle" || (aborted(&rows[i]) && rows[i - 1]["type"] == "user")
+    });
+    match before {
+        Some(i) => Some(&rows[..i]),
+        None => whole.then_some(rows),
+    }
+}
+
+/// The id of the user message that started the execution whose rows these are (newest
+/// first): its oldest input or step, `None` when that is a service-written `synthetic` row
+/// or a step continuing after a restart, which are nobody's message. Refused when an
+/// aborted step among the rows has an input after it: an interrupt with reason `shutdown`
+/// ends an execution at such a step without an `idle`, so the rows may hold two executions
+/// (docs/agents/opencode.md#limitations).
+fn starter(execution: &[Value]) -> Result<Option<&str>> {
+    let kind = |r: &Value, kinds: &[&str]| r["type"].as_str().is_some_and(|k| kinds.contains(&k));
+    let cut_short = execution.iter().rposition(aborted).is_some_and(|step| {
+        execution[..step]
+            .iter()
+            .any(|r| kind(r, &["user", "synthetic"]))
+    });
+    if cut_short {
+        return Err(Error::new(
+            ErrorCode::Precondition,
+            "an interrupted step in this session is followed by another message, so history does not show whether one turn or two ran since; stop does not interrupt what may be another turn",
+        ));
+    }
+    let start = execution
+        .iter()
+        .rfind(|r| kind(r, &["user", "synthetic", "assistant"]));
+    Ok(start.filter(|r| r["type"] == "user").map(id))
+}
+
 /// The user message in force before the fetched rows: none when they start with a user
 /// message or are all of history, otherwise the newest user row behind them.
 pub async fn turn_before(
@@ -388,6 +454,71 @@ mod tests {
         assert!(span.undecided_abort());
         span.end_at_abort();
         assert_eq!(span.turn("ses_x").unwrap().status, TurnStatus::Interrupted);
+    }
+
+    /// `stop` interrupts an execution only when an agent-talk message started it
+    /// (docs/agents/opencode.md#sending-and-turn-end): the message a turn belongs to may
+    /// have joined an execution somebody else started.
+    #[test]
+    fn execution_start_is_its_oldest_input() {
+        /// The starter's id; `-` when it is nobody's message, `?` when the rows do not
+        /// reach it.
+        fn start<'a>(rows: &'a [Value], msg: &str, whole: bool) -> &'a str {
+            match execution(rows, msg, whole) {
+                Some(rows) => starter(rows).unwrap().unwrap_or("-"),
+                None => "?",
+            }
+        }
+        let row = |id: &str, kind: &str| json!({"id": id, "type": kind});
+        let aborted = json!({"id":"msg_x","type":"assistant","error":{"type":"aborted"}});
+        // Newest first: `own` started an execution, `steer` and `queued` joined it.
+        let rows = [
+            row("queued", "user"),
+            row("reply", "assistant"),
+            row("steer", "user"),
+            row("step", "assistant"),
+            row("switched", "model-switched"),
+            row("own", "user"),
+            row("idle", "idle"),
+            row("older", "user"),
+        ];
+        for joined in ["queued", "steer", "own"] {
+            assert_eq!(start(&rows, joined, false), "own");
+        }
+        assert_eq!(start(&rows, "older", false), "?");
+        assert_eq!(start(&rows, "older", true), "older");
+        // Only a user message names a turn.
+        assert_eq!(start(&rows, "absent", true), "?");
+        assert_eq!(start(&rows, "idle", true), "?");
+
+        // An execution that a service-written row started is nobody's message.
+        let rows = [
+            row("steer", "user"),
+            row("notice", "synthetic"),
+            row("idle", "idle"),
+        ];
+        assert_eq!(start(&rows, "steer", false), "-");
+
+        // A `shutdown` interrupt ends an execution without an `idle`: the aborted step
+        // directly before a user message bounds the next one.
+        let rows = [row("next", "user"), aborted.clone(), row("own", "user")];
+        assert_eq!(start(&rows, "next", false), "next");
+        // With anything else between, the step may have ended the execution or not, and
+        // neither message proves who started what runs now.
+        for between in ["model-switched", "synthetic", "assistant"] {
+            let rows = [
+                row("next", "user"),
+                row("between", between),
+                aborted.clone(),
+                row("own", "user"),
+            ];
+            for msg in ["next", "own"] {
+                assert!(starter(execution(&rows, msg, true).unwrap()).is_err());
+            }
+        }
+        // An aborted step with no input after it is the running execution's own.
+        let rows = [row("more", "assistant"), aborted, row("own", "user")];
+        assert_eq!(start(&rows, "own", true), "own");
     }
 
     /// `wait` reports as the final reply what `read` marks `final`: the last text part of

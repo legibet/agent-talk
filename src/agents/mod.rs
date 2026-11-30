@@ -177,7 +177,7 @@ impl Agent for Adapter<'_> {
         }
     }
 
-    async fn wait(&self, id: &str, target: &WaitTarget, deadline: Instant) -> Result<Outcome> {
+    async fn wait(&self, id: &str, target: &TurnRef, deadline: Instant) -> Result<Outcome> {
         match self {
             Adapter::Codex(p) => p.wait(id, target, deadline).await,
             Adapter::Claude(p) => p.wait(id, target, deadline).await,
@@ -186,6 +186,18 @@ impl Agent for Adapter<'_> {
             Adapter::Antigravity(p) => p.wait(id, target, deadline).await,
             Adapter::Pi(p) => p.wait(id, target, deadline).await,
             Adapter::Devin(p) => p.wait(id, target, deadline).await,
+        }
+    }
+
+    async fn stop(&self, id: &str, target: &TurnRef) -> Result<()> {
+        match self {
+            Adapter::Codex(p) => p.stop(id, target).await,
+            Adapter::Claude(p) => p.stop(id, target).await,
+            Adapter::OpenCode(p) => p.stop(id, target).await,
+            Adapter::Grok(p) => p.stop(id, target).await,
+            Adapter::Antigravity(p) => p.stop(id, target).await,
+            Adapter::Pi(p) => p.stop(id, target).await,
+            Adapter::Devin(p) => p.stop(id, target).await,
         }
     }
 }
@@ -211,7 +223,9 @@ impl Wait {
     }
 }
 
-pub enum WaitTarget {
+/// The turn `wait` and `stop` name: by its id, or by the receipt of the message that became
+/// it. There is no "latest" (docs/behaviour.md#reading-and-waiting).
+pub enum TurnRef {
     Turn(String),
     Receipt(String),
 }
@@ -338,7 +352,12 @@ pub trait Agent {
     async fn start(&self, req: &StartRequest<'_>, wait: Wait) -> Result<Outcome>;
     async fn send(&self, id: &str, req: &SendRequest<'_>, wait: Wait) -> Result<Outcome>;
     async fn read(&self, id: &str, q: &ReadQuery) -> Result<ReadPage>;
-    async fn wait(&self, id: &str, target: &WaitTarget, deadline: Instant) -> Result<Outcome>;
+    async fn wait(&self, id: &str, target: &TurnRef, deadline: Instant) -> Result<Outcome>;
+    /// Interrupt the turn `target` names if it is still running and an agent-talk message
+    /// started it (docs/behaviour.md#stopping). A turn that already ended is left as it is;
+    /// `wait` reports the outcome either way. Where an agent-talk child runs the turn, this
+    /// returns once the child is gone, so a send can follow.
+    async fn stop(&self, id: &str, target: &TurnRef) -> Result<()>;
 }
 
 #[cfg(test)]

@@ -20,16 +20,19 @@ use self::run::Run;
 use self::session::{Entry, check_id, live_branch, load, transcript_turn, turn_end};
 use crate::agents::child::{Runs, agent_cmd, cli_version, lock, pid_alive, tail};
 use crate::agents::history::{ReadPage, ReadQuery, cut};
-use crate::agents::lifecycle::{bounded, note_waiting, reject_unstarted, settle, wait_receipt};
+use crate::agents::lifecycle::{
+    bounded, note_waiting, reject_unstarted, settle, stop_receipt, wait_receipt,
+};
 use crate::agents::{
-    Agent, AgentStatus, Check, ListFilter, Operation, Outgoing, SendRequest, StartRequest, Wait,
-    WaitTarget,
+    Agent, AgentStatus, Check, ListFilter, Operation, Outgoing, SendRequest, StartRequest, TurnRef,
+    Wait,
 };
 use crate::model::{
     Error, ErrorCode, History, Loaded, Model, Observations, Outcome, Page, Phase, Progress, Result,
     Session, SessionState, Turn,
 };
 use crate::store::{NewIntent, Store};
+use rustix::process::Signal;
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 use std::time::{Duration, SystemTime};
@@ -53,6 +56,11 @@ pub struct Pi<'a> {
 
 fn handle(id: &str) -> String {
     format!("pi:{id}")
+}
+
+/// Whether the run log has the `agent_settled` that ends its turn.
+fn settled(log: &Path) -> bool {
+    Run::from_log(log).settled
 }
 
 /// What this command observes of the `pi` run it started.
@@ -162,7 +170,7 @@ impl<'a> Pi<'a> {
     /// Of the pi processes recorded for the session, the pid of one still running its turn:
     /// its run log not settled.
     fn own_run(&self, procs: &[(String, u32)]) -> Option<u32> {
-        self.runs.running(procs, |log| Run::from_log(log).settled)
+        self.runs.running(procs, settled)
     }
 
     /// Refuse while a pi process agent-talk started still runs the session. pi has no lock
@@ -251,7 +259,8 @@ impl<'a> Pi<'a> {
             }
             if !watch.run.settled {
                 let (file, turn_id) = (watch.file.as_deref(), watch.turn_id.as_deref());
-                return Ok(Some(self.exited_run(&h, file, turn_id, Some(status))));
+                let turn = self.exited_run(&h, &watch.receipt_id, file, turn_id, Some(status))?;
+                return Ok(Some(turn));
             }
             let turn_id = watch.turn_id.clone().unwrap_or_default();
             Ok(Some(watch.run.turn(h.clone(), turn_id)))
@@ -274,18 +283,25 @@ impl<'a> Pi<'a> {
     fn exited_run(
         &self,
         h: &str,
+        receipt_id: &str,
         file: Option<&Path>,
         turn_id: Option<&str>,
         status: Option<ExitStatus>,
-    ) -> Turn {
+    ) -> Result<Turn> {
         if let (Some(f), Some(t)) = (file, turn_id)
             && let Ok(Some(turn)) = load(f).and_then(|e| file_turn(h, &e, t))
         {
-            return turn;
+            return Ok(turn);
         }
         let turn_id = turn_id.unwrap_or_default().into();
-        self.runs
-            .exited_turn(h.into(), turn_id, "agent_settled", status)
+        self.runs.exited_turn(
+            self.store,
+            receipt_id,
+            h.into(),
+            turn_id,
+            "agent_settled",
+            status,
+        )
     }
 
     /// What the run log of the process agent-talk started for `receipt_id` says, `None`
@@ -403,6 +419,7 @@ impl Agent for Pi<'_> {
                 Operation::new("send", &cli.clone().and(files.clone())),
                 Operation::new("read", &files),
                 Operation::new("wait", &layout),
+                Operation::new("stop", &Ok(())),
                 Operation::new(
                     "steer",
                     &Err("pi takes messages into a running turn only on that process's stdin, which agent-talk does not keep".into()),
@@ -560,13 +577,13 @@ impl Agent for Pi<'_> {
         })
     }
 
-    async fn wait(&self, id: &str, target: &WaitTarget, deadline: Instant) -> Result<Outcome> {
+    async fn wait(&self, id: &str, target: &TurnRef, deadline: Instant) -> Result<Outcome> {
         check_id(id)?;
         self.check_layout()?;
         let h = handle(id);
         let (mut turn_id, receipt) = match target {
-            WaitTarget::Turn(t) => (Some(t.clone()), self.store.receipt_by_turn(&h, t)?),
-            WaitTarget::Receipt(r) => {
+            TurnRef::Turn(t) => (Some(t.clone()), self.store.receipt_by_turn(&h, t)?),
+            TurnRef::Receipt(r) => {
                 let rec = wait_receipt(self.store, &h, r)?;
                 (rec.turn_id.clone(), Some(rec))
             }
@@ -579,23 +596,22 @@ impl Agent for Pi<'_> {
                 let file = session::find(&self.sessions, id)?;
                 // 1. Own run: while the process lives only its run log counts (the file
                 // may hold a failed message pi is about to retry).
-                let run = match &receipt_id {
-                    Some(r) => self.run_state(&h, r, &mut turn_id, file.as_deref())?,
-                    None => None,
-                };
-                match run {
-                    Some(RunState::Settled(turn)) => return Ok(turn),
-                    Some(RunState::Running(pid)) => {
-                        waiting_for = format!(
-                            "waiting for the agent_settled event of the pi process agent-talk started (pid {pid})"
-                        );
-                        tokio::time::sleep(Duration::from_secs(1)).await;
-                        continue;
+                if let Some(r) = &receipt_id {
+                    match self.run_state(&h, r, &mut turn_id, file.as_deref())? {
+                        Some(RunState::Settled(turn)) => return Ok(turn),
+                        Some(RunState::Running(pid)) => {
+                            waiting_for = format!(
+                                "waiting for the agent_settled event of the pi process agent-talk started (pid {pid})"
+                            );
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                            continue;
+                        }
+                        Some(RunState::Exited) => {
+                            let (file, turn_id) = (file.as_deref(), turn_id.as_deref());
+                            return self.exited_run(&h, r, file, turn_id, None);
+                        }
+                        None => {}
                     }
-                    Some(RunState::Exited) => {
-                        return Ok(self.exited_run(&h, file.as_deref(), turn_id.as_deref(), None));
-                    }
-                    None => {}
                 }
                 // 2. The session file.
                 let turn = match (&file, turn_id.as_deref()) {
@@ -627,6 +643,16 @@ impl Agent for Pi<'_> {
             Vec::new(),
             Progress::Running,
         )
+    }
+
+    /// SIGTERM to the pi process of the turn, on which pi ends its tools and marks the turn
+    /// aborted in the session file (docs/agents/pi.md#sending-and-turn-end).
+    async fn stop(&self, id: &str, target: &TurnRef) -> Result<()> {
+        check_id(id)?;
+        let receipt = stop_receipt(self.store, &handle(id), target)?;
+        self.runs
+            .stop(self.store, &receipt, Signal::TERM, settled)
+            .await
     }
 }
 

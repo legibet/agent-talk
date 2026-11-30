@@ -1,6 +1,6 @@
 ---
 name: agent-talk
-description: Message other agents (Codex, Claude Code, OpenCode, Grok, Antigravity, pi, Devin) through the agent-talk CLI. Use it to hand one a task, ask it a question or for a review, follow up in an existing session, or read what a session did.
+description: Message other agents (Codex, Claude Code, OpenCode, Grok, Antigravity, pi, Devin) through the agent-talk CLI. Use it to hand one a task, ask it a question or for a review, follow up in an existing session, read what a session did, or stop a turn you started.
 ---
 
 # agent-talk
@@ -110,6 +110,34 @@ Exit code 2 reports a refused request with an `E_*` code and an explanation of t
 code 4 reports a transport failure, which can occur before or after delivery. If the error
 includes a receipt, use it with `wait` to check the outcome after restoring connectivity. A
 sandbox can block access to an otherwise running local socket or service.
+
+## Stop a turn
+
+```sh
+agent-talk stop <handle> --receipt <receipt-id>
+```
+
+`stop` interrupts a running turn that a message sent with `new` or `send` started. Use it when
+the work should not go on. When it should go on with new information, use `send --steer`
+instead, where the agent has it. To replace a request, stop its turn, then `send` the corrected
+one to the same session; the send is accepted as soon as `stop` returns. Nothing is rolled back:
+the session keeps its history and the turn's file edits, so the corrected request can build on
+them or say what to revert.
+
+A `--wait` command that is still running has printed no receipt, and ending the command leaves
+its turn running (Grok without a leader and Devin cancel it). Name the turn by its id instead:
+`agent-talk read <handle> --json` lists the newest messages, and the prompt you sent carries the
+`turn_id` of your turn. `agent-talk stop <handle> --turn <turn-id>` stops it, and the waiting
+command returns it as interrupted. A message that is still queued is not listed yet. While a
+`new --wait` is still running, `ls` lists its session with `origin=agent-talk`.
+
+`stop` prints the turn as `wait` does, normally with status `interrupted`. A turn that had
+already ended is printed as it ended, for example `completed` with its reply. `stop` is refused
+with `E_PRECONDITION` for a turn that the user's own client started, even when your message was
+steered into it, and for a message still queued behind another turn, which stays queued and runs
+later. On Codex, a shell command that the interrupted turn started runs on until it exits. If
+the agent has not ended the turn within 30 seconds, `stop` exits with code 3; `wait` with the
+same `--receipt` or `--turn` then reports the outcome.
 
 ## Read session history
 

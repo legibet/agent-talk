@@ -476,8 +476,35 @@ def detach(a: Agent):
     expect(out["turn"]["turn_id"] == out["receipt"]["turn_id"], "wait: the turn the receipt names")
 
 
+def stop_turn(a: Agent):
+    """stop interrupts the running turn a message started and returns it; a send is accepted right
+    after, and a second stop returns the same ended turn."""
+    h = need(a.name)
+    with Mcp(a.env) as m:
+        is_err, out = m.call("send", {"handle": h, "text": a.slow})
+        expect(not is_err, "send returns")
+        rid = out["receipt"]["receipt_id"]
+        receipts.setdefault(a.name, []).append(rid)
+        # Codex and OpenCode refuse a message no turn has taken yet.
+        end = time.monotonic() + 20
+        while code(out := cli("stop", h, "--receipt", rid, env=a.env, expect_exit=(0, 2))) == "E_PRECONDITION":
+            expect(time.monotonic() < end, "stop finds the turn within 20 s")
+            time.sleep(0.5)
+        expect(not err(out), "stop returns the turn")
+        t = out["turn"]
+        if t["status"] == "completed":
+            raise Inconclusive("the turn ended before the stop")
+        expect(t["status"] == "interrupted", f"stop: interrupted, got {t['status']}")
+        expect(out["receipt"]["receipt_id"] == rid, "stop: the receipt")
+        out = cli("send", h, "reply with the single word fig", "--wait", env=a.env)
+        expect(out["turn"]["status"] == "completed" and "fig" in final(out), "a send right after: completed ~ fig")
+        again = cli("stop", h, "--receipt", rid, env=a.env)["turn"]
+        expect((again["status"], again["turn_id"]) == ("interrupted", t["turn_id"]), "a second stop: the same turn")
+
+
 def shared(a: Agent):
-    for name, fn in (("start", start), ("converse", converse), ("recover", recover), ("detach", detach)):
+    checks = (("start", start), ("converse", converse), ("recover", recover), ("detach", detach), ("stop", stop_turn))
+    for name, fn in checks:
         check(a.name, name, lambda fn=fn: fn(a))
 
 
@@ -536,7 +563,7 @@ def offline():
             with Mcp(home, protocol=protocol) as m:
                 tools = m.request("tools/list", {})["result"]["tools"]
             names = {t["name"] for t in tools}
-            expect(names == {"models", "ls", "new", "send", "read", "wait"}, f"({protocol}) tools {names}")
+            expect(names == {"models", "ls", "new", "send", "read", "wait", "stop"}, f"({protocol}) tools {names}")
             bare = [t["name"] for t in tools if not (t.get("title") and t.get("annotations") and t.get("outputSchema"))]
             expect(not bare, f"({protocol}) title, annotations and outputSchema on every tool; missing on {bare}")
         # The sender comes from _meta (Codex, OpenCode) or the server's environment (Claude);
@@ -552,6 +579,8 @@ def offline():
             expect(is_err and code(out) == "E_NO_DAEMON", "unknown sender: E_NO_DAEMON")
             is_err, out = m.call("wait", {"handle": "codex:x"})
             expect(is_err and code(out) == "E_PRECONDITION", "wait without turn or receipt: E_PRECONDITION")
+            is_err, out = m.call("stop", {"handle": "codex:x", "turn": "t", "receipt": "r"})
+            expect(is_err and code(out) == "E_PRECONDITION", "stop with turn and receipt: E_PRECONDITION")
         with Mcp({**home, "CLAUDE_CODE_SESSION_ID": "C"}) as m:
             is_err, out = m.call("send", args)
             expect(is_err and code(out) == "E_MAX_HOPS", "sender from CLAUDE_CODE_SESSION_ID: E_MAX_HOPS")
@@ -1380,9 +1409,9 @@ def devin_tier():
         out = cli("wait", h, "--receipt", err(out)["receipt"]["receipt_id"], "--timeout", "30")
         t = out["turn"]
         expect(t["status"] == "interrupted", f"interrupted, got {t['status']}")
-        if "canceled" not in (t.get("basis") or ""):
+        msgs = [m for m in cli("read", h, "--all", "--limit", "3")["messages"] if m["turn_id"] == t["turn_id"]]
+        if not any(m["text"].startswith("[exec]") for m in msgs):
             raise Inconclusive(f"cancelled before the tool ran ({t.get('basis')})")
-        msgs = cli("read", h, "--all", "--limit", "3")["messages"]
         expect(any(m["text"].startswith("[exec] cancelled sleep 30") for m in msgs), "read: the cancelled call")
 
     def reject():

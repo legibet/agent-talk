@@ -1,7 +1,9 @@
 //! Agent CLIs as children of agent-talk, and the local files around them: the session
 //! lock and the run log a child writes.
 
-use crate::model::{AgentError, Error, ErrorCode, Result, Turn, TurnStatus};
+use crate::model::{AgentError, Error, ErrorCode, Receipt, Result, Turn, TurnStatus};
+use crate::store::Store;
+use rustix::process::{Pid, Signal};
 use serde_json::json;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
@@ -58,16 +60,62 @@ pub async fn cli_version(program: &str) -> std::result::Result<String, String> {
 
 /// Whether a process with this pid exists (a pid we may not signal counts as alive).
 pub fn pid_alive(pid: u32) -> bool {
-    let Some(p) = i32::try_from(pid)
-        .ok()
-        .and_then(rustix::process::Pid::from_raw)
-    else {
+    let Some(p) = i32::try_from(pid).ok().and_then(Pid::from_raw) else {
         return false;
     };
     match rustix::process::test_kill_process(p) {
         Ok(()) => true,
         Err(e) => e == rustix::io::Errno::PERM,
     }
+}
+
+/// The agent child recorded for `receipt_id`, while it runs. A pid can be reused, so the
+/// process must also have run as long as the record is old: the child is recorded after its
+/// spawn (`ps` counts whole seconds).
+pub async fn running_child(store: &Store, receipt_id: &str) -> Result<Option<u32>> {
+    let Some((pid, age)) = store.process_age(receipt_id)? else {
+        return Ok(None);
+    };
+    match elapsed(pid).await {
+        Some(elapsed) => Ok((elapsed + 2 >= age).then_some(pid)),
+        None if pid_alive(pid) => Err(Error::new(
+            ErrorCode::Precondition,
+            format!(
+                "ps does not say how long pid {pid} has run, so it cannot be shown to be the agent process agent-talk started for this turn {age} s ago, and the turn is not stopped"
+            ),
+        )),
+        None => Ok(None),
+    }
+}
+
+/// Returns once the process `pid` is gone.
+pub async fn exited(pid: u32) {
+    while pid_alive(pid) {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Seconds since the process started, from `ps -o etime=`; `None` when ps does not say.
+async fn elapsed(pid: u32) -> Option<u64> {
+    let out = Command::new("ps")
+        .args(["-o", "etime=", "-p", &pid.to_string()])
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .ok()?;
+    parse_etime(String::from_utf8_lossy(&out.stdout).trim())
+}
+
+/// `[[dd-]hh:]mm:ss` in seconds.
+fn parse_etime(etime: &str) -> Option<u64> {
+    let (days, clock) = match etime.split_once('-') {
+        Some((days, clock)) => (days.parse::<u64>().ok()?, clock),
+        None => (0, etime),
+    };
+    let secs = clock
+        .split(':')
+        .try_fold(0, |acc, part| Some(acc * 60 + part.parse::<u64>().ok()?))?;
+    Some(days * 86400 + secs)
 }
 
 /// Non-blocking exclusive OS lock on a session, held for the duration of the command so
@@ -98,6 +146,20 @@ pub fn lock(handle: &str, why: &str) -> Result<File> {
             ),
         )),
         Err(TryLockError::Error(e)) => Err(Error::transport(path.display(), e)),
+    }
+}
+
+/// Resolves once no agent-talk command holds the session lock: the command that observed a
+/// stopped run keeps it until it has reported the turn.
+pub async fn unlocked(handle: &str) -> Result<()> {
+    loop {
+        match lock(handle, "") {
+            Ok(_) => return Ok(()),
+            Err(e) if e.code == ErrorCode::Locked => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(e) => return Err(e),
+        }
     }
 }
 
@@ -161,35 +223,78 @@ impl Runs {
     }
 
     /// The turn of a run whose process ended without its end event (`result`,
-    /// `agent_settled`): `failed` when the exit status says so, else `unknown`, since the
-    /// agent's files may still hold a reply (Claude, Antigravity, pi; for pi only once its
-    /// session file does not end the turn, docs/agents/pi.md#sending-and-turn-end).
+    /// `agent_settled`): `interrupted` when `agent-talk stop` signalled it, which early in a
+    /// turn ends the process without that event; else `failed` when the exit status says so,
+    /// else `unknown`, since the agent's files may still hold a reply (Claude, Antigravity,
+    /// pi; for pi only once its session file does not end the turn,
+    /// docs/agents/pi.md#sending-and-turn-end).
     pub fn exited_turn(
         &self,
+        store: &Store,
+        receipt_id: &str,
         handle: String,
         turn_id: String,
         event: &str,
         status: Option<ExitStatus>,
-    ) -> Turn {
-        Turn {
+    ) -> Result<Turn> {
+        let stopped = store.stopped(receipt_id)?;
+        let program = self.program;
+        Ok(Turn {
             handle,
             turn_id,
-            status: if status.is_some_and(|s| !s.success()) {
+            status: if stopped {
+                TurnStatus::Interrupted
+            } else if status.is_some_and(|s| !s.success()) {
                 TurnStatus::Failed
             } else {
                 TurnStatus::Unknown
             },
             error: Some(json!({
-                "message": format!("{} exited without a {event} event", self.program),
+                "message": format!("{program} exited without a {event} event"),
                 "exit_code": status.and_then(|s| s.code()),
             })),
             final_text: None,
             duration_ms: None,
-            basis: Some(format!(
-                "the {} process agent-talk started exited without a {event} event",
-                self.program
-            )),
+            basis: Some(if stopped {
+                format!(
+                    "agent-talk stop signalled the {program} process agent-talk started, which exited without a {event} event"
+                )
+            } else {
+                format!("the {program} process agent-talk started exited without a {event} event")
+            }),
+        })
+    }
+
+    /// `agent-talk stop` for the run of `receipt` (docs/behaviour.md#stopping): send its
+    /// process `signal` unless the run log has `ended` the turn, and return once the process
+    /// is gone and no command holds the session lock, so that the log is complete and a send
+    /// can follow.
+    pub async fn stop(
+        &self,
+        store: &Store,
+        receipt: &Receipt,
+        signal: Signal,
+        ended: impl Fn(&Path) -> bool,
+    ) -> Result<()> {
+        let id = &receipt.receipt_id;
+        let Some(pid) = running_child(store, id).await? else {
+            return Ok(());
+        };
+        if !ended(&self.log(id)) {
+            // Recorded first: a process signalled early in its turn can exit without an end
+            // event, and `exited_turn` then reads why.
+            store.insert_stop(id)?;
+            // ESRCH: the process is gone since the check above.
+            if let Some(p) = i32::try_from(pid).ok().and_then(Pid::from_raw)
+                && let Err(e) = rustix::process::kill_process(p, signal)
+                && e != rustix::io::Errno::SRCH
+            {
+                let what = format!("signal {} (pid {pid})", self.program);
+                return Err(Error::transport(what, e));
+            }
         }
+        exited(pid).await;
+        unlocked(&receipt.handle).await
     }
 
     /// Why the child of `receipt_id` exited before taking the message: its stderr, or how it
@@ -270,5 +375,18 @@ pub async fn tail(
             Some(status) => exited = Some(status),
             None => tokio::time::sleep(Duration::from_millis(50)).await,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ps_elapsed_time() {
+        assert_eq!(parse_etime("00:07"), Some(7));
+        assert_eq!(parse_etime("01:02:03"), Some(3723));
+        assert_eq!(parse_etime("2-01:02:03"), Some(2 * 86400 + 3723));
+        assert_eq!(parse_etime(""), None);
     }
 }

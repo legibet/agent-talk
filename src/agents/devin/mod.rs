@@ -16,18 +16,18 @@
 mod db;
 mod watch;
 
-use self::db::{Db, History};
+use self::db::{Db, End, History};
 use self::watch::Watch;
 use crate::agents::acp::{self, Conn};
 use crate::agents::child::{agent_cmd, cli_version, pid_alive};
 use crate::agents::history::{ReadPage, ReadQuery, cut, first_line};
 use crate::agents::lifecycle::{
-    ApprovalPolicy, approval_policy, bounded, note_waiting, reject, reject_unstarted, settle,
-    wait_receipt,
+    ApprovalPolicy, approval_policy, bounded, note_waiting, reject, reject_unstarted, request_stop,
+    settle, stop_receipt, stop_requested, wait_receipt,
 };
 use crate::agents::{
-    Agent, AgentStatus, Check, ListFilter, Operation, SendRequest, Settings, StartRequest, Wait,
-    WaitTarget, strip_provenance,
+    Agent, AgentStatus, Check, ListFilter, Operation, SendRequest, Settings, StartRequest, TurnRef,
+    Wait, strip_provenance,
 };
 use crate::model::{
     self, Error, ErrorCode, Loaded, Model, Observations, Outcome, Page, Progress, ReceiptState,
@@ -160,20 +160,23 @@ async fn apply(conn: &Conn, id: &str, change: &Settings, settings: &Settings) ->
     Ok(())
 }
 
-/// The deadline or a signal ended observation. The child dies with this command and would
-/// take the turn down with only its user node in the db; end it Devin's way instead, which
-/// leaves the cancelled tool call in the db when one ran, and answer the permission requests
-/// still open `cancelled`, as ACP requires after a cancel (docs/behaviour.md#approvals,
-/// docs/agents/devin.md#sending-and-turn-end).
-async fn wind_down(w: &mut Watch<'_>, conn: &mut Conn, id: &str) {
-    if w.ended() {
-        return;
-    }
+/// End the turn Devin's way, which leaves the cancelled tool call in the db when one ran:
+/// `session/cancel`, then `cancelled` to the permission requests still open, as ACP requires
+/// after a cancel (docs/behaviour.md#approvals, docs/agents/devin.md#sending-and-turn-end).
+/// The prompt's response follows.
+async fn cancel(w: &mut Watch<'_>, conn: &mut Conn, id: &str) -> Result<Result<Value>> {
     let _ = conn
         .notify("session/cancel", json!({"sessionId": id}))
         .await;
     w.cancel(conn).await;
-    let _ = tokio::time::timeout(WIND_DOWN, w.finish(conn)).await;
+    tokio::time::timeout(WIND_DOWN, w.finish(conn))
+        .await
+        .unwrap_or_else(|_| {
+            Err(Error::new(
+                ErrorCode::Timeout,
+                "devin acp did not end the turn after session/cancel",
+            ))
+        })
 }
 
 impl<'a> Devin<'a> {
@@ -383,13 +386,28 @@ impl<'a> Devin<'a> {
             }
             w.finish(conn).await
         };
-        let mut res = bounded(deadline, observe).await;
-        if let Err(e) = &mut res
-            && matches!(e.code, ErrorCode::Timeout | ErrorCode::Interrupted)
-        {
-            wind_down(&mut w, conn, id).await;
-            e.message.push_str("; no Devin process outlives the command, so agent-talk ended the turn with session/cancel unless it finished first; wait --receipt reads how it ended from sessions.db");
-        }
+        // `agent-talk stop` reaches the turn through this command, which holds its connection
+        // (docs/behaviour.md#stopping).
+        let observed = tokio::select! {
+            res = bounded(deadline, observe) => Some(res),
+            () = stop_requested(self.store, intent.receipt_id) => None,
+        };
+        let res = match observed {
+            Some(mut res) => {
+                if let Err(e) = &mut res
+                    && matches!(e.code, ErrorCode::Timeout | ErrorCode::Interrupted)
+                {
+                    // The child dies with this command and would take the turn down with
+                    // only its user node in the db.
+                    if !w.ended() {
+                        let _ = cancel(&mut w, conn, id).await;
+                    }
+                    e.message.push_str("; no Devin process outlives the command, so agent-talk ended the turn with session/cancel unless it finished first; wait --receipt reads how it ended from sessions.db");
+                }
+                res
+            }
+            None => cancel(&mut w, conn, id).await,
+        };
         let note = match name {
             Some(n) => self.rename(conn, id, n).await,
             None => None,
@@ -536,6 +554,7 @@ impl Agent for Devin<'_> {
                 Operation::new("send", &cli.clone().and(store.clone())),
                 Operation::new("read", &store),
                 Operation::new("wait", &store),
+                Operation::new("stop", &Ok(())),
                 Operation::new(
                     "steer",
                     &Err("Devin joins a prompt into a running turn only on the connection that runs it, and its session lock keeps every other process out".into()),
@@ -707,11 +726,11 @@ impl Agent for Devin<'_> {
         })
     }
 
-    async fn wait(&self, id: &str, target: &WaitTarget, deadline: Instant) -> Result<Outcome> {
+    async fn wait(&self, id: &str, target: &TurnRef, deadline: Instant) -> Result<Outcome> {
         let h = handle(id);
         let (turn_id, receipt) = match target {
-            WaitTarget::Turn(t) => (t.clone(), self.store.receipt_by_turn(&h, t)?),
-            WaitTarget::Receipt(r) => {
+            TurnRef::Turn(t) => (t.clone(), self.store.receipt_by_turn(&h, t)?),
+            TurnRef::Receipt(r) => {
                 let rec = wait_receipt(self.store, &h, r)?;
                 // The client message id, recorded before submission.
                 (
@@ -749,8 +768,22 @@ impl Agent for Devin<'_> {
                     unaccepted = false;
                 }
                 if let Some(s) = span
-                    && let Some(t) = history.turn(h.clone(), s)
+                    && let Some(mut t) = history.turn(h.clone(), s)
                 {
+                    // A cancel before the turn's first step leaves no marker, so a later
+                    // prompt hides how the turn ended; agent-talk's own stop is on record
+                    // (docs/agents/devin.md#sending-and-turn-end).
+                    if history.spans[s].end == Some(End::Superseded)
+                        && let Some(r) = &receipt
+                        && self.store.stopped(&r.receipt_id)?
+                    {
+                        t.status = TurnStatus::Interrupted;
+                        t.error = None;
+                        t.basis = Some(
+                            "sessions.db: the next prompt came before an end, and agent-talk stop had cancelled the turn"
+                                .into(),
+                        );
+                    }
                     return Ok(t);
                 }
                 if span.is_none() && receipt.is_none() {
@@ -834,6 +867,14 @@ impl Agent for Devin<'_> {
             Vec::new(),
             Progress::Running,
         )
+    }
+
+    /// The command that sent the turn holds its connection and cancels it
+    /// (docs/agents/devin.md#sending-and-turn-end).
+    async fn stop(&self, id: &str, target: &TurnRef) -> Result<()> {
+        let receipt = stop_receipt(self.store, &handle(id), target)?;
+        request_stop(self.store, &receipt.receipt_id).await?;
+        Ok(())
     }
 }
 

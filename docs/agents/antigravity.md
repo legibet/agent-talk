@@ -83,6 +83,11 @@ a killed run or a turn in an `agy acp` process.
 - `result` ends the turn, whatever its payload. `result.response` joins every response of the
   turn, commentary included, so the reply is the last response step's text. On a resumed
   conversation `result` reports conversation totals, so there is no `duration_ms`.
+- `stop` sends SIGINT to the `-p` process. agy 1.5.20 then kills the turn's tool process, sets the
+  conversation back to `IDLE` and emits a `result` with `finished_reason: interrupted` (its
+  `status` is `ERROR`), which is `interrupted`; any other `ERROR` result is `failed`. SIGTERM
+  does the same. The interrupted turn does not affect the `result` of later turns, and agy tells
+  the model about the interruption in a system message at the next turn.
 - A run that took the message and exited without `result` is `failed` when the sending command
   saw an unsuccessful exit status, else `unknown`.
 - `wait --receipt` recovers acceptance, the `result` and the denials from the run log; without

@@ -68,6 +68,15 @@ indicator, and a session waiting on a permission request still counts as running
   session is no longer active on a second read (`interrupted`). Anything else after an aborted
   row (its `idle`, a restart notice, more assistant rows) belongs to the same turn. History is
   re-read at each execution end of the session, since one execution can serve several messages.
+- **Stop** is `POST /api/session/{id}/interrupt`, which takes no message id: it interrupts
+  whatever execution the session runs (`{"interrupted": true}`, or `false` on an idle session),
+  kills its tool process and writes the aborted assistant row and an `idle` with
+  `outcome: interrupted` (2.4.2). So `stop` first establishes from history that the message was
+  delivered, that its execution has not ended, and that the execution's first input is an
+  agent-talk message. An execution the user's prompt started, or one that begins at a
+  `synthetic` row, is refused, and only a user message's id names a turn to stop. Every message
+  delivered into the execution ends with it, and messages still in the inbox stay there until
+  the next execution.
 - Every message delivered into one execution ends at the same `idle`, so one reply can cover
   several messages. The turn's reply is its last `final` message, else the last assistant text.
 
@@ -137,6 +146,13 @@ serves every session of a location, so its environment does not name the caller.
 
 ## Limitations
 
+- `stop` checks the execution and then interrupts the session, in two requests. An execution that
+  ends in between, with another starting at once from the inbox, would take the interrupt
+  instead; the service offers no interrupt that names an execution.
+- `stop` refuses when, since the last execution end that history shows, an aborted step is
+  followed by a user message or a `synthetic` row: the step may have ended an execution without
+  an `idle`, so history does not show whose execution runs now. A turn that goes on after a
+  service restart behind such a step is refused for the same reason.
 - A clean end of the event stream during `wait` re-reads history once before `E_TRANSPORT`.
 - History alone cannot tell a message-less reject from a graceful shutdown, a crash mid-step from
   a running step, a `shutdown` interrupt before the first step from steer batching, or a queued

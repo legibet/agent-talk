@@ -2,9 +2,10 @@
 //! provenance header, hop limit, agent dispatch, typed output.
 
 use crate::agents::history::ReadQuery;
+use crate::agents::lifecycle::bounded;
 use crate::agents::{
-    Adapter, Agent, AgentStatus, ListFilter, Outgoing, SendRequest, Settings, StartRequest, Wait,
-    WaitTarget, delivered,
+    Adapter, Agent, AgentStatus, ListFilter, Outgoing, SendRequest, Settings, StartRequest,
+    TurnRef, Wait, delivered,
 };
 use crate::model::{
     Caller, Error, ErrorCode, Message, Model, Outcome, ReceiptState, Result, Session,
@@ -20,6 +21,8 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(600);
+/// How long `stop` gives a turn to end once interrupted (docs/behaviour.md#stopping).
+const STOP_TIMEOUT: Duration = Duration::from_secs(30);
 /// Agent-to-agent hops allowed before a message is refused
 /// (docs/behaviour.md#provenance-and-hops).
 pub const MAX_HOPS: u32 = 3;
@@ -78,8 +81,13 @@ pub struct ReadArgs {
 
 pub struct WaitArgs {
     pub handle: String,
-    pub target: WaitTarget,
+    pub target: TurnRef,
     pub timeout: Duration,
+}
+
+pub struct StopArgs {
+    pub handle: String,
+    pub target: TurnRef,
 }
 
 /// Result of `status`: each agent's entry and who this shell's `new` and `send` would be
@@ -285,6 +293,16 @@ pub async fn wait(store: &Store, a: WaitArgs) -> Result<Outcome> {
     Adapter::named(store, name)?
         .wait(id, &a.target, deadline(a.timeout))
         .await
+}
+
+/// Interrupt the turn if it still runs, then report it as `wait` does
+/// (docs/behaviour.md#stopping).
+pub async fn stop(store: &Store, a: StopArgs) -> Result<Outcome> {
+    let (name, id) = split_handle(&a.handle)?;
+    let agent = Adapter::named(store, name)?;
+    let deadline = deadline(STOP_TIMEOUT);
+    bounded(Some(deadline), agent.stop(id, &a.target)).await?;
+    agent.wait(id, &a.target, deadline).await
 }
 
 /// The page of `all` after the cursor, among the models matching the query, sorted by id.

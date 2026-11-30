@@ -35,11 +35,12 @@ refused.
   span's `chat_message` records.
 - In the chain a turn ends at the first later `final` node, or `interrupted` at a tool node
   Devin's cancel marked `Canceled` or the user denied in the TUI (`Rejected {interactive:
-  true}`; after a rejection over ACP or in `-p` the model goes on). A prompt that comes before
-  any of them leaves the earlier turn
-  `unknown`: the process that took it died, or Devin answered both together (a prompt sent on the
-  holding connection mid-turn is inserted after the running tool result), and the chain does not
-  tell which.
+  true}`; after a rejection over ACP or in `-p` the model goes on), or at the system node a
+  cancel leaves after a reply it cut short (`telemetry.source: response_interrupted`,
+  3000.15.14). A prompt that comes before any of them leaves the earlier turn `unknown`: the
+  process that took it died, or Devin answered both together (a prompt sent on the holding
+  connection mid-turn is inserted after the running tool result), and the chain does not tell
+  which.
 - `new` is `session/new`, the settings, then the prompt. Devin writes the session row only at the
   first prompt, so a refused setting leaves just a lock file, and the error says so; the session
   is recorded as owned at `session/new`. `--name` is `_cognition.ai/session/rename` once the
@@ -89,7 +90,17 @@ it does not say.
   deadline or signal agent-talk ends the turn with `session/cancel`, then answers pending
   permission requests `cancelled`; the response comes `cancelled` at once. A cancel during a tool
   call, or while its permission request waits, leaves the assistant node and a `Canceled` tool
-  node, which later readers see; one before the first step leaves only the user node.
+  node, and one during a reply leaves the partial text and a system node "[Response interrupted
+  by user]" (`telemetry.source: response_interrupted`, 3000.15.14). Later readers end the turn
+  `interrupted` at either. A cancel before the first step leaves only the user node.
+- `stop` cannot cancel the turn itself: `session/cancel` works only on the connection that
+  prompted, and the lock admits no second process. It records a request in agent-talk's store,
+  which the command holding the turn reads within a second. That command cancels as it does at a
+  deadline and settles the receipt with the `cancelled` response, and `stop` returns once the
+  `devin acp` child has exited and the lock is free. A signal to the child is not used: the ACP
+  cancel also answers the turn's pending permission requests, and only the holding command can
+  send it. A cancel before the turn's first step leaves no marker in the chain, so once a later
+  prompt follows, `wait` tells that turn `interrupted` by the recorded stop.
 - `wait` on a turn no command is observing polls the db once a second until the turn ends, the
   deadline passes, or something proves nothing will write the end. For a receipt agent-talk ran,
   that is its recorded child gone, or not holding the session as far as `session/list` says

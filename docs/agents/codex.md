@@ -97,6 +97,18 @@ some client resumes, and the response's newest turn tells whether the thread is 
 - A turn ends at `turn/completed` with matching thread and turn id; the `idle` status change
   before it is not a turn end. `wait` observes a turn an accepted receipt names even while
   history is still empty, and refuses a turn id nobody vouches for.
+- **Stop** is `turn/interrupt {threadId, turnId}`, which the daemon takes from any connection for
+  a loaded thread, without a `thread/resume` (0.172.0). `stop` reads the turn first: it must be
+  in progress, and its first user message must carry the `clientId` of an agent-talk message. A
+  message steered into a turn comes later in it, so a turn the user started is refused. The
+  daemon checks `turnId` against the running turn and refuses a turn that ended in between
+  (`-32600`, `"no active turn to interrupt"` or `"expected active turn id ..."`), which `stop`
+  takes as ended.
+- After an interrupt the turn is `interrupted` at once, but a shell command it had started is not
+  killed: it runs to its own end as a child of the daemon, and its item is then appended to the
+  interrupted turn. Messages queued behind the turn stay queued and dormant (see above). The
+  next `send` runs its own message first, since it starts that item by id, and the queue then
+  drains the older ones after it.
 
 ## Approvals
 
@@ -141,6 +153,8 @@ Under approval policy `never`, Codex fails MCP tool calls unless the server entr
   share the turn id).
 - A thread held by another process (`codex exec`, a TUI outside the daemon, the desktop app, VS
   Code) is refused only at `thread/resume`, and `ls` shows it `unknown`, like a stopped thread.
+- `stop` does not end the commands of the turn it interrupts, and a message queued behind that
+  turn runs only after the next `send`, behind that send's message.
 - Only `send` starts a dormant queued item; `wait --receipt` on one left dormant earlier reports
   it `pending`.
 - A connection lost mid-`wait` ends with `E_TRANSPORT` without a history re-read.

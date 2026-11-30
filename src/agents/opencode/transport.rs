@@ -384,6 +384,13 @@ impl Service {
         Ok(active.data.unwrap_or_default().into_keys().collect())
     }
 
+    /// Interrupt the session's running execution, as the user's own client does; an idle
+    /// session is left as it is (docs/agents/opencode.md#sending-and-turn-end).
+    pub async fn interrupt(&self, session_id: &str) -> Result<()> {
+        let path = format!("/api/session/{session_id}/interrupt");
+        self.send(self.request(reqwest::Method::POST, &path)).await
+    }
+
     /// The session's pending permission requests, which a new subscription does not replay
     /// (docs/agents/opencode.md#approvals).
     pub async fn permissions(&self, session_id: &str) -> Result<Vec<Value>> {

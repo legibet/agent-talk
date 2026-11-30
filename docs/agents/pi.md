@@ -57,6 +57,10 @@ an own run lives, else `unknown`.
   extension can continue a run after one. The status comes from the newest assistant message's
   `stopReason`. While the process lives, `wait` reads only its run log, because the file may hold
   a failed message pi is about to retry.
+- **Stop** sends SIGTERM to the pi process. pi 1.7.0 then kills the turn's tool processes, writes
+  the assistant message with `stopReason: aborted` to the session file and exits within tens of
+  milliseconds, without `agent_settled`; `wait` reads the turn from the file as `interrupted`.
+  SIGINT is not used: it leaves the tool's process running and loses the partial reply.
 - **A process gone without `agent_settled`** that never took the message leaves the receipt
   `rejected` with pi's stderr (an unknown `--model` exits so, before any file exists). One that
   took it is read from the file; when the file does not end the turn, it is `failed` if the

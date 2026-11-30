@@ -87,6 +87,12 @@ impl RunResult {
         self.0["error"].as_str()
     }
 
+    /// SIGINT, which `agent-talk stop` sends, ended the turn
+    /// (docs/agents/antigravity.md#sending-and-turn-end).
+    fn interrupted(&self) -> bool {
+        self.0["finished_reason"] == "interrupted"
+    }
+
     /// Tools headless agy denied (not allow-listed in the user's settings.json); passed
     /// through as `Approval.raw`.
     fn denied_actions(&self) -> &[Value] {
@@ -164,7 +170,9 @@ impl Run {
         Some(model::Turn {
             handle,
             turn_id: self.turn_id().unwrap_or_default(),
-            status: if failed {
+            status: if result.interrupted() {
+                TurnStatus::Interrupted
+            } else if failed {
                 TurnStatus::Failed
             } else {
                 TurnStatus::Completed
@@ -303,6 +311,11 @@ mod tests {
         let t = r.turn("x".into()).unwrap();
         assert_eq!(t.status, TurnStatus::Failed);
         assert_eq!(t.error.unwrap()["status"], "ERROR");
+
+        // SIGINT, which `agent-talk stop` sends, during a tool step (agy 1.5.20).
+        let interrupted = r#"{"event":"result","result":{"conversation_id":"548798fd-2c97-4c6c-b7a0-e58fffd5cbdc","status":"ERROR","response":"","error":"interrupted","duration_seconds":7.573992,"num_turns":1,"finished_reason":"interrupted"}}"#;
+        let t = run(&[INIT, SLEEP_RUN[0], interrupted]).turn("x".into());
+        assert_eq!(t.unwrap().status, TurnStatus::Interrupted);
 
         // No result yet: no turn.
         assert!(run(&[INIT, SLEEP_RUN[0]]).turn("x".into()).is_none());

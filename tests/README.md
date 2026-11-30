@@ -1,17 +1,17 @@
 # Live regression harness
 
 `tests/live.py` runs the release `agent-talk` against the real agents and checks agent-talk's own
-end-to-end behaviour: receipts and their recovery, turn correlation, queue and steer, refusals,
-foreign holders, approvals, settings, paging and MCP. Facts about the agents themselves belong
-in `docs/agents/`, and the parsing rules in the unit tests (`cargo test`).
+end-to-end behaviour: receipts and their recovery, turn correlation, queue and steer, stop,
+refusals, foreign holders, approvals, settings, paging and MCP. Facts about the agents themselves
+belong in `docs/agents/`, and the parsing rules in the unit tests (`cargo test`).
 
     uv run tests/live.py (offline|codex|claude|opencode|grok|antigravity|pi|devin ... | all) [--keep]
 
-Every agent runs the same three checks, `start`, `converse` and `recover`, driven by its entry in
-`AGENTS`; the checks that only one agent has follow in its tier. A check belongs here when it
-covers behaviour of agent-talk that can break, through the CLI or MCP, and passes or fails the
-same way on any machine with the agent installed and logged in: no dependence on the user's
-permission rules, sandbox or other configuration. Grok runs in a `GROK_HOME` of its own for that
+Every agent runs the same five checks, `start`, `converse`, `recover`, `detach` and `stop`, driven
+by its entry in `AGENTS`; the checks that only one agent has follow in its tier. A check belongs
+here when it covers behaviour of agent-talk that can break, through the CLI or MCP, and passes or
+fails the same way on any machine with the agent installed and logged in: no dependence on the
+user's permission rules, sandbox or other configuration. Grok runs in a `GROK_HOME` of its own for that
 reason, with an `ask` rule for `touch` in its `config.toml`; prompts that must outlast a deadline count numbers instead of calling tools, except on
 Codex, where `sleep` runs under any sandbox.
 

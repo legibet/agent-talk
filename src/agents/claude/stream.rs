@@ -116,10 +116,17 @@ impl ResultEvent {
     pub fn turn(&self, handle: String, turn_id: String) -> model::Turn {
         let failed = self.subtype() != Some("success") || self.is_error();
         let ev = &self.0;
+        // SIGINT, which `agent-talk stop` sends, ends the turn `aborted_tools` or
+        // `aborted_streaming` (docs/agents/claude-code.md#sending-and-turn-end).
+        let aborted = ev["terminal_reason"]
+            .as_str()
+            .is_some_and(|r| r.starts_with("aborted"));
         model::Turn {
             handle,
             turn_id,
-            status: if failed {
+            status: if aborted {
+                TurnStatus::Interrupted
+            } else if failed {
                 TurnStatus::Failed
             } else {
                 TurnStatus::Completed
@@ -191,6 +198,24 @@ mod tests {
         assert_eq!(
             failed.turn("x".into(), "y".into()).status,
             TurnStatus::Failed
+        );
+        // SIGINT, which `agent-talk stop` sends (claude 2.1.332): the result of an aborted turn.
+        let aborted = RESULT
+            .replace(
+                r#""subtype":"success""#,
+                r#""subtype":"error_during_execution""#,
+            )
+            .replace(r#""is_error":false"#, r#""is_error":true"#)
+            .replace(
+                r#""terminal_reason":"completed""#,
+                r#""terminal_reason":"aborted_tools""#,
+            );
+        let StreamEvent::Result(aborted) = decode(&aborted).unwrap() else {
+            panic!("a result event");
+        };
+        assert_eq!(
+            aborted.turn("x".into(), "y".into()).status,
+            TurnStatus::Interrupted
         );
         // A result whose fields do not fit still ends the turn, without an init before it.
         let odd = RESULT

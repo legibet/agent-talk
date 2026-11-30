@@ -22,17 +22,19 @@ use self::transcript::{TurnEnd, head, live_branch, load, slug, transcript_turn, 
 use crate::agents::child::{Runs, cli_version, lock, pid_alive, tail};
 use crate::agents::history::{ReadPage, ReadQuery, cut, first_line};
 use crate::agents::lifecycle::{
-    ApprovalPolicy, bounded, note_waiting, record, reject_unstarted, settle, wait_receipt,
+    ApprovalPolicy, bounded, note_waiting, record, reject_unstarted, settle, stop_receipt,
+    wait_receipt,
 };
 use crate::agents::{
     Agent, AgentStatus, Check, ListFilter, Operation, Outgoing, SendRequest, Settings,
-    StartRequest, Wait, WaitTarget,
+    StartRequest, TurnRef, Wait,
 };
 use crate::model::{
     self, Approval, ApprovalOutcome, Error, ErrorCode, History, Loaded, Model, Observations,
     Outcome, Page, Progress, Result, Session, SessionState,
 };
 use crate::store::{NewIntent, Store};
+use rustix::process::Signal;
 use serde_json::json;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -140,6 +142,11 @@ enum Live {
     Foreign(AgentEntry),
 }
 
+/// Whether the run log has the `result` that ends its turn.
+fn ended(log: &Path) -> bool {
+    Run::from_log(log).result.is_some()
+}
+
 /// What this command observes of the `claude -p` turn it started.
 struct RunWatch {
     id: String,
@@ -236,8 +243,7 @@ impl<'a> Claude<'a> {
     /// Of the claude processes recorded for the session, the pid of one still running its
     /// turn: its run log has no `result` yet.
     fn own_run(&self, procs: &[(String, u32)]) -> Option<u32> {
-        self.runs
-            .running(procs, |log| Run::from_log(log).result.is_some())
+        self.runs.running(procs, ended)
     }
 
     /// Any process running this session, classified by agent-talk's pid records,
@@ -522,12 +528,17 @@ impl<'a> Claude<'a> {
             let e = Error::from_agent(ErrorCode::Precondition, e);
             return Err(reject_unstarted(self.store, receipt_id, e));
         }
-        Ok(match &run.result {
-            Some(r) => r.turn(handle(id), turn_id.into()),
-            None => self
-                .runs
-                .exited_turn(handle(id), turn_id.into(), "result", status),
-        })
+        match &run.result {
+            Some(r) => Ok(r.turn(handle(id), turn_id.into())),
+            None => self.runs.exited_turn(
+                self.store,
+                receipt_id,
+                handle(id),
+                turn_id.into(),
+                "result",
+                status,
+            ),
+        }
     }
 
     /// The turn `turn_id` of session `id` as its transcript shows it
@@ -632,6 +643,7 @@ impl Agent for Claude<'_> {
                 Operation::new("send", &cli.clone().and(agents)),
                 Operation::new("read", &transcripts),
                 Operation::new("wait", &Ok(())),
+                Operation::new("stop", &Ok(())),
                 Operation::new(
                     "steer",
                     &Err("Claude Code cannot add a message to a running turn".into()),
@@ -757,12 +769,12 @@ impl Agent for Claude<'_> {
         })
     }
 
-    async fn wait(&self, id: &str, target: &WaitTarget, deadline: Instant) -> Result<Outcome> {
+    async fn wait(&self, id: &str, target: &TurnRef, deadline: Instant) -> Result<Outcome> {
         check_id(id)?;
         let h = handle(id);
         let (turn_id, receipt) = match target {
-            WaitTarget::Turn(t) => (t.clone(), self.store.receipt_by_turn(&h, t)?),
-            WaitTarget::Receipt(r) => {
+            TurnRef::Turn(t) => (t.clone(), self.store.receipt_by_turn(&h, t)?),
+            TurnRef::Receipt(r) => {
                 let rec = wait_receipt(self.store, &h, r)?;
                 // The input line's uuid is the turn id
                 // (docs/agents/claude-code.md#sessions-and-history).
@@ -828,6 +840,16 @@ impl Agent for Claude<'_> {
             approvals,
             Progress::Running,
         )
+    }
+
+    /// SIGINT to the `claude -p` process of the turn: Claude ends the turn as Esc does in
+    /// its TUI, with a `result` (docs/agents/claude-code.md#sending-and-turn-end).
+    async fn stop(&self, id: &str, target: &TurnRef) -> Result<()> {
+        check_id(id)?;
+        let receipt = stop_receipt(self.store, &handle(id), target)?;
+        self.runs
+            .stop(self.store, &receipt, Signal::INT, ended)
+            .await
     }
 }
 

@@ -243,14 +243,14 @@ impl<'s> Watch<'s> {
         Ok(None)
     }
 
-    /// Events until the prompt runs; whether the turn ended first.
-    pub async fn until_running(&mut self, conn: &mut Conn) -> Result<bool> {
+    /// Events until the prompt runs; the end of the turn when it came first.
+    pub async fn until_running(&mut self, conn: &mut Conn) -> Result<Option<End>> {
         while !self.running() {
-            if self.step(conn).await?.is_some() {
-                return Ok(true);
+            if let Some(end) = self.step(conn).await? {
+                return Ok(Some(end));
             }
         }
-        Ok(false)
+        Ok(None)
     }
 
     /// One event, or the prompt's response; `Some` once the turn ended.

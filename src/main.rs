@@ -5,12 +5,12 @@ mod ops;
 mod store;
 
 use agents::history::ReadQuery;
-use agents::{Settings, Wait, WaitTarget};
+use agents::{Settings, TurnRef, Wait};
 use clap::{Args, Parser, Subcommand};
 use model::{Approval, Caller, CallerKind, Outcome, Receipt, Role, Turn};
 use ops::{
     DEFAULT_TIMEOUT, LsArgs, Models, ModelsArgs, NewArgs, Read, ReadArgs, SendArgs, Sessions,
-    Status, WaitArgs, caller_from_handle, env_var,
+    Status, StopArgs, WaitArgs, caller_from_handle, env_var,
 };
 use serde::Serialize;
 use serde_json::json;
@@ -85,6 +85,27 @@ impl WaitOpts {
             Wait::Turn(Instant::now() + Duration::from_secs(self.timeout))
         } else {
             Wait::Accepted(None)
+        }
+    }
+}
+
+/// The turn a command names.
+#[derive(Args)]
+struct TurnOpts {
+    /// Turn id, from a receipt or a message of read --json.
+    #[arg(long, required_unless_present = "receipt", conflicts_with = "receipt")]
+    turn: Option<String>,
+    /// Receipt id from a send or new.
+    #[arg(long)]
+    receipt: Option<String>,
+}
+
+impl TurnOpts {
+    fn target(self) -> TurnRef {
+        match (self.turn, self.receipt) {
+            (Some(t), _) => TurnRef::Turn(t),
+            (None, Some(r)) => TurnRef::Receipt(r),
+            (None, None) => unreachable!("clap requires --turn or --receipt"),
         }
     }
 }
@@ -183,15 +204,18 @@ enum Cmd {
     Wait {
         /// Session handle.
         handle: String,
-        /// Turn id.
-        #[arg(long, required_unless_present = "receipt", conflicts_with = "receipt")]
-        turn: Option<String>,
-        /// Receipt id from a send or new.
-        #[arg(long)]
-        receipt: Option<String>,
+        #[command(flatten)]
+        turn: TurnOpts,
         /// Seconds to wait.
         #[arg(long, default_value_t = DEFAULT_TIMEOUT.as_secs())]
         timeout: u64,
+    },
+    /// Interrupt a running turn that an agent-talk message started, and print how it ended.
+    Stop {
+        /// Session handle.
+        handle: String,
+        #[command(flatten)]
+        turn: TurnOpts,
     },
     /// Serve the same commands as MCP tools on stdio.
     Mcp {
@@ -374,19 +398,21 @@ async fn run(store: &Store, cmd: Cmd, json: bool) -> model::Result<()> {
         Cmd::Wait {
             handle,
             turn,
-            receipt,
             timeout,
         } => {
             let args = WaitArgs {
                 handle,
-                target: match (turn, receipt) {
-                    (Some(t), _) => WaitTarget::Turn(t),
-                    (None, Some(r)) => WaitTarget::Receipt(r),
-                    (None, None) => unreachable!("clap requires --turn or --receipt"),
-                },
+                target: turn.target(),
                 timeout: Duration::from_secs(timeout),
             };
             print(json, &ops::wait(store, args).await?, print_outcome);
+        }
+        Cmd::Stop { handle, turn } => {
+            let args = StopArgs {
+                handle,
+                target: turn.target(),
+            };
+            print(json, &ops::stop(store, args).await?, print_outcome);
         }
         Cmd::Mcp { .. } => unreachable!("handled in main"),
     }

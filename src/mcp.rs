@@ -1,15 +1,15 @@
-//! `agent-talk mcp`: the CLI's models, ls, new, send, read and wait as MCP tools on stdio.
+//! `agent-talk mcp`: the CLI's models, ls, new, send, read, wait and stop as MCP tools on stdio.
 //!
 //! Each tool builds the same arguments the CLI builds and calls the same operation in
 //! `ops`, so results are exactly what `--json` prints, and refusals are the CLI's error
 //! object returned as a tool error (`isError: true`), not a protocol error.
 
 use crate::agents::history::ReadQuery;
-use crate::agents::{Settings, Wait, WaitTarget};
+use crate::agents::{Settings, TurnRef, Wait};
 use crate::model::{self, Caller, Error, ErrorCode, Outcome};
 use crate::ops::{
     self, DEFAULT_TIMEOUT, LS_LIMIT, LsArgs, MODELS_LIMIT, Models, ModelsArgs, NewArgs, READ_LIMIT,
-    Read, ReadArgs, SendArgs, Sessions, WaitArgs, caller_from_handle, env_var,
+    Read, ReadArgs, SendArgs, Sessions, StopArgs, WaitArgs, caller_from_handle, env_var,
 };
 use crate::store::Store;
 use rmcp::handler::server::tool::schema_for_type;
@@ -39,6 +39,14 @@ turn may outlast the client's tool-call time limit, call new or send with wait=f
 returns the handle and receipt once the message is accepted, then call wait with the receipt. A \
 client may move a long call to the background and deliver its result when it returns; keep one \
 wait running per receipt.
+
+To end work that should not go on, such as a request that was wrong, call stop with the handle \
+and the receipt, then send the corrected request to the same session, which keeps its history. \
+To add information to work that should go on, send with steer instead. Cancelling a new or send \
+call does not stop its turn, and a call that has not returned has given no receipt: call read, \
+find the prompt you sent among the newest messages, and pass its turn_id to stop as turn. A \
+message that is still queued is not listed yet. The pending call then returns the interrupted \
+turn.
 
 If new or send times out or loses its connection, the message may already have been delivered, \
 and resending can duplicate it. When the error includes a receipt, use its receipt_id with wait \
@@ -176,8 +184,27 @@ struct WaitParams {
     timeout_s: Option<u64>,
 }
 
-fn invalid(message: &str) -> CallToolResult {
-    tool_error(&Error::new(ErrorCode::Precondition, message))
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct StopParams {
+    /// Session handle.
+    handle: String,
+    /// The turn_id of a returned turn or of a message from read. Mutually exclusive with receipt.
+    turn: Option<String>,
+    /// The receipt_id returned by new or send. Mutually exclusive with turn.
+    receipt: Option<String>,
+}
+
+/// The turn `wait` or `stop` names: exactly one of its id and a receipt.
+fn turn_ref(turn: Option<String>, receipt: Option<String>) -> Result<TurnRef, CallToolResult> {
+    match (turn, receipt) {
+        (Some(t), None) => Ok(TurnRef::Turn(t)),
+        (None, Some(r)) => Ok(TurnRef::Receipt(r)),
+        _ => Err(tool_error(&Error::new(
+            ErrorCode::Precondition,
+            "pass exactly one of receipt (the receipt_id from new or send) or turn (a turn_id from a returned turn or read)",
+        ))),
+    }
 }
 
 fn tool_error(e: &Error) -> CallToolResult {
@@ -431,14 +458,9 @@ impl Server {
         description = "Retrieve the result of a turn, waiting if it is still running or queued. Identify the turn by exactly one of receipt (the receipt_id from new or send) or turn (a turn_id), together with the session handle. Returns the turn with its reply in turn.final_text. A turn that has already ended returns immediately. After E_TIMEOUT, call wait again with the same arguments to continue observing."
     )]
     async fn wait(&self, Parameters(p): Parameters<WaitParams>) -> CallToolResult {
-        let target = match (p.turn, p.receipt) {
-            (Some(t), None) => WaitTarget::Turn(t),
-            (None, Some(r)) => WaitTarget::Receipt(r),
-            _ => {
-                return invalid(
-                    "pass exactly one of receipt (the receipt_id from new or send) or turn (a turn_id from a returned turn or read)",
-                );
-            }
+        let target = match turn_ref(p.turn, p.receipt) {
+            Ok(t) => t,
+            Err(e) => return e,
         };
         let args = WaitArgs {
             handle: p.handle,
@@ -446,6 +468,25 @@ impl Server {
             timeout: p.timeout_s.map_or(DEFAULT_TIMEOUT, Duration::from_secs),
         };
         self.exec(async move |store| ops::wait(store, args).await)
+            .await
+    }
+
+    #[tool(
+        title = "Stop turn",
+        output_schema = schema_for_type::<Outcome>(),
+        annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false),
+        description = "Interrupt a running turn that a message from new or send started. The session keeps its history and what the turn already did, and a send can follow at once. Identify the turn by exactly one of receipt (the receipt_id from new or send) or turn (a turn_id), together with the session handle. Returns the turn as wait does: turn.status is interrupted, or the turn's own outcome if it had already ended. Refused with E_PRECONDITION for a turn started in the user's own client, even when a message was steered into it, and for a message still queued behind another turn, which stays queued and runs later. After E_TIMEOUT, the agent has not ended the turn within 30 seconds; call wait for the outcome."
+    )]
+    async fn stop(&self, Parameters(p): Parameters<StopParams>) -> CallToolResult {
+        let target = match turn_ref(p.turn, p.receipt) {
+            Ok(t) => t,
+            Err(e) => return e,
+        };
+        let args = StopArgs {
+            handle: p.handle,
+            target,
+        };
+        self.exec(async move |store| ops::stop(store, args).await)
             .await
     }
 }

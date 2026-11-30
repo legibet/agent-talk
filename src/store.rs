@@ -1,4 +1,4 @@
-//! `~/.agent-talk/store.db`: intents, receipts, owned sessions, processes, approvals.
+//! `~/.agent-talk/store.db`: intents, receipts, owned sessions, processes, stops, approvals.
 //! One connection per command, owned by the command's main task.
 
 use crate::agents::{Outgoing, Settings};
@@ -44,6 +44,14 @@ CREATE TABLE IF NOT EXISTS processes (
     handle     TEXT NOT NULL,
     pid        INTEGER NOT NULL,
     started_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+-- The receipts whose turn `agent-talk stop` interrupted through an agent-talk process: the
+-- request to the command that holds the turn on its own connection (Grok in direct mode,
+-- Devin), which reads the row and cancels the turn, and the record of a signal to an agent
+-- child, which can exit without an end event (docs/behaviour.md#stopping).
+CREATE TABLE IF NOT EXISTS stops (
+    receipt_id   TEXT PRIMARY KEY REFERENCES intents(receipt_id),
+    requested_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 );
 CREATE TABLE IF NOT EXISTS approvals (
     id         INTEGER PRIMARY KEY,
@@ -374,6 +382,39 @@ impl Store {
                 |row| row.get(0),
             )
             .optional()?)
+    }
+
+    /// The process spawned for `receipt_id`, as `process`, with the seconds since it was
+    /// recorded: a process that started later than its record is another one that got the
+    /// pid.
+    pub fn process_age(&self, receipt_id: &str) -> Result<Option<(u32, u64)>> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT pid, MAX(0, unixepoch('now') - unixepoch(started_at)) FROM processes
+                 WHERE receipt_id = ?1",
+                params![receipt_id],
+                |row| Ok((row.get(0)?, row.get::<_, i64>(1)?.unsigned_abs())),
+            )
+            .optional()?)
+    }
+
+    /// `agent-talk stop` interrupts the turn of `receipt_id`: asks the command that holds it
+    /// to cancel it, or is about to signal its agent child.
+    pub fn insert_stop(&self, receipt_id: &str) -> Result<()> {
+        self.db.execute(
+            "INSERT OR IGNORE INTO stops (receipt_id) VALUES (?1)",
+            params![receipt_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn stopped(&self, receipt_id: &str) -> Result<bool> {
+        Ok(self.db.query_row(
+            "SELECT EXISTS (SELECT 1 FROM stops WHERE receipt_id = ?1)",
+            params![receipt_id],
+            |row| row.get(0),
+        )?)
     }
 
     pub fn insert_approval(&self, a: &Approval) -> Result<()> {

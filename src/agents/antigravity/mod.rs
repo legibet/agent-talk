@@ -27,11 +27,11 @@ use self::transcript::{
 use crate::agents::child::{Runs, agent_cmd, cli_version, lock, pid_alive, tail};
 use crate::agents::history::{ReadPage, ReadQuery, cut};
 use crate::agents::lifecycle::{
-    bounded, note_waiting, record, reject, reject_unstarted, settle, wait_receipt,
+    bounded, note_waiting, record, reject, reject_unstarted, settle, stop_receipt, wait_receipt,
 };
 use crate::agents::{
-    Agent, AgentStatus, Check, ListFilter, Operation, SendRequest, Settings, StartRequest, Wait,
-    WaitTarget,
+    Agent, AgentStatus, Check, ListFilter, Operation, SendRequest, Settings, StartRequest, TurnRef,
+    Wait,
 };
 use crate::model::{
     self, Approval, Error, ErrorCode, History, Loaded, Model, Observations, Outcome, Page,
@@ -39,6 +39,7 @@ use crate::model::{
 };
 use crate::store::{NewIntent, Store};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use rustix::process::Signal;
 use serde_json::json;
 use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
@@ -89,6 +90,11 @@ fn mismatch(ran_in: &str, wanted: &str) -> Error {
             handle(ran_in)
         ),
     )
+}
+
+/// Whether the run log has the `result` that ends its turn.
+fn ended(log: &Path) -> bool {
+    Run::from_log(log).result.is_some()
 }
 
 /// What this command observes of the `agy -p` run it started.
@@ -318,8 +324,7 @@ impl<'a> Antigravity<'a> {
     /// Of the conversation's recorded agy processes, the pid of one still running its
     /// turn: its run log has no `result` yet.
     fn own_run(&self, procs: &[(String, u32)]) -> Option<u32> {
-        self.runs
-            .running(procs, |log| Run::from_log(log).result.is_some())
+        self.runs.running(procs, ended)
     }
 
     /// Refuse while anything else has the conversation open. agent-talk's own children are
@@ -365,9 +370,14 @@ impl<'a> Antigravity<'a> {
             return Err(reject_unstarted(self.store, receipt_id, e));
         };
         let Some(turn) = run.turn(h.to_string()) else {
-            let turn = self
-                .runs
-                .exited_turn(h.to_string(), turn_id, "result", status);
+            let turn = self.runs.exited_turn(
+                self.store,
+                receipt_id,
+                h.to_string(),
+                turn_id,
+                "result",
+                status,
+            )?;
             return Ok((turn, Vec::new()));
         };
         let approvals = run.denials(h, receipt_id);
@@ -620,6 +630,7 @@ impl Agent for Antigravity<'_> {
                 Operation::new("send", &cli),
                 Operation::new("read", &store),
                 Operation::new("wait", &Ok(())),
+                Operation::new("stop", &Ok(())),
                 Operation::new(
                     "steer",
                     &Err("Antigravity CLI cannot add a message to a running turn".into()),
@@ -789,12 +800,12 @@ impl Agent for Antigravity<'_> {
         })
     }
 
-    async fn wait(&self, id: &str, target: &WaitTarget, deadline: Instant) -> Result<Outcome> {
+    async fn wait(&self, id: &str, target: &TurnRef, deadline: Instant) -> Result<Outcome> {
         check_id(id)?;
         let h = handle(id);
         let (turn_id, receipt) = match target {
-            WaitTarget::Turn(t) => (Some(t.clone()), self.store.receipt_by_turn(&h, t)?),
-            WaitTarget::Receipt(r) => {
+            TurnRef::Turn(t) => (Some(t.clone()), self.store.receipt_by_turn(&h, t)?),
+            TurnRef::Receipt(r) => {
                 let rec = wait_receipt(self.store, &h, r)?;
                 (rec.turn_id.clone(), Some(rec))
             }
@@ -870,6 +881,16 @@ impl Agent for Antigravity<'_> {
             approvals,
             Progress::Running,
         )
+    }
+
+    /// SIGINT to the agy process of the turn, which ends it with a `result` whose
+    /// `finished_reason` is `interrupted` (docs/agents/antigravity.md#sending-and-turn-end).
+    async fn stop(&self, id: &str, target: &TurnRef) -> Result<()> {
+        check_id(id)?;
+        let receipt = stop_receipt(self.store, &handle(id), target)?;
+        self.runs
+            .stop(self.store, &receipt, Signal::INT, ended)
+            .await
     }
 }
 

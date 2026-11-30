@@ -91,6 +91,29 @@ checks what is persisted, history or the run log of an agent-talk child, since t
 over, then observes until the turn ends or the deadline passes. `turn.basis` says how the end of a
 turn was established when it was not an end event on agent-talk's own connection.
 
+## Stopping
+
+`stop` names one turn as `wait` does and interrupts it if it still runs. It is for work that
+should not go on, such as a request that turned out wrong: stop the turn, then `send` the
+corrected request to the same session, which keeps its history and what the turn already did.
+
+- `stop` ends only a turn that an agent-talk message started, as the agent's own record of the
+  turn shows. A turn started in the user's client is the user's to end, even when an agent-talk
+  message was steered into it, and is refused with `E_PRECONDITION`. Who started the session
+  does not matter.
+- The result is the turn as `wait` reports it, normally `interrupted`. A turn that had already
+  ended is returned as it ended, so repeating `stop` is harmless. Both exit 0.
+- A message still queued behind another turn is refused with `E_PRECONDITION` and stays queued:
+  it has no turn to end, and agent-talk removes nothing from an agent's queue.
+- The interrupt is the agent's own: its interrupt request, ACP's `session/cancel`, or the signal
+  its CLI treats as an interrupt. The agent ends the turn and records it, and `stop` sends
+  nothing stronger. When the agent has not ended the turn within 30 seconds, `stop` fails with
+  `E_TIMEOUT`, and `wait` reports the outcome later.
+- A `send` can follow at once: where an agent-talk child ran the turn, `stop` returns only once
+  the child has exited and the session lock is free.
+- The whole turn ends, messages steered into it included. What happens to messages queued behind
+  it and to commands it had started differs between agents and is in each agent's document.
+
 ## Approvals
 
 Agents send an approval request to every attached client, and any one answer resolves it for all.
@@ -179,9 +202,9 @@ variable Devin inherited.
 
 `agent-talk mcp [--caller H]` is an ordinary stdio MCP server that the user registers once,
 globally. agent-talk never writes agent configuration or injects itself into a session, even
-where an agent's API allows per-session servers. It serves `models`, `ls`, `new`, `send`, `read`
-and `wait` with the JSON the CLI prints under `--json`; refusals are tool errors, not protocol
-errors. `new` requires `cwd`, because the server's working directory is not the caller's.
+where an agent's API allows per-session servers. It serves `models`, `ls`, `new`, `send`, `read`,
+`wait` and `stop` with the JSON the CLI prints under `--json`; refusals are tool errors, not
+protocol errors. `new` requires `cwd`, because the server's working directory is not the caller's.
 
 Code-mode clients call tools from a script and pass results on without the model reading them,
 so every tool declares an `outputSchema` generated from the CLI's types and returns
@@ -194,9 +217,9 @@ starts: the call returns the receipt at acceptance, and the server goes on obser
 declining permission requests on sessions agent-talk started, until it ends. A steer message that
 joins a running turn is observed only until it joined. A client's cancellation
 or tool timeout ends only the client's wait: the call runs on to its own end and never interrupts
-a turn. When the client closes stdin, the server exits once its running calls and kept turns have
-ended, however long that takes (a turn on the user's session may wait for the user to answer an
-approval).
+a turn, which only `stop` does. When the client closes stdin, the server exits once its running
+calls and kept turns have ended, however long that takes (a turn on the user's session may wait
+for the user to answer an approval).
 
 Only the CLI ends observation on Ctrl-C or SIGTERM. Once tokio listens for a signal, the default
 action is replaced for the life of the process, so the server keeps the default actions: a
@@ -212,7 +235,7 @@ Every refusal has a stable code; the agent's `code`, `message` and `data` are ke
 | ---------------- | --------------------------------------------------------------------------------------------- |
 | `E_NO_DAEMON`    | the agent's shared daemon or service is not running, or its registration is stale             |
 | `E_CAP_MISSING`  | a capability the operation needs is missing from the installed agent                          |
-| `E_PRECONDITION` | the agent rejected the request (stale turn, unknown session or receipt), or a settings change agent-talk does not allow |
+| `E_PRECONDITION` | the agent rejected the request (stale turn, unknown session or receipt), or a settings change or a stop agent-talk does not allow |
 | `E_LOCKED`       | another agent-talk command or child holds the session                                         |
 | `E_FOREIGN_LIVE` | a process agent-talk cannot talk to holds the session                                         |
 | `E_MAX_HOPS`     | hop depth exceeded                                                                            |
@@ -229,6 +252,10 @@ CLI exit codes: 0 ok, 2 refused with a stable code, 3 the deadline or a signal e
 - A connection lost mid-`wait` ends with `E_TRANSPORT`; recovery is `wait --receipt`.
 - Sender attribution cannot detect a daemon or service started from another agent's shell. A
   message through it is attributed to that agent's session, and its hop depth counted from there.
+- `stop` on a Grok direct-mode or Devin turn is carried out by the agent-talk process that holds
+  the turn. If that process is stuck, or runs a version from before `stop`, the turn is not
+  cancelled and `stop` ends with `E_TIMEOUT`. That process closes its agent child when the agent
+  has not answered the cancel within ten seconds, as at any deadline, and the turn dies with it.
 - Claude, Grok, Antigravity and pi identify a recorded agent-talk child by pid and an unfinished
   turn. After a crash and pid reuse, a session can stay `E_LOCKED` until the row ages out of the
   newest ten.

@@ -8,8 +8,9 @@
 //!
 //! Turns: a `user` node with `metadata.is_user_input` opens one, its turn id the client
 //! message id Devin stored for it, else its `message_id`. A turn ends at a final assistant
-//! node, or at a tool node Devin's cancel marked `Canceled` or the TUI user denied; a prompt
-//! that comes before any of them leaves it `unknown`, since the chain does not tell a dead
+//! node, at a tool node Devin's cancel marked `Canceled` or the TUI user denied, or at the
+//! system node a cancel leaves after a reply it cut short; a prompt that comes before any of
+//! them leaves it `unknown`, since the chain does not tell a dead
 //! process from two prompts answered together.
 
 use crate::agents::history::first_line;
@@ -127,6 +128,12 @@ fn is_canceled(n: &Value) -> bool {
     role(n) == "tool" && extension(n, "chisel/tool_failure")["reason"] == "Canceled"
 }
 
+/// The system node Devin appends when a cancel cuts a reply short, "[Response interrupted by
+/// user]" (docs/agents/devin.md#sending-and-turn-end).
+fn is_interrupt_notice(n: &Value) -> bool {
+    role(n) == "system" && n["metadata"]["telemetry"]["source"] == "response_interrupted"
+}
+
 /// A tool node whose call the user denied in the TUI, where Devin ends the turn. After a
 /// rejection over ACP or in `-p` (`interactive: false`) the model goes on.
 fn is_denied(n: &Value) -> bool {
@@ -148,7 +155,7 @@ fn turn_id(n: &Value) -> String {
 pub enum End {
     /// At this final assistant node.
     Completed(usize),
-    /// At this canceled or denied tool node.
+    /// At this canceled or denied tool node, or interrupt notice.
     Interrupted(usize),
     /// The next prompt came before either: the process that took this one died, or Devin
     /// answered both prompts together; the chain does not tell which.
@@ -178,7 +185,7 @@ impl History {
                         Some(End::Superseded)
                     } else if is_final(n) {
                         Some(End::Completed(j))
-                    } else if is_canceled(n) || is_denied(n) {
+                    } else if is_canceled(n) || is_denied(n) || is_interrupt_notice(n) {
                         Some(End::Interrupted(j))
                     } else {
                         None
@@ -297,7 +304,7 @@ impl History {
                 TurnStatus::Interrupted,
                 None,
                 Some(json!({"message": content(&self.nodes[j])})),
-                "sessions.db: a tool call canceled by session/cancel or denied in the TUI",
+                "sessions.db: a cancel, or a tool call denied in the TUI, ended the turn",
             ),
             End::Superseded => (
                 TurnStatus::Unknown,
@@ -422,6 +429,25 @@ mod tests {
             prompt("u6", Some("c6"), "still running"),
             assistant("a6", "", "tool_calls", &exec("exec:3#4", "make")),
         ])
+    }
+
+    /// A cancel during a reply leaves the partial text and a system node, which ends the
+    /// turn also once a later prompt follows (Devin 3000.15.14).
+    #[test]
+    fn a_cancel_mid_reply_ends_the_turn() {
+        let notice = json!({"message_id": "n", "role": "system", "content": "[Response interrupted by user]",
+            "metadata": {"telemetry": {"operation": "injection", "source": "response_interrupted"}}});
+        let mut partial = assistant("a1", "1\n2", "stop", &json!([]));
+        partial["metadata"]["finish_reason"] = Value::Null;
+        let h = History::new(vec![
+            prompt("u1", Some("c1"), "count"),
+            partial,
+            notice,
+            prompt("u2", Some("c2"), "hi"),
+            assistant("a2", "Hello.", "stop", &json!([])),
+        ]);
+        let ends: Vec<_> = h.spans.iter().map(|s| s.end).collect();
+        assert_eq!(ends, [Some(End::Interrupted(2)), Some(End::Completed(4))]);
     }
 
     /// A Deny in the TUI ends the turn at the tool node; a rejection over ACP does not

@@ -11,15 +11,16 @@
 mod history;
 mod transport;
 
-use self::history::{find_span, messages, turn_before};
+use self::history::{execution_start, find_span, messages, turn_before};
 use self::transport::{Event, Events, ModelRef, Service, SessionInfo};
 use crate::agents::history::{ReadPage, ReadQuery, RemoteHistory};
 use crate::agents::lifecycle::{
-    ApprovalPolicy, approval_policy, bounded, record, reject, resolve, settle, wait_receipt,
+    ApprovalPolicy, approval_policy, bounded, not_started_here, record, reject, resolve, settle,
+    wait_receipt,
 };
 use crate::agents::{
-    Agent, AgentStatus, Check, ListFilter, Operation, Outgoing, SendRequest, StartRequest, Wait,
-    WaitTarget,
+    Agent, AgentStatus, Check, ListFilter, Operation, Outgoing, SendRequest, StartRequest, TurnRef,
+    Wait,
 };
 use crate::model::{
     self, Approval, ApprovalOutcome, Error, ErrorCode, History, Loaded, Model, Observations,
@@ -439,7 +440,7 @@ impl Agent for OpenCode<'_> {
             agent: "opencode",
             version,
             shared: Some(shared),
-            operations: ["ls", "new", "send", "read", "wait", "steer", "name"]
+            operations: ["ls", "new", "send", "read", "wait", "stop", "steer", "name"]
                 .into_iter()
                 .map(|name| Operation::new(name, &service))
                 .collect(),
@@ -593,18 +594,13 @@ impl Agent for OpenCode<'_> {
         Ok(page)
     }
 
-    async fn wait(
-        &self,
-        session_id: &str,
-        target: &WaitTarget,
-        deadline: Instant,
-    ) -> Result<Outcome> {
+    async fn wait(&self, session_id: &str, target: &TurnRef, deadline: Instant) -> Result<Outcome> {
         let handle = handle(session_id);
         // `submit` records the message id as both client message id and turn id, so a
         // turn id is the message id.
         let (msg_id, receipt) = match target {
-            WaitTarget::Turn(t) => (t.clone(), self.store.receipt_by_turn(&handle, t)?),
-            WaitTarget::Receipt(r) => {
+            TurnRef::Turn(t) => (t.clone(), self.store.receipt_by_turn(&handle, t)?),
+            TurnRef::Receipt(r) => {
                 let rec = wait_receipt(self.store, &handle, r)?;
                 (rec.client_msg_id.clone(), Some(rec))
             }
@@ -635,6 +631,48 @@ impl Agent for OpenCode<'_> {
             w.approvals,
             progress,
         )
+    }
+
+    /// The service interrupts a session, not a turn, so the named turn is first found
+    /// running in an execution an agent-talk message started
+    /// (docs/agents/opencode.md#sending-and-turn-end).
+    async fn stop(&self, session_id: &str, target: &TurnRef) -> Result<()> {
+        let handle = handle(session_id);
+        let msg_id = match target {
+            TurnRef::Turn(t) => t.clone(),
+            TurnRef::Receipt(r) => wait_receipt(self.store, &handle, r)?.client_msg_id,
+        };
+        let svc = self.connect().await?;
+        let mut w = Watch::new(
+            session_id,
+            &msg_id,
+            ApprovalPolicy::Observe,
+            Delivery::Queued,
+        );
+        match self.lookup(&svc, &mut w).await? {
+            Lookup::Done(_) => return Ok(()),
+            Lookup::Unfinished if w.delivery == Delivery::Delivered => {}
+            Lookup::Unfinished => {
+                return Err(Error::new(
+                    ErrorCode::Precondition,
+                    "the message still waits in the session's inbox; stop ends a running turn",
+                ));
+            }
+            Lookup::Absent => {
+                return Err(Error::new(
+                    ErrorCode::Precondition,
+                    "message not found in this session's history or inbox",
+                ));
+            }
+        }
+        let started_here = match execution_start(&svc, session_id, &msg_id).await? {
+            Some(first) => self.store.sender_of(&first)?.is_some(),
+            None => false,
+        };
+        if !started_here {
+            return Err(not_started_here(&handle, &msg_id));
+        }
+        svc.interrupt(session_id).await
     }
 }
 

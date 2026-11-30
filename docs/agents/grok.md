@@ -97,6 +97,25 @@ leader lists it `idle`, else `unknown`.
   `cancelled` and waits for the `cancelled` response.
 - Through a leader the turn continues after the command. The command and the MCP server still
   observe it to its end without `--wait`, so requests on sessions agent-talk started are declined.
+- `stop` takes only a turn that a receipt names; any other turn of the session is not
+  agent-talk's.
+- `stop` cannot cancel a direct-mode turn itself: the cancel works only on the connection of the
+  command that holds the turn. `stop` records a request in agent-talk's store, which that
+  command reads within a second; it cancels as it does at a deadline, and `stop` returns once the
+  `grok agent` child has exited and the session lock is free. A signal to the child is not used,
+  although SIGTERM ends the turn `cancelled` too (1.0.92): only the ACP cancel lets the holding
+  command answer a pending permission request, which a shutdown leaves recorded as resolved by
+  someone else.
+- `stop` on a turn in a leader is `session/cancel {sessionId}` from a client of its own, which
+  need not load the session (1.0.92). The leader ends the running prompt within milliseconds,
+  kills its tool process and withdraws a pending permission request without an answer; every
+  attached client gets the `cancelled` end. The cancel names no prompt, so `stop` first reads
+  `_x.ai/session/info`, which needs no load either: `runningPromptId` must be the turn's prompt
+  id, and that id must belong to an agent-talk message. A prompt listed in `heldPrompts.queued`
+  is refused as queued. Prompts queued behind the cancelled one run at once, as their own turns.
+- After a cancel mid-reply the partial text is in `updates.jsonl`, so `read` shows it, but not in
+  the model's context; a cancelled tool call is reported to the model as not executed, whatever
+  it had done (1.0.92).
 - `wait` on a turn agent-talk is not observing polls `updates.jsonl` for its `turn_completed`; a
   direct child that exited without one leaves the turn `interrupted` or `unknown`.
 
@@ -161,6 +180,14 @@ session); `tools/call` `_meta` carries no session
   to an idle session, the steered message queues behind that turn. An interject on idle sessions
   would close this window, but it would lose the prompt id that lets `wait --receipt` recover the
   message.
+- `stop` in a leader checks the running prompt and then cancels the session, in two messages. If
+  the turn ends in between, the cancel ends the prompt queued behind it; Grok has no cancel that
+  names a prompt.
+- A fallback turn that a steer started (`interject-fallback-<uuid>`) carries no agent-talk prompt
+  id, so `stop` refuses it.
+- The user line that opens a turn carries no prompt id, so until the turn writes an agent line,
+  `read` shows it under a temporary id (`line-<n>`), which `stop --turn` refuses. The receipt
+  names the turn from the start.
 - Unverified: leader behaviour with a grok.com subscription login (it may open a relay); whether
   `/new` in a leader TUI keeps the old session resident; the effect of `GROK_DISABLE_AUTOUPDATER` on
   a stdio agent.

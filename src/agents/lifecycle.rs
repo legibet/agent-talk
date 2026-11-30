@@ -2,6 +2,8 @@
 //! agent-talk's semantics, not an agent's, so they are implemented once here and the adapters
 //! supply the agent plumbing (docs/architecture.md#adapters).
 
+use crate::agents::TurnRef;
+use crate::agents::child::{exited, running_child};
 use crate::model::{
     Approval, ApprovalOutcome, Error, ErrorCode, Outcome, Progress, Receipt, ReceiptState, Result,
     Turn,
@@ -9,8 +11,12 @@ use crate::model::{
 use crate::store::Store;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::time::Instant;
+
+/// How often the command holding a turn looks for a stop request.
+const STOP_POLL: Duration = Duration::from_secs(1);
 
 /// How agent-talk treats approval requests that reach it while it observes a turn
 /// (docs/behaviour.md#approvals). Every subscribed client receives them, and any answer
@@ -100,6 +106,55 @@ pub fn wait_receipt(store: &Store, handle: &str, receipt_id: &str) -> Result<Rec
         return Err(e);
     }
     Ok(rec)
+}
+
+/// The receipt of the turn a `stop` names, for the agents whose turn runs in a child
+/// agent-talk spawned for the receipt: no receipt, no child to stop
+/// (docs/behaviour.md#stopping).
+pub fn stop_receipt(store: &Store, handle: &str, target: &TurnRef) -> Result<Receipt> {
+    match target {
+        TurnRef::Receipt(r) => wait_receipt(store, handle, r),
+        TurnRef::Turn(t) => store
+            .receipt_by_turn(handle, t)?
+            .ok_or_else(|| not_started_here(handle, t)),
+    }
+}
+
+/// `stop` refuses a turn that no agent-talk message started (docs/behaviour.md#stopping).
+pub fn not_started_here(handle: &str, turn_id: &str) -> Error {
+    Error::new(
+        ErrorCode::Precondition,
+        format!(
+            "no agent-talk message started turn {turn_id} of {handle}; stop ends only a turn that an agent-talk message started, and leaves any other to the client that runs it"
+        ),
+    )
+}
+
+/// `agent-talk stop` for a turn that needs the connection of the command that sent it (Grok
+/// in direct mode, Devin; docs/behaviour.md#stopping): leave the request for that command,
+/// which cancels the turn once it reads it (`stop_requested`), and return once its agent
+/// child is gone. `false` when no child holds the turn; nothing is asked then.
+pub async fn request_stop(store: &Store, receipt_id: &str) -> Result<bool> {
+    let Some(pid) = running_child(store, receipt_id).await? else {
+        return Ok(false);
+    };
+    store.insert_stop(receipt_id)?;
+    exited(pid).await;
+    Ok(true)
+}
+
+/// Resolves once `agent-talk stop` asked for the turn of `receipt_id` to end. The command
+/// that holds a Grok or Devin turn races its observation against this; the request comes
+/// from another process, so the store is polled (docs/architecture.md#adapters).
+pub async fn stop_requested(store: &Store, receipt_id: &str) {
+    loop {
+        match store.stopped(receipt_id) {
+            Ok(true) => return,
+            Ok(false) => {}
+            Err(e) => tracing::warn!("{e}"),
+        }
+        tokio::time::sleep(STOP_POLL).await;
+    }
 }
 
 /// Settle an observed turn. The receipt is reloaded; when the outcome is unknown

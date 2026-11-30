@@ -78,7 +78,10 @@ until they end.
 - the sessions agent-talk started and their settings;
 - the agent children it spawned, by pid, which is how a later command tells an agent-talk run
   from a foreign writer;
-- every approval request seen, and what happened to it.
+- every approval request seen, and what happened to it;
+- the receipts whose turn `stop` interrupted through an agent-talk process: the request to the
+  command that holds the turn, or the record of a signal to an agent child
+  ([Adapters](#adapters)).
 
 **Session locks.** Claude, Grok in direct mode, Antigravity and pi have no lock between
 processes: a second writer forks or overwrites the conversation. agent-talk therefore takes an OS
@@ -110,10 +113,10 @@ matters, and one artifact per platform keeps installation simple.
 | `model.rs`            | agent-neutral types and error codes                                                     |
 | `store.rs`            | `store.db`                                                                              |
 | `agents/mod.rs`       | the adapter interface, request types, provenance header                                 |
-| `agents/lifecycle.rs` | receipt and approval lifecycle, observation bounds (deadline, signals)                  |
+| `agents/lifecycle.rs` | receipt and approval lifecycle, observation bounds (deadline, signals), stop requests   |
 | `agents/history.rs`   | read paging; remote history shared by Codex and OpenCode                                |
 | `agents/acp.rs`       | an ACP agent child (JSON-RPC over its stdio), shared by Grok and Devin                  |
-| `agents/child.rs`     | agent CLI children: environment, version, session lock, run logs                        |
+| `agents/child.rs`     | agent CLI children: environment, version, session lock, run logs, the stop signal       |
 | `agents/decode.rs`    | tolerant field decoders                                                                 |
 | `agents/<agent>/`     | one adapter per agent                                                                   |
 
@@ -143,6 +146,25 @@ command that observes the turn subscribes before it submits, so no event of the 
 **No tight polling.** Observation uses the agents' event streams. agent-talk polls only where no
 event source exists: session files of turns it is not running, its own run logs, and the few
 agent states that have no event (each adapter's doc names them).
+
+**Stopping follows who holds the turn.** `stop` ([behaviour.md](behaviour.md#stopping)) uses the
+interrupt that reaches the process running the turn:
+
+- a shared agent process (Codex daemon, OpenCode service, Grok leader) takes the agent's
+  interrupt request from any client, so `stop` connects and sends it;
+- a turn on an agent-talk command's ACP connection (Grok in direct mode, Devin) can only be
+  cancelled on that connection. `stop` writes a request to `store.db`, which the holding command
+  polls once a second, since the store is the only channel two agent-talk processes share. That
+  command sends `session/cancel` and settles the receipt as at any end of the turn;
+- a detached agent child (Claude, Antigravity, pi) gets the signal its CLI treats as an
+  interrupt, unless its run log already shows the end of the turn. The stop is recorded in
+  `store.db` before the signal, because a CLI signalled early in a turn can exit without its end
+  event, and that run is then `interrupted` instead of `unknown`.
+
+In the last two cases the child is known by its recorded pid, which may have been reused, so
+`stop` acts only when the process has run as long as the record is old (`ps` elapsed time). It
+returns once the child has exited and the session lock is free, and takes no session lock
+itself, since it writes nothing to the session.
 
 **History is paged to the answer.** `read` and turn lookup follow the agent's cursor, newest
 first, until the page is full, the turn is found or history ends, because the wanted turn is

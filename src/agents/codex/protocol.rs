@@ -381,6 +381,16 @@ pub fn nothing_dormant(e: &Error) -> bool {
     })
 }
 
+/// `turn/interrupt` found the named turn no longer running: nothing runs, or another turn
+/// does (docs/agents/codex.md#sending-and-turn-end).
+pub fn not_active(e: &Error) -> bool {
+    e.agent_error.as_ref().is_some_and(|v| {
+        v.code == -32600
+            && (v.message == "no active turn to interrupt"
+                || v.message.starts_with("expected active turn id "))
+    })
+}
+
 /// `thread/resume` refused because another app-server process holds the thread's
 /// cross-process writer lock (`~/.codex/thread-writer-locks/<id>.lock` on 0.160.0;
 /// docs/agents/codex.md#writers-and-liveness). Becomes `E_FOREIGN_LIVE`; the Codex error
@@ -613,6 +623,18 @@ mod tests {
         assert!(nothing_dormant(&error(behind)));
         assert!(!nothing_dormant(&error(STALE_STEER)));
         assert!(!nothing_dormant(&error(NO_EXPERIMENTAL)));
+    }
+
+    /// `stop` treats only the two refusals that mean "this turn no longer runs" as nothing
+    /// to interrupt (app-server 0.172.0).
+    #[test]
+    fn not_active_errors() {
+        let idle = r#"{"error":{"code":-32600,"message":"no active turn to interrupt"},"id":5}"#;
+        let other = r#"{"error":{"code":-32600,"message":"expected active turn id 01a12b26-bedd-71f3-a3f5-bd73360b8677 but found 01a12b27-0c4e-7a40-9d50-3a4a5d1f2b11"},"id":5}"#;
+        let unloaded = r#"{"error":{"code":-32600,"message":"thread not found: 01a12b26-bedd-71f3-a3f5-bd73360b8677"},"id":5}"#;
+        assert!(not_active(&error(idle)));
+        assert!(not_active(&error(other)));
+        assert!(!not_active(&error(unloaded)));
     }
 
     /// Settings a turn does not change are left out, not sent as `null`.

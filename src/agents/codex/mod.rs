@@ -7,17 +7,18 @@ use self::protocol::{
     ALL_SOURCE_KINDS, AgentMessage, AgentPhase, CursorPage, DEFAULT_SOURCE_KINDS, Item,
     ItemNotification, ModelInfo, QueuedEntry, Thread, ThreadQueueAddResponse, ThreadStartResponse,
     ThreadStatus, TurnCompletedNotification, TurnResponse, TurnStartParams, deny_response,
-    history_not_ready, nothing_dormant, resume_error, resume_latest_turn, text_input,
+    history_not_ready, not_active, nothing_dormant, resume_error, resume_latest_turn, text_input,
 };
 use self::transport::{Conn, Event, ServerRequest, decode};
 use crate::agents::child::{agent_cmd, cli_version};
 use crate::agents::history::{ReadPage, ReadQuery, RemoteHistory, first_line};
 use crate::agents::lifecycle::{
-    ApprovalPolicy, approval_policy, bounded, record, reject, resolve, settle, wait_receipt,
+    ApprovalPolicy, approval_policy, bounded, not_started_here, record, reject, resolve, settle,
+    wait_receipt,
 };
 use crate::agents::{
-    Agent, AgentStatus, Check, ListFilter, Operation, SendRequest, Settings, StartRequest, Wait,
-    WaitTarget, strip_provenance,
+    Agent, AgentStatus, Check, ListFilter, Operation, SendRequest, Settings, StartRequest, TurnRef,
+    Wait, strip_provenance,
 };
 use crate::model::{
     self, Approval, ApprovalOutcome, Error, ErrorCode, History, Loaded, Message, Model,
@@ -69,7 +70,7 @@ impl Target {
 
 enum Lookup {
     Done(model::Turn),
-    Running,
+    Running(protocol::Turn),
     Absent,
 }
 
@@ -332,6 +333,28 @@ impl<'a> Codex<'a> {
         )
     }
 
+    /// What `wait` or `stop` looks for on the thread, and the receipt that names it.
+    fn target(&self, handle: &str, target: &TurnRef) -> Result<(Target, Option<String>)> {
+        Ok(match target {
+            TurnRef::Turn(t) => (
+                Target::Turn(t.clone()),
+                self.store.receipt_by_turn(handle, t)?.map(|r| r.receipt_id),
+            ),
+            TurnRef::Receipt(r) => {
+                let rec = wait_receipt(self.store, handle, r)?;
+                let target = match rec.turn_id {
+                    Some(t) => Target::Turn(t),
+                    None => Target::Client {
+                        client_id: rec.client_msg_id,
+                        receipt_id: rec.receipt_id.clone(),
+                        queued: false,
+                    },
+                };
+                (target, Some(rec.receipt_id))
+            }
+        })
+    }
+
     /// Search persisted history for the target, newest turn first (full items), until it
     /// is found or history ends (docs/architecture.md#adapters). A client id found in
     /// history is resolved to its turn.
@@ -376,7 +399,7 @@ impl<'a> Codex<'a> {
                 if found {
                     *target = Target::Turn(turn.id.clone());
                     return Ok(match turn.status {
-                        protocol::TurnStatus::InProgress => Lookup::Running,
+                        protocol::TurnStatus::InProgress => Lookup::Running(turn),
                         _ => Lookup::Done(to_turn(thread_id, turn)),
                     });
                 }
@@ -662,6 +685,7 @@ impl Agent for Codex<'_> {
                 Operation::new("send", &queue),
                 Operation::new("read", &daemon),
                 Operation::new("wait", &daemon),
+                Operation::new("stop", &daemon),
                 // Steer is turn/start, which `new` uses too.
                 Operation::new("steer", &daemon),
                 Operation::new("name", &daemon),
@@ -896,33 +920,9 @@ impl Agent for Codex<'_> {
         history.page(q, messages)
     }
 
-    async fn wait(
-        &self,
-        thread_id: &str,
-        target: &WaitTarget,
-        deadline: Instant,
-    ) -> Result<Outcome> {
+    async fn wait(&self, thread_id: &str, target: &TurnRef, deadline: Instant) -> Result<Outcome> {
         let handle = handle(thread_id);
-        let (mut target, receipt_id) = match target {
-            WaitTarget::Turn(t) => (
-                Target::Turn(t.clone()),
-                self.store
-                    .receipt_by_turn(&handle, t)?
-                    .map(|r| r.receipt_id),
-            ),
-            WaitTarget::Receipt(r) => {
-                let rec = wait_receipt(self.store, &handle, r)?;
-                let target = match rec.turn_id {
-                    Some(t) => Target::Turn(t),
-                    None => Target::Client {
-                        client_id: rec.client_msg_id,
-                        receipt_id: rec.receipt_id.clone(),
-                        queued: false,
-                    },
-                };
-                (target, Some(rec.receipt_id))
-            }
-        };
+        let (mut target, receipt_id) = self.target(&handle, target)?;
         let mut w = Watch::new(thread_id, approval_policy(self.store, &handle)?);
         let mut conn = self.connect().await?;
         let work = async {
@@ -965,6 +965,47 @@ impl Agent for Codex<'_> {
         let progress = target.progress();
         self.finish(conn, res, receipt_id.as_deref(), w, progress)
             .await
+    }
+
+    /// `turn/interrupt` names the turn, so the daemon itself leaves any other turn alone
+    /// (docs/agents/codex.md#sending-and-turn-end).
+    async fn stop(&self, thread_id: &str, target: &TurnRef) -> Result<()> {
+        let (mut target, _) = self.target(&handle(thread_id), target)?;
+        let conn = self.connect().await?;
+        let res = async {
+            let turn = match self.lookup(&conn, thread_id, &mut target).await? {
+                Lookup::Done(_) => return Ok(()),
+                Lookup::Running(turn) => turn,
+                Lookup::Absent => {
+                    return Err(Error::new(
+                        ErrorCode::Precondition,
+                        "no turn of this thread has taken the message yet (it may be queued); stop ends a running turn",
+                    ));
+                }
+            };
+            // The turn's first user message started it; one that joined later (a steer) does
+            // not make the turn agent-talk's.
+            let starter = turn.items.iter().find_map(|i| match i {
+                Item::User(u) => Some(u),
+                _ => None,
+            });
+            let started_here = match starter.and_then(|u| u.client_id.as_deref()) {
+                Some(client_id) => self.store.sender_of(client_id)?.is_some(),
+                None => false,
+            };
+            if !started_here {
+                return Err(not_started_here(&handle(thread_id), &turn.id));
+            }
+            let params = json!({"threadId": thread_id, "turnId": turn.id});
+            match conn.request("turn/interrupt", params).await {
+                // The turn ended since the lookup; `wait` reports how.
+                Err(e) if not_active(&e) => Ok(()),
+                r => r.map(|_| ()),
+            }
+        }
+        .await;
+        conn.close().await;
+        res
     }
 }
 

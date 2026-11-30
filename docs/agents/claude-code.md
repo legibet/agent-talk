@@ -63,6 +63,16 @@ the listing, since a dropped entry could be the writer; an absent one is accepte
   turn whose last assistant line is one Claude wrote for a refused API request
   (`isApiErrorMessage`) is `failed`, though the TUI closes it with `turn_duration` too.
   Liveness is checked before the read, so a read after every writer is gone is complete.
+- `stop` sends SIGINT to the `claude -p` process, which 2.1.332 handles as the TUI handles Esc:
+  within about a second it kills the turn's tool processes, writes `[Request interrupted by
+  user]` to the transcript, emits a `result` and exits 0. That `result` has `subtype:
+  error_during_execution` and a `terminal_reason` of `aborted_tools` or `aborted_streaming`, so
+  a `result` whose `terminal_reason` starts with `aborted` is `interrupted` and any other error
+  result `failed`. SIGTERM and SIGHUP end the process without a `result` and without the partial
+  reply, hence SIGINT. A SIGINT within about a second of `system/init` leaves no `result`
+  either; agent-talk records the stop before the signal and reports that turn `interrupted` too.
+  Claude kills the tool's shell, a process group of its own, so the signal goes to the pid
+  alone. In the next turn the model sees the interrupted tool call as one the user rejected.
 - Claude has no steer and no queue. A running turn's process holds the session, so a send is
   refused as above, with or without `--steer`. A line written to that process's stdin would be
   absorbed into the turn or become the next turn, at Claude's discretion.

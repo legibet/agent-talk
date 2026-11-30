@@ -18,19 +18,19 @@ use self::sessions::{Active, Summary};
 use self::updates::{History, first_prompt};
 use self::watch::{End, Watch};
 use crate::agents::acp::{self, Conn};
-use crate::agents::child::{agent_cmd, cli_version, lock, pid_alive};
+use crate::agents::child::{agent_cmd, cli_version, lock, pid_alive, unlocked};
 use crate::agents::history::{ReadPage, ReadQuery, cut, first_line};
 use crate::agents::lifecycle::{
-    ApprovalPolicy, approval_policy, bounded, note_waiting, reject, reject_unstarted, settle,
-    wait_receipt,
+    ApprovalPolicy, approval_policy, bounded, not_started_here, note_waiting, reject,
+    reject_unstarted, request_stop, settle, stop_requested, wait_receipt,
 };
 use crate::agents::{
-    Agent, AgentStatus, Check, ListFilter, Operation, SendRequest, Settings, StartRequest, Wait,
-    WaitTarget, strip_provenance,
+    Agent, AgentStatus, Check, ListFilter, Operation, SendRequest, Settings, StartRequest, TurnRef,
+    Wait, strip_provenance,
 };
 use crate::model::{
-    self, Error, ErrorCode, Loaded, Model, Observations, Outcome, Page, Progress, ReceiptState,
-    Result, Session, SessionState, TurnStatus,
+    self, Error, ErrorCode, Loaded, Model, Observations, Outcome, Page, Progress, Receipt,
+    ReceiptState, Result, Session, SessionState, TurnStatus,
 };
 use crate::store::{NewIntent, Store};
 use serde_json::{Value, json};
@@ -392,6 +392,32 @@ impl<'a> Grok<'a> {
         Ok((Route::Direct { _lock: lock }, conn))
     }
 
+    /// The turn `wait` or `stop` names, and the receipt of the message that became it.
+    fn target(&self, h: &str, target: &TurnRef) -> Result<(String, Option<Receipt>)> {
+        match target {
+            TurnRef::Turn(t) => Ok((t.clone(), self.store.receipt_by_turn(h, t)?)),
+            TurnRef::Receipt(r) => {
+                let rec = wait_receipt(self.store, h, r)?;
+                let turn_id = match (&rec.turn_id, rec.state) {
+                    (Some(t), _) => t.clone(),
+                    // Only a steer message is accepted without a turn: `_x.ai/interject`
+                    // carries no client id, so nothing in updates.jsonl names it.
+                    (None, ReceiptState::Accepted) => {
+                        return Err(Error::new(
+                            ErrorCode::Precondition,
+                            format!(
+                                "steer receipt {r} was accepted but the turn it joined was not seen; read {h} to find it"
+                            ),
+                        ));
+                    }
+                    // The promptId, recorded as the client message id before submission.
+                    (None, _) => rec.client_msg_id.clone(),
+                };
+                Ok((turn_id, Some(rec)))
+            }
+        }
+    }
+
     /// The session's working directory, from `summary.json`; it must still exist.
     fn session_cwd(dir: &Path) -> Result<String> {
         match sessions::summary(dir)?.info.cwd {
@@ -479,26 +505,33 @@ impl<'a> Grok<'a> {
             }
             w.finish(conn).await
         };
-        let mut res = bounded(deadline, observe).await;
-        let stopped = |e: &Error| matches!(e.code, ErrorCode::Timeout | ErrorCode::Interrupted);
-        let note = match route {
-            Route::Leader { leader, .. } => {
+        // `agent-talk stop` reaches a direct-mode turn through this command, which holds its
+        // connection; in a leader it cancels the turn there (docs/behaviour.md#stopping).
+        let observed = tokio::select! {
+            res = bounded(deadline, observe) => Some(res),
+            () = stop_requested(self.store, intent.receipt_id), if !shared => None,
+        };
+        let unfinished = |e: &Error| matches!(e.code, ErrorCode::Timeout | ErrorCode::Interrupted);
+        let (res, note) = match (observed, route) {
+            (None, _) => (cancel(&mut w, conn, id).await, None),
+            (Some(mut res), Route::Leader { leader, .. }) => {
                 if let Err(e) = &mut res
-                    && stopped(e)
+                    && unfinished(e)
                 {
                     e.message
                         .push_str("; the turn continues in the Grok leader");
                 }
-                self.leader_change(leader)
+                (res, self.leader_change(leader))
             }
-            Route::Direct { .. } => {
+            // The child dies with this command and would take the turn down mid-step.
+            (Some(mut res), Route::Direct { .. }) => {
                 if let Err(e) = &mut res
-                    && stopped(e)
+                    && unfinished(e)
                 {
-                    wind_down(&mut w, conn, id).await;
+                    let _ = cancel(&mut w, conn, id).await;
                     e.message.push_str("; in direct mode no process outlives the command, so agent-talk ended the turn with session/cancel unless it finished first; wait --receipt reads how it ended from updates.jsonl");
                 }
-                None
+                (res, None)
             }
         };
         let h = handle(id);
@@ -683,21 +716,28 @@ impl<'a> Grok<'a> {
     }
 }
 
-/// The deadline or a signal ended observation of a direct-mode prompt. The child dies
-/// with this command and would take the turn down mid-step; end it Grok's way instead,
-/// so updates.jsonl records turn_completed (stop_reason cancelled), and answer the
-/// permission requests still open `cancelled`, as ACP requires after a cancel
-/// (docs/behaviour.md#approvals). Grok 1.0.46 ignored a cancel sent before the prompt ran,
-/// hence the wait for it to start (docs/agents/grok.md#sending-and-turn-end).
-async fn wind_down(w: &mut Watch<'_>, conn: &mut Conn, id: &str) {
-    let ended = tokio::time::timeout(WIND_DOWN, w.until_running(conn)).await;
-    if !matches!(ended, Ok(Ok(true))) {
-        let _ = conn
-            .notify("session/cancel", json!({"sessionId": id}))
-            .await;
-        w.cancel(conn).await;
-        let _ = tokio::time::timeout(WIND_DOWN, w.finish(conn)).await;
+/// End a direct-mode prompt Grok's way, so that updates.jsonl records `turn_completed`
+/// (stop_reason cancelled): `session/cancel` once the prompt runs, since Grok 1.0.46 ignored
+/// an earlier one (docs/agents/grok.md#sending-and-turn-end), then `cancelled` to the
+/// permission requests still open, as ACP requires after a cancel
+/// (docs/behaviour.md#approvals). The prompt's end follows.
+async fn cancel(w: &mut Watch<'_>, conn: &mut Conn, id: &str) -> Result<End> {
+    let running = tokio::time::timeout(WIND_DOWN, w.until_running(conn)).await;
+    if let Ok(Ok(Some(end))) = running {
+        return Ok(end);
     }
+    let _ = conn
+        .notify("session/cancel", json!({"sessionId": id}))
+        .await;
+    w.cancel(conn).await;
+    tokio::time::timeout(WIND_DOWN, w.finish(conn))
+        .await
+        .unwrap_or_else(|_| {
+            Err(Error::new(
+                ErrorCode::Timeout,
+                "grok agent did not end the turn after session/cancel",
+            ))
+        })
 }
 
 impl Agent for Grok<'_> {
@@ -755,6 +795,7 @@ impl Agent for Grok<'_> {
                 Operation::new("send", &cli),
                 Operation::new("read", &store),
                 Operation::new("wait", &Ok(())),
+                Operation::new("stop", &Ok(())),
                 Operation::new("steer", &cli.clone().and(leader)),
                 Operation::new("name", &cli),
             ],
@@ -969,31 +1010,10 @@ impl Agent for Grok<'_> {
         })
     }
 
-    async fn wait(&self, id: &str, target: &WaitTarget, deadline: Instant) -> Result<Outcome> {
+    async fn wait(&self, id: &str, target: &TurnRef, deadline: Instant) -> Result<Outcome> {
         check_id(id)?;
         let h = handle(id);
-        let (turn_id, receipt) = match target {
-            WaitTarget::Turn(t) => (t.clone(), self.store.receipt_by_turn(&h, t)?),
-            WaitTarget::Receipt(r) => {
-                let rec = wait_receipt(self.store, &h, r)?;
-                let turn_id = match (&rec.turn_id, rec.state) {
-                    (Some(t), _) => t.clone(),
-                    // Only a steer message is accepted without a turn: `_x.ai/interject`
-                    // carries no client id, so nothing in updates.jsonl names it.
-                    (None, ReceiptState::Accepted) => {
-                        return Err(Error::new(
-                            ErrorCode::Precondition,
-                            format!(
-                                "steer receipt {r} was accepted but the turn it joined was not seen; read {h} to find it"
-                            ),
-                        ));
-                    }
-                    // The promptId, recorded as the client message id before submission.
-                    (None, _) => rec.client_msg_id.clone(),
-                };
-                (turn_id, Some(rec))
-            }
-        };
+        let (turn_id, receipt) = self.target(&h, target)?;
         let dir = sessions::require(&self.home, id)?;
         let path = dir.join("updates.jsonl");
         let mut unaccepted = receipt
@@ -1075,6 +1095,52 @@ impl Agent for Grok<'_> {
             Vec::new(),
             Progress::Running,
         )
+    }
+
+    /// A direct-mode turn is cancelled by the command that holds its connection. In a leader
+    /// any client can cancel, but `session/cancel` names no prompt, so the running prompt is
+    /// checked first (docs/agents/grok.md#sending-and-turn-end).
+    async fn stop(&self, id: &str, target: &TurnRef) -> Result<()> {
+        check_id(id)?;
+        let h = handle(id);
+        let (turn_id, receipt) = self.target(&h, target)?;
+        let Some(receipt) = receipt else {
+            return Err(not_started_here(&h, &turn_id));
+        };
+        if request_stop(self.store, &receipt.receipt_id).await? {
+            return unlocked(&h).await;
+        }
+        if self.leader()?.is_none() {
+            return Ok(());
+        }
+        // The client process needs some cwd; `_x.ai/session/info` reads a resident session
+        // without loading it.
+        let conn = self.connect(&std::env::temp_dir(), true).await?;
+        let info = json!({"sessionId": id});
+        let res = async {
+            let state = conn.request("_x.ai/session/info", info.clone()).await?;
+            let state = &state["result"];
+            let queued = state["heldPrompts"]["queued"].as_array();
+            if queued.is_some_and(|q| q.iter().any(|p| p == turn_id.as_str())) {
+                return Err(Error::new(
+                    ErrorCode::Precondition,
+                    "the message still waits in the session's queue; stop ends a running turn",
+                ));
+            }
+            if state["runningPromptId"].as_str() != Some(turn_id.as_str()) {
+                return Ok(());
+            }
+            if self.store.sender_of(&turn_id)?.is_none() {
+                return Err(not_started_here(&h, &turn_id));
+            }
+            conn.notify("session/cancel", info.clone()).await?;
+            // A round trip, so that the leader has read the cancel before this client leaves.
+            conn.request("_x.ai/session/info", info).await?;
+            Ok(())
+        }
+        .await;
+        conn.close().await;
+        res
     }
 }
 

@@ -45,6 +45,7 @@ agent-talk new claude --wait "list the failing tests"
 agent-talk send codex:<thread id> --wait "what are you working on?"
 agent-talk read opencode:<session id> --limit 4
 agent-talk wait codex:<thread id> --receipt <receipt id>
+agent-talk stop codex:<thread id> --receipt <receipt id>
 agent-talk models opencode deepseek
 agent-talk status
 ```
@@ -54,7 +55,7 @@ Every command accepts `--json` for machine-readable output. By default, a messag
 session is running a turn waits until the current reply ends. On Codex, on OpenCode and on Grok
 CLI through the leader, `--steer` delivers the message into the running turn, and the agent reads
 it at its next step. When the session is idle, a steered message starts a new turn like any other
-message.
+message. `stop` interrupts a running turn that an agent-talk message started.
 
 When an agent sends a message to another agent, agent-talk adds the first line
 `[from <handle> via agent-talk; answer in your final response]`, so that the receiving agent can
@@ -127,7 +128,8 @@ npx skills add legibet/agent-talk -g
 
 ## MCP
 
-`agent-talk mcp` serves `models`, `ls`, `new`, `send`, `read` and `wait` as MCP tools over stdio.
+`agent-talk mcp` serves `models`, `ls`, `new`, `send`, `read`, `wait` and `stop` as MCP tools over
+stdio.
 They return the same JSON as `--json`. Register it with your agent, for example:
 
 ```sh
