@@ -24,7 +24,8 @@ use tokio::time::Instant;
 #[command(
     name = "agent-talk",
     version,
-    about = "Send messages to agent sessions and read the replies"
+    about = "Send messages to agent sessions and read the replies",
+    after_help = "Exit codes: 0 ok, 2 refused or invalid arguments, 3 timeout or signal (outcome unknown), 4 transport failure."
 )]
 struct Cli {
     /// Print JSON instead of text.
@@ -37,29 +38,56 @@ struct Cli {
 /// Who is sending.
 #[derive(Args)]
 struct SenderOpts {
-    /// Handle of the session sending this; default: the session the shell runs in, if
-    /// known.
+    /// Handle of the sending session (<agent>:<id>); default: AGENT_TALK_CALLER or the
+    /// session the shell runs in, if known.
     #[arg(long)]
     from: Option<String>,
 }
 
-/// A session's model, effort and permissions.
+/// Initial model, effort and permissions for `new`.
 #[derive(Args)]
-struct SettingsOpts {
-    /// Model id as listed by models; default: the agent's on new, unchanged on send.
+struct NewSettingsOpts {
+    /// Model ID as listed by models; default: the agent's setting.
     #[arg(long)]
     model: Option<String>,
-    /// Reasoning effort, one of the model's values listed by models; default: the agent's
-    /// on new, unchanged on send.
+    /// Reasoning effort for the model (listed by models where available); default: the
+    /// agent's setting.
     #[arg(long)]
     effort: Option<String>,
-    /// Let the session act without asking for permission, from then on; default: the agent's
-    /// own permissions.
+    /// Allow file edits, commands and network access without approval prompts; default:
+    /// the agent's non-interactive permissions.
     #[arg(long)]
     full_access: bool,
 }
 
-impl SettingsOpts {
+impl NewSettingsOpts {
+    fn settings(self) -> Settings {
+        Settings {
+            model: self.model,
+            effort: self.effort,
+            full_access: self.full_access,
+        }
+    }
+}
+
+/// Settings changes for `send`.
+#[derive(Args)]
+struct SendSettingsOpts {
+    /// Set the session's model (sessions started by agent-talk only, not with --steer);
+    /// default: unchanged.
+    #[arg(long)]
+    model: Option<String>,
+    /// Set the session's reasoning effort (sessions started by agent-talk only, not with
+    /// --steer); default: unchanged.
+    #[arg(long)]
+    effort: Option<String>,
+    /// Enable full access on the session (sessions started by agent-talk only, not with
+    /// --steer); default: unchanged.
+    #[arg(long)]
+    full_access: bool,
+}
+
+impl SendSettingsOpts {
     fn settings(self) -> Settings {
         Settings {
             model: self.model,
@@ -71,7 +99,7 @@ impl SettingsOpts {
 
 #[derive(Args)]
 struct WaitOpts {
-    /// Wait for the turn to end and print it; the reply is its final_text.
+    /// Wait for the turn to end and print its status and reply (turn.final_text with --json).
     #[arg(long)]
     wait: bool,
     /// Seconds to wait with --wait.
@@ -91,11 +119,12 @@ impl WaitOpts {
 
 /// The turn a command names.
 #[derive(Args)]
+#[group(required = true, multiple = false)]
 struct TurnOpts {
-    /// Turn id, from a receipt or a message of read --json.
-    #[arg(long, required_unless_present = "receipt", conflicts_with = "receipt")]
+    /// Turn ID, from a command's output or read --json.
+    #[arg(long)]
     turn: Option<String>,
-    /// Receipt id from a send or new.
+    /// Receipt ID from new or send.
     #[arg(long)]
     receipt: Option<String>,
 }
@@ -112,14 +141,14 @@ impl TurnOpts {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Show each agent's installed version and which operations work now.
+    /// Show each agent's installed version, shared service state, available operations and
+    /// detected sender.
     Status,
-    /// List the models an agent can start a session on, with the effort values each
-    /// takes; one page per call, sorted by id.
+    /// List an agent's model IDs and their effort values, sorted by ID.
     Models {
         /// codex, claude, opencode, grok, antigravity, pi or devin.
         agent: String,
-        /// Only models whose id contains this text.
+        /// Case-insensitive substring filter on model ID.
         query: Option<String>,
         /// Models per page.
         #[arg(long, default_value_t = ops::MODELS_LIMIT)]
@@ -128,9 +157,9 @@ enum Cmd {
         #[arg(long)]
         cursor: Option<String>,
     },
-    /// List sessions, one page per call; pass a handle to send or read.
+    /// List sessions, newest first per agent.
     Ls {
-        /// Only this agent: codex, claude, opencode, grok, antigravity, pi or devin.
+        /// Filter by agent: codex, claude, opencode, grok, antigravity, pi or devin.
         #[arg(long)]
         agent: Option<String>,
         /// Only sessions in this working directory.
@@ -139,10 +168,10 @@ enum Cmd {
         /// Include sub-agent sessions and sessions of unknown origin.
         #[arg(long)]
         all: bool,
-        /// Sessions per page.
+        /// Sessions per agent per page.
         #[arg(long, default_value_t = ops::LS_LIMIT)]
         limit: u32,
-        /// Cursor printed by a previous page; needs --agent.
+        /// Cursor printed by a previous page (requires --agent).
         #[arg(long)]
         cursor: Option<String>,
     },
@@ -155,11 +184,11 @@ enum Cmd {
         /// Working directory of the session.
         #[arg(long, default_value = ".")]
         cwd: PathBuf,
-        /// Title shown by ls; Antigravity has none.
+        /// Title shown by ls (unsupported on antigravity).
         #[arg(long)]
         name: Option<String>,
         #[command(flatten)]
-        settings: SettingsOpts,
+        settings: NewSettingsOpts,
         #[command(flatten)]
         wait: WaitOpts,
         #[command(flatten)]
@@ -167,16 +196,17 @@ enum Cmd {
     },
     /// Send a message to a session; prints a receipt, or with --wait the finished turn.
     Send {
-        /// Session handle from ls or new.
+        /// Session handle (<agent>:<id>) from ls or new.
         handle: String,
         /// The message.
         text: String,
-        /// Deliver the message into the running turn instead of after the current reply. When
-        /// the session is idle, the message starts a new turn, as a plain send does
+        /// Deliver the message into the running turn instead of queuing it after the current
+        /// reply (codex, opencode, grok session in a live leader). When idle, starts a new turn
+        /// like a plain send.
         #[arg(long)]
         steer: bool,
         #[command(flatten)]
-        settings: SettingsOpts,
+        settings: SendSettingsOpts,
         #[command(flatten)]
         wait: WaitOpts,
         #[command(flatten)]
@@ -184,25 +214,25 @@ enum Cmd {
     },
     /// Read a session's newest messages, oldest first.
     Read {
-        /// Session handle.
+        /// Session handle (<agent>:<id>).
         handle: String,
         /// Messages per page.
         #[arg(long, default_value_t = ops::READ_LIMIT)]
         limit: usize,
-        /// Cursor printed by a previous page, for the messages before it.
+        /// Cursor printed by a previous page, for older messages.
         #[arg(long)]
         cursor: Option<String>,
-        /// Every message, including intermediate text and tool calls; by default only what
-        /// was sent and the final replies.
+        /// Include intermediate commentary, tool calls and runtime messages; default: prompts
+        /// and final replies.
         #[arg(long)]
         all: bool,
-        /// Print the agent's raw records of the span instead of messages.
+        /// Print the agent's raw records of the span instead of normalized messages.
         #[arg(long)]
         raw: bool,
     },
-    /// Wait for a turn to finish and print it; the reply is its final_text.
+    /// Wait for a turn to finish and print its status and reply (turn.final_text with --json).
     Wait {
-        /// Session handle.
+        /// Session handle (<agent>:<id>).
         handle: String,
         #[command(flatten)]
         turn: TurnOpts,
@@ -212,15 +242,15 @@ enum Cmd {
     },
     /// Interrupt a running turn that an agent-talk message started, and print how it ended.
     Stop {
-        /// Session handle.
+        /// Session handle (<agent>:<id>).
         handle: String,
         #[command(flatten)]
         turn: TurnOpts,
     },
-    /// Serve the same commands as MCP tools on stdio.
+    /// Serve models, ls, new, send, read, wait and stop as MCP tools on stdio.
     Mcp {
-        /// Attribute every send and new to this handle; default: the session that started
-        /// this server, if known.
+        /// Attribute every new and send to this handle; default: AGENT_TALK_CALLER or the
+        /// calling session, if detected.
         #[arg(long)]
         caller: Option<String>,
     },

@@ -322,7 +322,8 @@ pub struct Caller {
 pub enum CallerKind {
     /// An agent session, named by its handle.
     Agent,
-    /// Nothing configured: a person or an agent using the CLI without `--from`.
+    /// No sender identified (a person, or an agent without automatic attribution or an
+    /// explicit caller pin).
     Unknown,
     /// Input the agent's runtime injected (task notifications, reminders).
     Runtime,
@@ -395,16 +396,17 @@ pub struct Page<T> {
     pub next_cursor: Option<String>,
 }
 
-/// A model an agent can start a session on.
+/// A model an agent offers for `new` and `send`.
 #[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
 pub struct Model {
-    /// What `new --model` takes (OpenCode: `provider/model`).
+    /// Model ID accepted by `model` (for example `provider/model` on OpenCode and pi).
     pub id: String,
-    /// What `new --effort` takes with this model; empty when it has no effort setting.
+    /// Effort values accepted with this model; empty when the model has no effort setting or
+    /// the agent does not list per-model efforts (Devin).
     pub efforts: Vec<String>,
 }
 
-/// Result of `new`, `send` and `wait`.
+/// Result of `new`, `send`, `wait` and `stop`.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct Outcome {
     pub handle: String,
