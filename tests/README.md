@@ -18,7 +18,7 @@ Codex, where `sleep` runs under any sandbox.
 Every tier but `offline` makes real model calls, so name the tiers you need: the one for the
 adapter you changed, `offline` always, `all` before a release. CI runs `offline` on a runner with
 no agent installed, so its checks need none. Default models are gpt-6-luna, sonnet,
-deepseek/deepseek-flash, grok-4.7, gemini-4-neon, deepseek/deepseek-flash and swe-2-high (at
+deepseek/deepseek-flash, grok-4.7, gemini-4-neon, deepseek/deepseek-flash and `swe-2-1-medium` (at
 effort medium); override them with `LIVE_CODEX_MODEL`, `LIVE_CLAUDE_MODEL`,
 `LIVE_OPENCODE_MODEL`, `LIVE_GROK_MODEL`, `LIVE_ANTIGRAVITY_MODEL`, `LIVE_PI_MODEL`,
 `LIVE_DEVIN_MODEL`. pi's `settings` also runs deepseek/deepseek-v4-pro as the model a user

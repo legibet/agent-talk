@@ -51,7 +51,7 @@ GROK_MODEL = os.environ.get("LIVE_GROK_MODEL", "grok-4.7")
 ANTIGRAVITY_MODEL = os.environ.get("LIVE_ANTIGRAVITY_MODEL", "gemini-4-neon")
 PI_MODEL = os.environ.get("LIVE_PI_MODEL", "deepseek/deepseek-flash")
 PI_OTHER_MODEL = os.environ.get("LIVE_PI_OTHER_MODEL", "deepseek/deepseek-v4-pro")
-DEVIN_MODEL = os.environ.get("LIVE_DEVIN_MODEL", "swe-2-high")
+DEVIN_MODEL = os.environ.get("LIVE_DEVIN_MODEL", "swe-2-1-medium")
 
 SESSION_VARS = (
     "CODEX_THREAD_ID",
