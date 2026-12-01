@@ -21,7 +21,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 /// The store, opened read-only in place. Devin keeps it in WAL mode with its `-wal` and
-/// `-shm` files present between runs (3000.11.92), so a read-only connection sees the
+/// `-shm` files present between runs (Devin 3000.15.14), so a read-only connection sees the
 /// committed state of every writer.
 pub struct Db {
     conn: Connection,
@@ -112,7 +112,7 @@ fn tool_calls(n: &Value) -> &[Value] {
 }
 
 /// An assistant reply that ends a turn: `finish_reason: stop` and no tool calls (`[]` or
-/// null on 3000.11.92). A `tool_calls` of another shape is not read as "none": an odd field
+/// null). A `tool_calls` of another shape is not read as "none": an odd field
 /// never ends a turn (docs/architecture.md#decoding-agent-records).
 fn is_final(n: &Value) -> bool {
     let no_calls = match &n["tool_calls"] {
@@ -369,8 +369,8 @@ fn tool_text(call: &Value, result: Option<&Value>) -> String {
 mod tests {
     use super::*;
 
-    // Nodes in the shape Devin 3000.11.92 writes them (.agents/findings/devin.md, "Sessions
-    // and history"), trimmed to the fields read.
+    // Nodes in the shape Devin 3000.15.14 writes them, trimmed to the fields read
+    // (docs/agents/devin.md#sessions-and-history).
 
     fn prompt(id: &str, client: Option<&str>, text: &str) -> Value {
         let mut n = json!({"message_id": id, "role": "user", "content": text,
@@ -451,7 +451,7 @@ mod tests {
     }
 
     /// A Deny in the TUI ends the turn at the tool node; a rejection over ACP does not
-    /// (Devin 3000.12.43).
+    /// (Devin 3000.15.14).
     #[test]
     fn a_tui_denial_ends_the_turn() {
         let rejected = |interactive: bool| json!({"chisel/tool_failure": {"reason": {"Rejected": {"interactive": interactive}}}});

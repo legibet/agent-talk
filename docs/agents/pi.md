@@ -2,7 +2,7 @@
 
 agent-talk runs one `pi --mode json` process per `new` or `send` and reads pi's session files for
 history, listings and the turns it is not running. pi has no shared process to join and no marker
-of a live one. Verified on pi 1.5.2, except the `--mode rpc` cases, last checked on 1.0.3.
+of a live one. Verified on pi 1.7.0.
 
 ## Interface
 
@@ -12,22 +12,25 @@ so the text never meets argument parsing (`@file`, options). stdout is JSONL eve
 run log ([architecture.md](../architecture.md#local-state)); the process runs the turn to
 `agent_settled` and exits, with status 0 even when the turn failed.
 
-`--mode rpc` is not used: closing its stdin or SIGTERM aborts the running turn without persisting
-the partial reply, and what it adds (steer, abort) is reachable only from the process that holds
-its stdin, never from a later command.
+`--mode rpc` is not used. What it adds, steer and abort, is reachable only on the stdin of the
+process that runs the turn, never from a later command, and closing that stdin aborts the turn, so
+the process could not outlive the command that started it.
 
 ## Sessions and history
 
 - Files are `<agent dir>/sessions/--<cwd>--/<timestamp>_<id>.jsonl`, the agent dir being
-  `$PI_CODING_AGENT_DIR`, else `~/.pi/agent`. The timestamp has no `_` and an id may contain one,
-  so the id is everything after the first `_`. Ids are unique per directory only; a handle whose
-  id exists in two directories is refused (`E_PRECONDITION`).
+  `$PI_CODING_AGENT_DIR`, else `~/.pi/agent`. A pi process started with `--agent-dir <dir>`, the
+  flag form of the variable, keeps its sessions under that dir, which agent-talk does not see. The
+  timestamp has no `_` and an id may contain one, so the id is everything after the first `_`. Ids
+  are unique per directory only; a handle whose id exists in two directories is refused
+  (`E_PRECONDITION`).
 - `--session <path>` opens the file in place and runs in the directory its header records.
   `--session <id>` is not used: an id found only in another project's directory makes pi ask on
   stdin whether to fork, and json mode would read the prompt as the answer.
 - A custom session directory (`--session-dir`, `PI_CODING_AGENT_SESSION_DIR`, the `sessionDir`
   setting) is a flat layout agent-talk does not read. While the variable or the setting names one,
-  every operation but `models` is refused (`E_UNSUPPORTED`), and `status` names the directory.
+  every operation but `models` is refused (`E_UNSUPPORTED`), and `status` names the directory. A
+  `--session-dir` given to another pi process is not visible to agent-talk.
 - Entries form a tree (`id`, `parentId`); on load pi takes the file's last entry as the leaf. The
   live branch is the newest entry's ancestry; `read` and turns read from the file follow it, and
   `wait` refuses a turn off it (`E_PRECONDITION`) unless agent-talk ran the turn and its run log
@@ -38,12 +41,12 @@ its stdin, never from a later command.
 
 pi has no lock between processes and no marker of a live process, and it reads a session file
 only when it opens the session (at start, or `/resume` in a TUI): until then a process holding a
-session, a TUI included, does not see entries another process appends, its next message hangs off
-its own leaf, and the next load follows the file's last entry. agent-talk takes its session lock
-([architecture.md](../architecture.md#local-state)) and refuses a send while a pi process it
-started still runs the session (`E_LOCKED`). A session open in a TUI cannot be told from an idle
-one, so a send to it is not refused ([Limitations](#limitations)). `ls` reports `loaded: yes` while
-an own run lives, else `unknown`.
+session, a TUI included, does not see entries another process appends, its next entry (a message,
+or a model or thinking-level change) hangs off its own leaf, and the next load follows the file's
+last entry. agent-talk takes its session lock ([architecture.md](../architecture.md#local-state))
+and refuses a send while a pi process it started still runs the session (`E_LOCKED`). A session
+open in a TUI cannot be told from an idle one, so a send to it is not refused
+([Limitations](#limitations)). `ls` reports `loaded: yes` while an own run lives, else `unknown`.
 
 ## Sending and turn end
 
@@ -68,8 +71,8 @@ an own run lives, else `unknown`.
 - **From the file**, best effort, a turn ends at the first assistant entry on the live branch
   without tool calls, skipping one that a later `context_edit` hides (how pi's auto-retry leaves a
   failed message), or `unknown` at a later user message.
-- No `duration_ms`: pi stamps an assistant message when its request starts, and the `durationMs`
-  that 1.5.2 adds is that one request's, not the turn's.
+- No `duration_ms`: pi stamps an assistant message when its request starts, and its
+  `durationMs` is the length of that one request, not of the turn.
 
 ## Approvals
 
@@ -78,15 +81,16 @@ mode without blocking. `--full-access` changes nothing and is recorded as given.
 
 ## Settings
 
-- **Model** (`--model provider/model`): a resumed session takes the model of its newest model change
-  or assistant message, so `send` passes `--model` only when it is given one, and later loads, the
-  user's included, keep the change.
-- **Effort** (`--thinking`): a resumed session takes the level of its newest thinking-level entry.
-  pi 1.0.3 writes one only for a new session; 1.5.2 also writes one when a run's level differs
-  from the branch's, so there a change stays for later loads, the user's included. On a session
-  agent-talk started `send` passes the stored effort on every run, which 1.0.3 needs, and which
-  replaces a level the user set in a TUI meanwhile. The level pi records is the model's own
-  mapping of the one asked. An invalid level is only a warning.
+A resumed session restores its model and thinking level from the file, so `send` passes
+`--model` and `--thinking` only when it is given them. Later loads, the user's included, keep the
+change, and a model or level the user set in their own client stays until a send changes it.
+
+- **Model** (`--model provider/model`): a resumed session takes the model of its newest model
+  change or assistant message.
+- **Effort** (`--thinking`): a resumed session takes the level of its newest thinking-level entry,
+  clamped to the model's levels, and a run whose level differs from that one writes a new entry.
+  The level pi records is the model's own mapping of the one asked. An invalid level is only a
+  warning.
 - `models` reads the table of `pi --list-models` (every model of every provider with credentials)
   as `provider/model`, with pi's thinking levels as efforts for reasoning models.
 
@@ -100,9 +104,11 @@ through `agent-talk mcp` has no sender unless the server is pinned with `--calle
 ## Limitations
 
 - A send to a session open in a TUI branches the conversation: until the user reopens the
-  session there (`/resume`), the TUI shows neither the message nor its reply and its next
-  message starts a branch beside them, and whichever process writes last decides the branch the
-  next load continues, so a turn agent-talk sent can drop out of the session's context.
+  session there (`/resume`), the TUI shows neither the message nor its reply, and its next entry,
+  a message or a model or thinking-level change, starts a branch beside them. A send while the
+  TUI runs a turn hangs off that turn's newest entry, often a tool call whose result the TUI
+  writes later beside the send. Whichever process writes last decides the branch the next load
+  continues, so a turn agent-talk sent can drop out of the session's context.
   agent-talk cannot continue its own branch instead: that needs moving the leaf, which only the
   TUI user (`/resume`, then `/tree`) and extensions (`navigateTree`) can do.
 - Turn ends read from the file are best effort: no marker separates a running turn from one whose

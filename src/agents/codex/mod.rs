@@ -8,13 +8,14 @@ use self::protocol::{
     ItemNotification, ModelInfo, QueuedEntry, Thread, ThreadQueueAddResponse, ThreadStartResponse,
     ThreadStatus, TurnCompletedNotification, TurnResponse, TurnStartParams, deny_response,
     history_not_ready, not_active, nothing_dormant, resume_error, resume_latest_turn, text_input,
+    turns_newest_first,
 };
 use self::transport::{Conn, Event, ServerRequest, decode};
 use crate::agents::child::{agent_cmd, cli_version};
 use crate::agents::history::{ReadPage, ReadQuery, RemoteHistory, first_line};
 use crate::agents::lifecycle::{
-    ApprovalPolicy, approval_policy, bounded, not_started_here, record, reject, resolve, settle,
-    wait_receipt,
+    ApprovalPolicy, approval_policy, bounded, not_started_here, record, resolve, settle,
+    submit_failed, wait_receipt,
 };
 use crate::agents::{
     Agent, AgentStatus, Check, ListFilter, Operation, SendRequest, Settings, StartRequest, TurnRef,
@@ -27,15 +28,18 @@ use crate::model::{
 use crate::store::{NewIntent, Store};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::Duration;
 use tokio::time::Instant;
 
 const DUMMY_THREAD: &str = "00000000-0000-0000-0000-000000000000";
-/// How often `subscribe` retries `thread/resume`, a second apart, while a just-started
-/// thread's history is not readable yet.
-const RESUME_RETRIES: u32 = 10;
+/// How often and how far apart `subscribe` retries `thread/resume` while a just-started
+/// thread's history is not readable yet: the window lasts some tens of milliseconds
+/// (docs/agents/codex.md#sessions-and-history), and twenty retries 100 ms apart, two seconds
+/// of sleep besides the requests themselves, cover it many times.
+const RESUME_RETRIES: u32 = 20;
+const RESUME_RETRY_INTERVAL: Duration = Duration::from_millis(100);
 /// How long `send` waits for a `turn/started` after `thread/queue/add` on an idle thread
 /// before it starts the submission itself (`start_if_dormant`).
 const DORMANT_WINDOW: Duration = Duration::from_secs(2);
@@ -97,10 +101,10 @@ fn handle(thread_id: &str) -> String {
 
 fn approval_summary(method: &str, params: &Value) -> String {
     match method {
-        "item/commandExecution/requestApproval" | "execCommandApproval" => params["command"]
+        "item/commandExecution/requestApproval" => params["command"]
             .as_str()
             .map_or_else(|| "run a command".into(), |c| format!("run: {c}")),
-        "item/fileChange/requestApproval" | "applyPatchApproval" => params["reason"]
+        "item/fileChange/requestApproval" => params["reason"]
             .as_str()
             .map_or_else(|| "file change".into(), |r| format!("file change: {r}")),
         "item/permissions/requestApproval" => "additional permissions".into(),
@@ -121,14 +125,16 @@ impl<'a> Codex<'a> {
         Codex { store, socket }
     }
 
-    async fn connect(&self) -> Result<Conn> {
-        transport::connect(&self.socket).await
+    /// Connect to the daemon; the handshake ends at `deadline` at the latest.
+    async fn connect(&self, deadline: Option<Instant>) -> Result<Conn> {
+        transport::connect(&self.socket, deadline).await
     }
 
     /// Subscribe to the thread's events (`thread/resume`, which also loads a not-loaded
-    /// thread) and return its newest turn, without items. For about a second after `new`
+    /// thread) and return its newest turn, without items. For a moment after `new`
     /// the thread's history is not readable yet and the daemon cannot resume it; that is
-    /// retried once a second, at most `RESUME_RETRIES` times, within the caller's deadline.
+    /// retried every `RESUME_RETRY_INTERVAL`, at most `RESUME_RETRIES` times, within the
+    /// caller's deadline.
     /// A thread another app-server process holds is `E_FOREIGN_LIVE` (`resume_error`).
     async fn subscribe(&self, conn: &Conn, thread_id: &str) -> Result<Option<protocol::Turn>> {
         let mut params = resume_latest_turn(thread_id);
@@ -143,7 +149,7 @@ impl<'a> Codex<'a> {
             match conn.call("thread/resume", &params).await {
                 Err(e) if history_not_ready(&e) && retries < RESUME_RETRIES => {
                     retries += 1;
-                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    tokio::time::sleep(RESUME_RETRY_INTERVAL).await;
                 }
                 r => break r.map_err(resume_error)?,
             }
@@ -175,7 +181,7 @@ impl<'a> Codex<'a> {
         let started: TurnResponse = conn
             .call("turn/start", params)
             .await
-            .map_err(|e| reject(self.store, intent.receipt_id, e))?;
+            .map_err(|e| submit_failed(self.store, intent.receipt_id, e))?;
         self.store
             .accept(intent.receipt_id, None, Some(&started.turn.id), None)?;
         Ok(Target::Turn(started.turn.id))
@@ -199,7 +205,7 @@ impl<'a> Codex<'a> {
         let added: ThreadQueueAddResponse = conn
             .call("thread/queue/add", params)
             .await
-            .map_err(|e| reject(self.store, intent.receipt_id, e))?;
+            .map_err(|e| submit_failed(self.store, intent.receipt_id, e))?;
         let queue_id = added.queued_submission.id;
         self.store
             .accept(intent.receipt_id, Some(&queue_id), None, None)?;
@@ -359,15 +365,7 @@ impl<'a> Codex<'a> {
     /// is found or history ends (docs/architecture.md#adapters). A client id found in
     /// history is resolved to its turn.
     async fn lookup(&self, conn: &Conn, thread_id: &str, target: &mut Target) -> Result<Lookup> {
-        let mut pages = conn.pages(
-            "thread/turns/list",
-            json!({
-                "threadId": thread_id,
-                "limit": 20,
-                "sortDirection": "desc",
-                "itemsView": "full",
-            }),
-        );
+        let mut pages = conn.pages("thread/turns/list", turns_newest_first(thread_id));
         loop {
             let turns = match pages.next::<protocol::Turn>().await {
                 Ok(Some(turns)) => turns,
@@ -478,71 +476,6 @@ impl<'a> Codex<'a> {
         }
     }
 
-    /// Normalized messages of Codex turns (full items), each with the index of its turn.
-    fn messages(&self, turns: &[Value]) -> Result<Vec<(usize, Message)>> {
-        let mut messages = Vec::new();
-        for (i, turn) in turns.iter().enumerate() {
-            // A turn without an id cannot be named; the rest of the page still reads.
-            let turn = match protocol::Turn::deserialize(turn) {
-                Ok(t) => t,
-                Err(e) => {
-                    tracing::warn!("codex: skipped a turn: {e}");
-                    continue;
-                }
-            };
-            // An item without its own time gets its turn's
-            // (docs/agents/codex.md#sessions-and-history).
-            let started = timestamp(turn.started_at);
-            let completed = timestamp(turn.completed_at).or_else(|| started.clone());
-            let at = |ms: Option<i64>, turn_time: &Option<String>| {
-                ms.and_then(|ms| jiff::Timestamp::from_millisecond(ms).ok())
-                    .map(|t| t.to_string())
-                    .or_else(|| turn_time.clone())
-            };
-            for item in turn.items {
-                let message = match item {
-                    Item::User(u) => Message {
-                        turn_id: turn.id.clone(),
-                        role: Role::User,
-                        phase: Phase::Prompt,
-                        text: u.text(),
-                        from: match &u.client_id {
-                            Some(c) => self.store.sender_of(c)?,
-                            None => None,
-                        },
-                        timestamp: at(u.started_at_ms, &started),
-                        item_id: u.id,
-                    },
-                    Item::Agent(a) => Message {
-                        turn_id: turn.id.clone(),
-                        item_id: a.id,
-                        role: Role::Assistant,
-                        phase: match a.phase {
-                            Some(AgentPhase::FinalAnswer) => Phase::Final,
-                            Some(AgentPhase::Commentary) => Phase::Commentary,
-                            _ => Phase::Other,
-                        },
-                        text: a.text,
-                        from: None,
-                        timestamp: at(a.completed_at_ms, &completed),
-                    },
-                    Item::Tool(t) => Message {
-                        turn_id: turn.id.clone(),
-                        item_id: t.id,
-                        role: Role::Assistant,
-                        phase: Phase::Other,
-                        text: t.text,
-                        from: None,
-                        timestamp: at(t.completed_at_ms, &completed),
-                    },
-                    Item::Other => continue,
-                };
-                messages.push((i, message));
-            }
-        }
-        Ok(messages)
-    }
-
     /// Whether the daemon knows `method`, probed on a dummy thread: only a missing
     /// capability makes it unavailable; any other refusal means the method exists.
     async fn probe(&self, conn: &Conn, method: &str, params: Value) -> Check {
@@ -555,8 +488,79 @@ impl<'a> Codex<'a> {
     }
 }
 
+/// Normalized messages of Codex turns (full items), each with the index of its turn, and the
+/// client message id of each prompt that has one, by item id.
+fn messages(turns: &[Value]) -> (Vec<(usize, Message)>, HashMap<String, String>) {
+    let mut messages = Vec::new();
+    let mut client_ids = HashMap::new();
+    for (i, turn) in turns.iter().enumerate() {
+        // A turn without an id cannot be named; the rest of the page still reads.
+        let turn = match protocol::Turn::deserialize(turn) {
+            Ok(t) => t,
+            Err(e) => {
+                tracing::warn!("codex: skipped a turn: {e}");
+                continue;
+            }
+        };
+        // An item without its own time gets its turn's
+        // (docs/agents/codex.md#sessions-and-history).
+        let started = timestamp(turn.started_at);
+        let completed = timestamp(turn.completed_at).or_else(|| started.clone());
+        let at = |ms: Option<i64>, turn_time: &Option<String>| {
+            ms.and_then(|ms| jiff::Timestamp::from_millisecond(ms).ok())
+                .map(|t| t.to_string())
+                .or_else(|| turn_time.clone())
+        };
+        for item in turn.items {
+            let message = match item {
+                Item::User(u) => {
+                    if let Some(c) = &u.client_id {
+                        client_ids.insert(u.id.clone(), c.clone());
+                    }
+                    Message {
+                        turn_id: turn.id.clone(),
+                        role: Role::User,
+                        phase: Phase::Prompt,
+                        text: u.text(),
+                        from: None,
+                        timestamp: at(u.started_at_ms, &started),
+                        item_id: u.id,
+                    }
+                }
+                Item::Agent(a) => Message {
+                    turn_id: turn.id.clone(),
+                    item_id: a.id,
+                    role: Role::Assistant,
+                    phase: match a.phase {
+                        Some(AgentPhase::FinalAnswer) => Phase::Final,
+                        Some(AgentPhase::Commentary | AgentPhase::PartialAnswer) => {
+                            Phase::Commentary
+                        }
+                        _ => Phase::Other,
+                    },
+                    text: a.text,
+                    from: None,
+                    timestamp: at(a.completed_at_ms, &completed),
+                },
+                Item::Tool(t) => Message {
+                    turn_id: turn.id.clone(),
+                    item_id: t.id,
+                    role: Role::Assistant,
+                    phase: Phase::Other,
+                    text: t.text,
+                    from: None,
+                    timestamp: at(t.completed_at_ms, &completed),
+                },
+                Item::Other => continue,
+            };
+            messages.push((i, message));
+        }
+    }
+    (messages, client_ids)
+}
+
 /// The queue id of a client message still waiting in the thread's queue.
-async fn queued(conn: &Conn, thread_id: &str, client_id: &str) -> Result<Option<String>> {
+async fn queue_id(conn: &Conn, thread_id: &str, client_id: &str) -> Result<Option<String>> {
     let mut pages = conn.pages("thread/queue/list", json!({"threadId": thread_id}));
     while let Some(entries) = pages.next::<QueuedEntry>().await? {
         if let Some(e) = entries
@@ -575,22 +579,22 @@ fn timestamp(secs: Option<i64>) -> Option<String> {
         .map(|t| t.to_string())
 }
 
-/// Build the normalized turn from a decoded Codex turn (summary or full items). The
-/// final text is the last `final_answer` agent message, else the last agent message.
+/// Build the normalized turn from a decoded Codex turn (summary or full items). The final
+/// text is the message Codex itself takes as the turn's reply, so that the `turn/completed`
+/// summary and history agree (docs/agents/codex.md#sessions-and-history): the last non-blank
+/// `final_answer`, else the last non-blank agent message without a phase.
 fn to_turn(thread_id: &str, t: protocol::Turn) -> model::Turn {
     let replies: Vec<AgentMessage> = t
         .items
         .into_iter()
         .filter_map(|i| match i {
-            Item::Agent(a) => Some(a),
+            Item::Agent(a) if !a.text.trim().is_empty() => Some(a),
             _ => None,
         })
         .collect();
-    let final_text = replies
-        .iter()
-        .rev()
-        .find(|a| a.phase == Some(AgentPhase::FinalAnswer))
-        .or(replies.last())
+    let last = |phase| replies.iter().rev().find(|a| a.phase == phase);
+    let final_text = last(Some(AgentPhase::FinalAnswer))
+        .or_else(|| last(None))
         .map(|a| a.text.clone());
     model::Turn {
         handle: handle(thread_id),
@@ -619,7 +623,7 @@ fn session_state(s: &ThreadStatus) -> SessionState {
 
 impl Agent for Codex<'_> {
     async fn models(&self) -> Result<Vec<Model>> {
-        let conn = self.connect().await?;
+        let conn = self.connect(None).await?;
         let mut models = Vec::new();
         let mut pages = conn.pages("model/list", json!({"limit": 100}));
         while let Some(page) = pages.next::<ModelInfo>().await? {
@@ -640,7 +644,7 @@ impl Agent for Codex<'_> {
 
     async fn status(&self) -> AgentStatus {
         let version = cli_version("codex").await.ok();
-        let (shared, daemon, queue) = match self.connect().await {
+        let (shared, daemon, queue) = match self.connect(None).await {
             Ok(conn) => {
                 let queue = self
                     .probe(
@@ -699,7 +703,7 @@ impl Agent for Codex<'_> {
         limit: u32,
         cursor: Option<&str>,
     ) -> Result<Page<Session>> {
-        let conn = self.connect().await?;
+        let conn = self.connect(None).await?;
         let mut params = json!({
             "limit": limit,
             "sourceKinds": if filter.all { ALL_SOURCE_KINDS } else { DEFAULT_SOURCE_KINDS },
@@ -771,7 +775,7 @@ impl Agent for Codex<'_> {
 
     async fn start(&self, req: &StartRequest<'_>, wait: Wait) -> Result<Outcome> {
         let deadline = wait.deadline();
-        let mut conn = self.connect().await?;
+        let mut conn = self.connect(deadline).await?;
         // Nobody answers approvals on a thread agent-talk started: what needs one fails
         // and the model is told (docs/agents/codex.md#approvals). A sandbox or model not
         // given is the daemon's.
@@ -786,8 +790,7 @@ impl Agent for Codex<'_> {
         let thread_id = started.thread.id;
         let handle = handle(&thread_id);
         if let Some(name) = req.name {
-            // Before turn/start: right after it the rollout file is still empty and the
-            // daemon cannot update thread metadata
+            // Before turn/start, so that a failed naming sends nothing
             // (docs/agents/codex.md#sessions-and-history).
             conn.call::<Value>(
                 "thread/name/set",
@@ -843,7 +846,9 @@ impl Agent for Codex<'_> {
             message: &req.message,
         };
         let mut w = Watch::new(thread_id, approval_policy(self.store, &handle)?);
-        let mut conn = self.connect().await?;
+        let mut conn = self.connect(deadline).await?;
+        // Set once the message is recorded: a send refused before that has no receipt.
+        let mut receipt = None;
         // Set once the agent accepted the submission.
         let mut target = None;
         let work = async {
@@ -870,6 +875,7 @@ impl Agent for Codex<'_> {
                 ));
             }
             self.store.insert_intent(&intent)?;
+            receipt = Some(receipt_id.as_str());
             // turn/start joins the running turn or starts one on an idle thread, which is
             // what --steer asks for (docs/agents/codex.md#sending-and-turn-end). The sandbox
             // a change sets stays only until the thread unloads, so subscribe passes it again
@@ -889,18 +895,13 @@ impl Agent for Codex<'_> {
         // Without a deadline only a signal ends the work early (as in `start`).
         let res = bounded(deadline, work).await;
         let progress = target.as_ref().map_or(Progress::Unknown, Target::progress);
-        self.finish(conn, res, Some(&receipt_id), w, progress).await
+        self.finish(conn, res, receipt, w, progress).await
     }
 
     async fn read(&self, thread_id: &str, q: &ReadQuery) -> Result<ReadPage> {
-        let conn = self.connect().await?;
+        let conn = self.connect(None).await?;
         let fetch = async |cursor: Option<&str>| {
-            let mut params = json!({
-                "threadId": thread_id,
-                "limit": 20,
-                "sortDirection": "desc",
-                "itemsView": "full",
-            });
+            let mut params = turns_newest_first(thread_id);
             if let Some(c) = cursor {
                 params["cursor"] = json!(c);
             }
@@ -913,18 +914,24 @@ impl Agent for Codex<'_> {
             };
             Ok((page.data, page.next_cursor))
         };
-        let normalize = |turns: &[Value]| self.messages(turns);
-        let history = RemoteHistory::fetch(q, fetch, normalize).await?;
+        let history = RemoteHistory::fetch(q, fetch, |turns| Ok(messages(turns).0)).await?;
         conn.close().await;
-        let messages = normalize(history.records())?;
-        history.page(q, messages)
+        let (messages, client_ids) = messages(history.records());
+        let mut page = history.page(q, messages)?;
+        // Senders only for the prompts the page returns.
+        for m in &mut page.messages.items {
+            if let Some(c) = client_ids.get(&m.item_id) {
+                m.from = self.store.sender_of(c)?;
+            }
+        }
+        Ok(page)
     }
 
     async fn wait(&self, thread_id: &str, target: &TurnRef, deadline: Instant) -> Result<Outcome> {
         let handle = handle(thread_id);
         let (mut target, receipt_id) = self.target(&handle, target)?;
         let mut w = Watch::new(thread_id, approval_policy(self.store, &handle)?);
-        let mut conn = self.connect().await?;
+        let mut conn = self.connect(Some(deadline)).await?;
         let work = async {
             // History first: the turn may already be complete.
             if let Lookup::Done(t) = self.lookup(&conn, thread_id, &mut target).await? {
@@ -935,12 +942,12 @@ impl Agent for Codex<'_> {
             if let Target::Client {
                 client_id,
                 receipt_id,
-                queued: in_queue,
+                queued,
             } = &mut target
-                && let Some(queue_id) = queued(&conn, thread_id, client_id).await?
+                && let Some(queue_id) = queue_id(&conn, thread_id, client_id).await?
             {
                 self.store.accept(receipt_id, Some(&queue_id), None, None)?;
-                *in_queue = true;
+                *queued = true;
             }
             // Subscribe. This loads a not-loaded thread, whose queue the daemon then
             // drains unless its last turn was interrupted, and replays pending approvals;
@@ -971,7 +978,8 @@ impl Agent for Codex<'_> {
     /// (docs/agents/codex.md#sending-and-turn-end).
     async fn stop(&self, thread_id: &str, target: &TurnRef) -> Result<()> {
         let (mut target, _) = self.target(&handle(thread_id), target)?;
-        let conn = self.connect().await?;
+        // `stop` is bounded by its caller (docs/behaviour.md#stopping).
+        let conn = self.connect(None).await?;
         let res = async {
             let turn = match self.lookup(&conn, thread_id, &mut target).await? {
                 Lookup::Done(_) => return Ok(()),
@@ -1022,19 +1030,31 @@ mod tests {
         serde_json::from_str(frame).unwrap()
     }
 
-    /// The final text is the last `final_answer`, not the last agent message; without one
-    /// it is the last agent message.
+    /// The final text is the last `final_answer`, else the last message without a phase,
+    /// never commentary, in history and in the `turn/completed` summary alike.
     #[test]
-    fn final_text_prefers_the_final_answer() {
+    fn final_text_is_codex_final_message() {
         let t = to_turn("t", turn(FULL_TURN));
         assert_eq!(t.status, TurnStatus::Completed);
         assert_eq!(t.final_text.as_deref(), Some("The build passes."));
         assert!(t.error.is_none());
 
-        let interrupted = r#"{"id":"01a12b26-bedd-71f3-a3f5-bd73360b8677","items":[{"type":"agentMessage","id":"msg_1","text":"Looking.","phase":"commentary"},{"type":"agentMessage","id":"msg_2","text":"Still looking.","phase":"commentary"}],"status":"interrupted","error":null,"durationMs":900}"#;
-        let t = to_turn("t", turn(interrupted));
-        assert_eq!(t.status, TurnStatus::Interrupted);
-        assert_eq!(t.final_text.as_deref(), Some("Still looking."));
+        // A turn interrupted after its commentary (app-server 0.172.0): history holds the
+        // commentary, the `turn/completed` summary no item; neither has a final text.
+        let history = r#"{"id":"01a231db-bf76-7981-a8e8-1b426d3518c0","items":[{"type":"agentMessage","id":"msg_1","text":"I’ll run `sleep 30` in the shell, then reply as requested.","phase":"commentary"}],"status":"interrupted","error":null}"#;
+        let summary = r#"{"id":"01a231db-bf76-7981-a8e8-1b426d3518c0","items":[],"itemsView":"notLoaded","status":"interrupted","error":null}"#;
+        for frame in [history, summary] {
+            let t = to_turn("t", turn(frame));
+            assert_eq!(t.status, TurnStatus::Interrupted);
+            assert_eq!(t.final_text, None, "{frame}");
+        }
+
+        // A model that sets no phase: its last message is the reply.
+        let phaseless = r#"{"id":"t1","items":[{"type":"agentMessage","id":"msg_1","text":"Looking.","phase":"commentary"},{"type":"agentMessage","id":"msg_2","text":"Done.","phase":null}],"status":"completed","error":null}"#;
+        assert_eq!(
+            to_turn("t", turn(phaseless)).final_text.as_deref(),
+            Some("Done.")
+        );
     }
 
     /// A message carries its item's time, the start for a prompt and the end for a reply or
@@ -1043,10 +1063,8 @@ mod tests {
     /// are skipped.
     #[test]
     fn messages_map_items_and_phases() {
-        let store = Store::memory();
-        let codex = Codex::new(&store);
         let raw: Value = serde_json::from_str(FULL_TURN).unwrap();
-        let messages = codex.messages(&[raw]).unwrap();
+        let (messages, _) = messages(&[raw]);
         let got: Vec<_> = messages
             .iter()
             .map(|(i, m)| (*i, m.item_id.as_str(), m.role, m.phase, m.text.as_str()))

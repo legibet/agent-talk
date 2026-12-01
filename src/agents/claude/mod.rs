@@ -16,11 +16,11 @@ mod process;
 mod stream;
 mod transcript;
 
-use self::process::{AgentEntry, TurnArgs, agents};
-use self::stream::{Run, StreamEvent, System};
+use self::process::{AgentEntry, AgentsError, TurnArgs, agents};
+use self::stream::{Run, StreamEvent};
 use self::transcript::{TurnEnd, head, live_branch, load, slug, transcript_turn, turn_end};
 use crate::agents::child::{Runs, cli_version, lock, pid_alive, tail};
-use crate::agents::history::{ReadPage, ReadQuery, cut, first_line};
+use crate::agents::history::{Cut, ReadPage, ReadQuery};
 use crate::agents::lifecycle::{
     ApprovalPolicy, bounded, note_waiting, record, reject_unstarted, settle, stop_receipt,
     wait_receipt,
@@ -30,8 +30,8 @@ use crate::agents::{
     StartRequest, TurnRef, Wait,
 };
 use crate::model::{
-    self, Approval, ApprovalOutcome, Error, ErrorCode, History, Loaded, Model, Observations,
-    Outcome, Page, Progress, Result, Session, SessionState,
+    self, Approval, Error, ErrorCode, History, Loaded, Model, Observations, Outcome, Page,
+    Progress, Result, Session, SessionState, TurnStatus,
 };
 use crate::store::{NewIntent, Store};
 use rustix::process::Signal;
@@ -158,67 +158,40 @@ struct RunWatch {
 }
 
 impl RunWatch {
-    /// Apply one run-log line: accept the receipt when the run starts and record the
-    /// agent's permission denials. Whether claude has taken the message.
-    fn on_event(&mut self, store: &Store, line: &str) -> Result<bool> {
+    /// Apply one run-log line: accept the receipt when the run starts and record each
+    /// permission denial of the turn once, as the run reports it.
+    fn on_event(&mut self, store: &Store, line: &str) -> Result<()> {
         let ev = match stream::decode(line) {
             Ok(ev) => ev,
             Err(e) => {
                 tracing::warn!("undecodable line from claude ({e}): {line}");
-                return Ok(self.run.started());
+                return Ok(());
             }
         };
         let started = self.run.started();
-        match &ev {
-            StreamEvent::System(System::Init { session_id }) if !self.run.init => {
-                if session_id.as_deref() != Some(self.id.as_str()) {
-                    tracing::warn!(
-                        "system/init reports session {session_id:?}, expected {}",
-                        self.id
-                    );
-                }
-            }
-            StreamEvent::System(System::PermissionDenied {
-                tool_name,
-                tool_use_id,
-                message,
-            }) => {
-                let a = Approval {
-                    handle: handle(&self.id),
-                    turn_id: Some(self.turn_id.clone()),
-                    item_id: tool_use_id.clone(),
-                    request_id: json!(tool_use_id),
-                    kind: "system/permission_denied".into(),
-                    summary: match (tool_name, message) {
-                        (Some(t), Some(m)) => format!("{t}: {}", first_line(m, 160)),
-                        (Some(t), None) => t.clone(),
-                        _ => "permission-related event".into(),
-                    },
-                    outcome: ApprovalOutcome::Denied,
-                    // The whole event, as the approval's raw record.
-                    raw: serde_json::from_str(line).unwrap_or_default(),
-                };
-                record(store, &a);
-                self.approvals.push(a);
-            }
-            StreamEvent::Result(r) => {
-                for a in r.denials(&handle(&self.id), &self.turn_id) {
-                    // A denial already reported live (`system/permission_denied`) stays as
-                    // recorded.
-                    if a.item_id.is_some() && self.approvals.iter().any(|x| x.item_id == a.item_id)
-                    {
-                        continue;
-                    }
-                    record(store, &a);
-                    self.approvals.push(a);
-                }
-            }
-            _ => {}
+        if let StreamEvent::Init(init) = &ev
+            && !self.run.init
+            && init.session_id.as_deref() != Some(self.id.as_str())
+        {
+            tracing::warn!(
+                "system/init reports session {:?}, expected {}",
+                init.session_id,
+                self.id
+            );
         }
         self.run.apply(ev);
         // Accepted on the first init, or on a result without init: either means claude
         // took the input.
         if !started && self.run.started() {
+            // The turn's `result` is matched by the uuid init lists, which is agent-talk's
+            // own (docs/agents/claude-code.md#sending-and-turn-end).
+            if self.run.init && self.run.prompt() != Some(self.turn_id.as_str()) {
+                tracing::warn!(
+                    "system/init lists input {:?}, expected {}",
+                    self.run.prompt(),
+                    self.turn_id
+                );
+            }
             store.accept(
                 &self.receipt_id,
                 None,
@@ -226,7 +199,12 @@ impl RunWatch {
                 Some(&self.turn_id),
             )?;
         }
-        Ok(self.run.started())
+        let denials = self.run.denials(&handle(&self.id), &self.turn_id);
+        for a in denials.into_iter().skip(self.approvals.len()) {
+            record(store, &a);
+            self.approvals.push(a);
+        }
+        Ok(())
     }
 }
 
@@ -236,21 +214,17 @@ impl<'a> Claude<'a> {
         Claude {
             store,
             projects: home.join(".claude/projects"),
-            runs: Runs::new("claude", "claude"),
+            // SIGINT ends a `claude -p` turn as Esc does in its TUI, with a `result`
+            // (docs/agents/claude-code.md#sending-and-turn-end).
+            runs: Runs::new("claude", "claude", "result", ended, Signal::INT),
         }
-    }
-
-    /// Of the claude processes recorded for the session, the pid of one still running its
-    /// turn: its run log has no `result` yet.
-    fn own_run(&self, procs: &[(String, u32)]) -> Option<u32> {
-        self.runs.running(procs, ended)
     }
 
     /// Any process running this session, classified by agent-talk's pid records,
     /// never by `kind`.
     async fn live(&self, id: &str) -> Result<Option<Live>> {
         let procs = self.store.processes(&handle(id))?;
-        if let Some(pid) = self.own_run(&procs) {
+        if let Some(pid) = self.runs.running(&procs) {
             return Ok(Some(Live::Own(pid)));
         }
         let agents = agents().await.map_err(|e| {
@@ -281,15 +255,20 @@ impl<'a> Claude<'a> {
                     handle(id)
                 ),
             )),
-            Some(Live::Foreign(a)) => Err(Error::new(
-                ErrorCode::ForeignLive,
-                format!(
-                    "{} is live in claude process pid {} (status {}), which agent-talk did not start; {SECOND_WRITER}, so agent-talk only reads this session",
-                    handle(id),
-                    a.pid.unwrap_or_default(),
-                    a.status.as_deref().unwrap_or("unknown")
-                ),
-            )),
+            Some(Live::Foreign(a)) => {
+                let status = match (a.status.as_deref(), a.waiting_for.as_deref()) {
+                    (Some(s), Some(w)) => format!("{s}: {w}"),
+                    (s, _) => s.unwrap_or("unknown").to_string(),
+                };
+                Err(Error::new(
+                    ErrorCode::ForeignLive,
+                    format!(
+                        "{} is live in claude process pid {} (status {status}), which agent-talk did not start; {SECOND_WRITER}, so agent-talk only reads this session",
+                        handle(id),
+                        a.pid.unwrap_or_default(),
+                    ),
+                ))
+            }
         }
     }
 
@@ -375,7 +354,7 @@ impl<'a> Claude<'a> {
         let agent = row.agent.as_ref();
         let live_pid = agent.and_then(|a| a.pid);
         let procs = self.store.processes(&h)?;
-        let own_pid = self.own_run(&procs);
+        let own_pid = self.runs.running(&procs);
         let ours = live_pid.is_some_and(|l| procs.iter().any(|(_, p)| *p == l));
         let origin = if owned || ours {
             "agent-talk".to_string()
@@ -389,12 +368,12 @@ impl<'a> Claude<'a> {
                 None => "claude".into(),
             }
         };
-        let status = agent.and_then(|a| a.status.as_deref().or(a.state.as_deref()));
         let state = if own_pid.is_some() {
             SessionState::Running
         } else if live_pid.is_some() {
-            match status {
+            match agent.and_then(|a| a.status.as_deref()) {
                 Some("busy") => SessionState::Running,
+                Some("waiting") => SessionState::Waiting,
                 Some("idle") => SessionState::Idle,
                 _ => SessionState::Unknown,
             }
@@ -452,9 +431,11 @@ impl<'a> Claude<'a> {
         })
     }
 
-    /// Run one `claude -p` turn and observe it to its end, until `deadline` or Ctrl-C, or
+    /// Run one `claude -p` turn and observe it to its `result`, until `deadline` or Ctrl-C, or
     /// without a deadline until claude took the message; the process keeps running after
-    /// that, tracked by its pid. Then settle the receipt. The caller holds the session lock.
+    /// that, tracked by its pid, also for background work the turn left running
+    /// (docs/agents/claude-code.md#sending-and-turn-end). Then settle the receipt. The caller
+    /// holds the session lock.
     async fn execute(
         &self,
         cwd: &str,
@@ -484,19 +465,29 @@ impl<'a> Claude<'a> {
             self.runs
                 .deliver(&mut child, format!("{line}\n").as_bytes())
                 .await?;
-            let Some(status) = tail(&mut child, &log, deadline, |l| {
-                watch.on_event(self.store, l)
+            // `tail` given no deadline returns when the closure returns true: at the turn's
+            // `result` when this command waits for the turn, at acceptance when it does not.
+            // It returns the exit status if the process exits first. `bounded` applies the
+            // deadline.
+            let to_result = deadline.is_some();
+            let exit = tail(&mut child, &log, None, |l| {
+                watch.on_event(self.store, l)?;
+                Ok(if to_result {
+                    watch.run.result.is_some()
+                } else {
+                    watch.run.started()
+                })
             })
-            .await?
-            else {
+            .await?;
+            if !to_result && exit.is_none() {
                 return Ok(None);
-            };
+            }
             self.finished(
                 &watch.id,
                 &watch.receipt_id,
                 &watch.turn_id,
                 &watch.run,
-                Some(status),
+                exit,
             )
             .map(Some)
         };
@@ -530,14 +521,10 @@ impl<'a> Claude<'a> {
         }
         match &run.result {
             Some(r) => Ok(r.turn(handle(id), turn_id.into())),
-            None => self.runs.exited_turn(
-                self.store,
-                receipt_id,
-                handle(id),
-                turn_id.into(),
-                "result",
-                status,
-            ),
+            None => {
+                self.runs
+                    .exited_turn(self.store, receipt_id, handle(id), turn_id.into(), status)
+            }
         }
     }
 
@@ -646,7 +633,10 @@ impl Agent for Claude<'_> {
                 Operation::new("stop", &Ok(())),
                 Operation::new(
                     "steer",
-                    &Err("Claude Code cannot add a message to a running turn".into()),
+                    &Err(
+                        "Claude Code's inbox socket joins a running turn but gives no receipt"
+                            .into(),
+                    ),
                 ),
                 Operation::new("name", &cli),
             ],
@@ -661,6 +651,8 @@ impl Agent for Claude<'_> {
     ) -> Result<Page<Session>> {
         let (agents, agents_ok) = match agents().await {
             Ok(a) => (a, true),
+            // Without Claude Code `ls` lists its transcripts quietly, as for the other agents.
+            Err(AgentsError::Missing) => (Vec::new(), false),
             Err(e) => {
                 tracing::warn!("{e}");
                 (Vec::new(), false)
@@ -699,9 +691,11 @@ impl Agent for Claude<'_> {
         let deadline = wait.deadline();
         check_id(id)?;
         let h = handle(id);
-        let path = self.require_transcript(id)?;
         let _lock = lock(&h, SECOND_WRITER)?;
+        // Liveness first: a session an agent-talk child still runs is `E_LOCKED`, also before
+        // its transcript is found.
         self.refuse_live(id).await?;
+        let path = self.require_transcript(id)?;
         // Resuming from another directory runs the turn there, so the directory is never
         // picked silently (docs/agents/claude-code.md#sessions-and-history).
         let cwd = match self.store.owned_cwd(&h)? {
@@ -753,20 +747,15 @@ impl Agent for Claude<'_> {
         let branch = live_branch(&entries);
         // (line index, message), oldest first.
         let messages = transcript::messages(&entries, &branch);
-        let mut cut = cut(q, q.cursor.as_deref(), messages, entries.len(), false)?;
+        let mut cut = Cut::local(q, messages, entries.len())?;
         for (i, m) in &mut cut.messages {
             if m.from.is_none() && entries[*i].is_prompt() {
                 m.from = self.store.sender_of(&m.item_id)?;
             }
         }
-        Ok(ReadPage {
-            messages: Page {
-                next_cursor: cut.cursor_item().map(|(_, m)| m.item_id.clone()),
-                items: cut.messages.into_iter().map(|(_, m)| m).collect(),
-            },
-            // Every line in the span, orphaned branches and sub-agent lines included.
-            raw: entries[cut.records].iter().map(|e| e.raw.clone()).collect(),
-        })
+        // Every line in the span, orphaned branches and sub-agent lines included.
+        let raw = entries[cut.records.clone()].iter().map(|e| e.raw.clone());
+        Ok(cut.into_page(raw.collect()))
     }
 
     async fn wait(&self, id: &str, target: &TurnRef, deadline: Instant) -> Result<Outcome> {
@@ -803,16 +792,25 @@ impl Agent for Claude<'_> {
                         self.store.accept(r, None, Some(&turn_id), Some(&turn_id))?;
                         unaccepted = false;
                     }
+                    // Denials as the log shows them, so a deadline reports those seen so far
+                    // (docs/behaviour.md#receipts). The log only grows: each is recorded once.
+                    let denials = run.denials(&h, &turn_id);
+                    for a in denials.get(approvals.len()..).unwrap_or_default() {
+                        record(self.store, a);
+                    }
+                    approvals = denials;
                     if run.result.is_some() || pid.is_none() {
-                        // This command did not start the process: no exit status.
-                        let turn = self.finished(id, r, &turn_id, &run, None)?;
-                        if let Some(result) = &run.result {
-                            approvals = result.denials(&h, &turn_id);
-                            for a in &approvals {
-                                record(self.store, a);
-                            }
+                        // A process gone without the turn's `result`: the transcript is the
+                        // other record of the turn (docs/behaviour.md#reading-and-waiting).
+                        if run.result.is_none()
+                            && run.started()
+                            && let Ok(Ok(turn)) = self.turn_in_transcript(id, &turn_id).await
+                            && turn.status != TurnStatus::Unknown
+                        {
+                            return Ok(turn);
                         }
-                        return Ok(turn);
+                        // This command did not start the process: no exit status.
+                        return self.finished(id, r, &turn_id, &run, None);
                     }
                     waiting_for = format!(
                         "waiting for the result event of the claude process agent-talk started (pid {})",
@@ -842,28 +840,24 @@ impl Agent for Claude<'_> {
         )
     }
 
-    /// SIGINT to the `claude -p` process of the turn: Claude ends the turn as Esc does in
-    /// its TUI, with a `result` (docs/agents/claude-code.md#sending-and-turn-end).
     async fn stop(&self, id: &str, target: &TurnRef) -> Result<()> {
         check_id(id)?;
         let receipt = stop_receipt(self.store, &handle(id), target)?;
-        self.runs
-            .stop(self.store, &receipt, Signal::INT, ended)
-            .await
+        self.runs.stop(self.store, &receipt).await
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Caller, ReceiptState};
+    use crate::model::{ApprovalOutcome, Caller, ReceiptState};
 
-    // From a `claude -p` run log of agent-talk (claude 2.1.29x; tools, usage, cost and
-    // sub-agent fields trimmed, the reply shortened, the path anonymized).
-    const SESSION: &str = "0a0c3984-fba5-4c1f-9113-5881b430bce4";
-    const INIT: &str = r#"{"type":"system","subtype":"init","cwd":"/Users/me/projects/demo","session_id":"0a0c3984-fba5-4c1f-9113-5881b430bce4","tools":["Task","Bash"],"mcp_servers":[],"model":"claude-sonnet-5-5","permissionMode":"default"}"#;
-    const PERMISSION_DENIED: &str = r#"{"type":"system","subtype":"permission_denied","tool_name":"Bash","tool_use_id":"toolu_016xLoVCqChMMsF8Nuh8xx18","message":"Output redirection to '/Users/me/projects/demo/probe.txt' needs approval.","uuid":"5c4648b1-088c-4c55-95ed-177354468ed4","session_id":"0a0c3984-fba5-4c1f-9113-5881b430bce4"}"#;
-    const RESULT: &str = r#"{"duration_api_ms":17555,"stop_reason":"end_turn","session_id":"0a0c3984-fba5-4c1f-9113-5881b430bce4","permission_denials":[{"tool_name":"Bash","tool_use_id":"toolu_016xLoVCqChMMsF8Nuh8xx18","tool_input":{"command":"echo hi > probe.txt","description":"Write \"hi\" to probe.txt"}}],"terminal_reason":"completed","is_error":false,"num_turns":2,"subtype":"success","api_error_status":null,"result":"The command did not run.","type":"result","duration_ms":6327,"uuid":"5a3c14e1-59fa-401a-8eee-c43175a2be64","queued_turn_count":0,"result_index":0}"#;
+    // From a `claude -p --resume --permission-mode default` run (claude 2.1.333; tools, usage,
+    // cost and other long fields trimmed, the path anonymized).
+    const SESSION: &str = "1a9d490a-3383-4830-b206-f2a8d57da073";
+    const INIT: &str = r#"{"type":"system","subtype":"init","cwd":"/Users/me/projects/demo","session_id":"1a9d490a-3383-4830-b206-f2a8d57da073","tools":["Bash","Agent"],"mcp_servers":[],"model":"claude-sonnet-5-5","permissionMode":"default","claude_code_version":"2.1.333","user_message_uuids":["a7ed0972-3dfa-41c7-ae8c-50a3c9635394"],"uuid":"8105e029-58ae-4b6a-8120-e7aeed9575da"}"#;
+    const PERMISSION_DENIED: &str = r#"{"type":"system","subtype":"permission_denied","tool_name":"Bash","tool_use_id":"toolu_01S2vd4yFJ6JLbcJzASsmujb","message":"touch in '/Users/me/projects/demo/probe-c.txt' needs approval. The path is inside the working directories for this session ('/Users/me/projects/demo'), and Claude Code asks before a shell command creates, changes or removes files there.","uuid":"3c5378e9-a45e-4772-ae5b-aacba9b342e1","session_id":"1a9d490a-3383-4830-b206-f2a8d57da073"}"#;
+    const RESULT: &str = r#"{"type":"result","subtype":"success","is_error":false,"result":"denied","num_turns":2,"duration_ms":4920,"stop_reason":"end_turn","terminal_reason":"completed","permission_denials":[{"tool_name":"Bash","tool_use_id":"toolu_01S2vd4yFJ6JLbcJzASsmujb","tool_input":{"command":"touch probe-c.txt","description":"Create empty file probe-c.txt"}}],"api_error_status":null,"session_id":"1a9d490a-3383-4830-b206-f2a8d57da073","uuid":"ad30d3c7-3767-4268-8fec-73d237234baa","user_message_uuid":"a7ed0972-3dfa-41c7-ae8c-50a3c9635394","user_message_uuids":["a7ed0972-3dfa-41c7-ae8c-50a3c9635394"],"result_index":0}"#;
 
     /// The watch over a run delivering a fresh intent.
     fn watch(store: &Store) -> RunWatch {
@@ -880,24 +874,45 @@ mod tests {
         store.receipt(&w.receipt_id).unwrap().unwrap().state
     }
 
+    /// `line` with the fixture's input uuid replaced by the watch's own.
+    fn ours(line: &str, w: &RunWatch) -> String {
+        line.replace("a7ed0972-3dfa-41c7-ae8c-50a3c9635394", &w.turn_id)
+    }
+
     #[test]
     fn run_watch_accepts_once_started_and_records_each_denial_once() {
         let s = Store::memory();
         let mut w = watch(&s);
         assert_eq!(state(&s, &w), ReceiptState::Pending);
-        w.on_event(&s, INIT).unwrap();
+        w.on_event(&s, &ours(INIT, &w)).unwrap();
         let r = s.receipt(&w.receipt_id).unwrap().unwrap();
         assert_eq!(r.state, ReceiptState::Accepted);
         assert_eq!(r.turn_id.as_deref(), Some(w.turn_id.as_str()));
-        // The result lists the denial the live event already reported: one approval.
+        // The result lists the denial the live event already reported: one approval, as the
+        // event reported it.
         w.on_event(&s, PERMISSION_DENIED).unwrap();
-        w.on_event(&s, RESULT).unwrap();
+        w.on_event(&s, &ours(RESULT, &w)).unwrap();
+        assert!(w.run.result.is_some());
         assert_eq!(w.approvals.len(), 1);
-        assert_eq!(w.approvals[0].kind, "system/permission_denied");
+        let a = &w.approvals[0];
+        assert_eq!(
+            (a.kind.as_str(), a.outcome),
+            ("permission_denial", ApprovalOutcome::Denied)
+        );
+        assert!(
+            a.summary
+                .starts_with("denied: [tool_use Bash] touch in '/Users/me/projects/demo/probe-c.txt' needs approval."),
+            "{}",
+            a.summary
+        );
+        // A denial after the turn's result is the background turn's, not this one's.
+        let later = PERMISSION_DENIED.replace("toolu_01S2vd4yFJ6JLbcJzASsmujb", "toolu_later");
+        w.on_event(&s, &later).unwrap();
+        assert_eq!(w.approvals.len(), 1);
 
         // A result without init: accepted, and the result reports the denial.
         let mut w = watch(&s);
-        w.on_event(&s, RESULT).unwrap();
+        w.on_event(&s, &ours(RESULT, &w)).unwrap();
         assert_eq!(state(&s, &w), ReceiptState::Accepted);
         assert_eq!(w.approvals.len(), 1);
         let a = &w.approvals[0];
@@ -905,7 +920,7 @@ mod tests {
             (a.kind.as_str(), a.summary.as_str(), a.outcome),
             (
                 "permission_denial",
-                "denied: [tool_use Bash] echo hi > probe.txt",
+                "denied: [tool_use Bash] touch probe-c.txt",
                 ApprovalOutcome::Denied
             )
         );

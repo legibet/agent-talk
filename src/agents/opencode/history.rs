@@ -10,7 +10,7 @@
 
 use super::handle;
 use super::transport::Service;
-use crate::agents::history::RemoteHistory;
+use crate::agents::history::{RemoteHistory, first_line};
 use crate::model::{self, Error, ErrorCode, Message, Phase, Result, Role, TurnStatus};
 use serde_json::Value;
 
@@ -45,18 +45,33 @@ fn texts(row: &Value) -> impl Iterator<Item = &str> {
         .filter_map(|p| p["text"].as_str())
 }
 
-/// The index of the part `read` shows as the final reply: the last text part of a step
-/// that finished with `stop`.
-fn reply_part(row: &Value) -> Option<usize> {
-    if row["finish"] != "stop" {
+/// The `synthetic` row a service restart writes before the turn it resumes.
+fn restart_notice(row: &Value) -> bool {
+    row["type"] == "synthetic" && row["metadata"]["notice"] == "restart"
+}
+
+/// A row that hands the model input: a user message, or a `synthetic` row other than the
+/// restart notice, which continues the step it follows (a background result, a fork notice).
+fn input(row: &Value) -> bool {
+    row["type"] == "user" || (row["type"] == "synthetic" && !restart_notice(row))
+}
+
+/// The index of the part `read` shows as a final reply: the last text part of a step that
+/// finished with `stop`, or of a step that a service restart cut off (no `finish`, the
+/// restart notice `next`), whose text the resumed turn does not repeat
+/// (docs/agents/opencode.md#sending-and-turn-end).
+fn reply_part(row: &Value, next: Option<&Value>) -> Option<usize> {
+    let replied =
+        row["finish"] == "stop" || (row["finish"].is_null() && next.is_some_and(restart_notice));
+    if !replied {
         return None;
     }
     parts(row).iter().rposition(|p| p["type"] == "text")
 }
 
 /// The text of `reply_part`.
-fn reply(row: &Value) -> Option<&str> {
-    let part = &parts(row)[reply_part(row)?];
+fn reply<'r>(row: &'r Value, next: Option<&Value>) -> Option<&'r str> {
+    let part = &parts(row)[reply_part(row, next)?];
     Some(part["text"].as_str().unwrap_or_default())
 }
 
@@ -149,19 +164,27 @@ impl Span {
                 "history: an interrupted step with no idle row after it",
             ),
         };
-        let assistants: Vec<&Value> = self
-            .after
+        // What answers the last input of the execution, which every message joined into it
+        // shares: the messages `read` marks final, in order (one in a plain turn, two when a
+        // restart cut the reply off and the resumed turn added to it), else the last text
+        // (interrupted, failed).
+        let last_input = self.after.iter().rposition(input);
+        let batch = &self.after[last_input.map_or(0, |i| i + 1)..];
+        let assistants: Vec<&Value> = batch.iter().filter(|r| r["type"] == "assistant").collect();
+        let replies: Vec<&str> = batch
             .iter()
-            .filter(|r| r["type"] == "assistant")
+            .enumerate()
+            .filter_map(|(i, r)| reply(r, batch.get(i + 1)))
             .collect();
-        // The message `read` marks final; a turn without one (interrupted, failed) answers
-        // with its last text.
-        let final_text = assistants
-            .iter()
-            .rev()
-            .find_map(|r| reply(r))
-            .or_else(|| assistants.iter().rev().find_map(|r| texts(r).last()))
-            .map(String::from);
+        let final_text = if replies.is_empty() {
+            assistants
+                .iter()
+                .rev()
+                .find_map(|r| texts(r).last())
+                .map(String::from)
+        } else {
+            Some(replies.join("\n\n"))
+        };
         // A failed execution puts its error on the idle row, and can end without an
         // assistant row (docs/agents/opencode.md#sending-and-turn-end).
         let failure = match &self.end {
@@ -275,19 +298,54 @@ fn starter(execution: &[Value]) -> Result<Option<&str>> {
     Ok(start.filter(|r| r["type"] == "user").map(id))
 }
 
-/// The user message in force before the fetched rows: none when they start with a user
-/// message or are all of history, otherwise the newest user row behind them.
+/// The turn in force before the fetched rows, as `messages` carries it: none when they start
+/// with a user message or are all of history. Otherwise history is walked back to the newest
+/// user message, whose turn it is, or to the newest `idle`, after which the first `synthetic`
+/// row opened the turn, if any. `None` when neither lies within `SPAN_PAGES`.
 pub async fn turn_before(
     svc: &Service,
     session_id: &str,
     history: &RemoteHistory,
 ) -> Result<Option<String>> {
-    match (history.records().first(), history.older()) {
-        (Some(oldest), Some(older)) if oldest["type"] != "user" => {
-            svc.user_before(session_id, older).await
-        }
-        _ => Ok(None),
+    let (Some(oldest), Some(older)) = (history.records().first(), history.older()) else {
+        return Ok(None);
+    };
+    if oldest["type"] == "user" {
+        return Ok(None);
     }
+    let mut rows: Vec<Value> = Vec::new(); // newest first
+    let mut cursor = older.to_owned();
+    for _ in 0..SPAN_PAGES {
+        let (page, next) = svc.history(session_id, Some(&cursor)).await?;
+        let whole = page.is_empty() || next.is_none();
+        rows.extend(page);
+        let (turn, decided) = turn_behind(&rows);
+        if decided || whole {
+            return Ok(turn);
+        }
+        match next {
+            Some(c) => cursor = c,
+            None => break,
+        }
+    }
+    Ok(None)
+}
+
+/// The turn `messages` leaves in force after `rows` (newest first), and whether the rows
+/// reach back to a user message or an `idle`; when they do not, the turn holds only if they
+/// start history.
+fn turn_behind(rows: &[Value]) -> (Option<String>, bool) {
+    // The oldest synthetic row since the last idle, the one that opened the execution.
+    let mut opened = None;
+    for row in rows {
+        match row["type"].as_str() {
+            Some("user") => return (Some(id(row).into()), true),
+            Some("idle") => return (opened, true),
+            Some("synthetic") => opened = Some(id(row).into()),
+            _ => {}
+        }
+    }
+    (opened, false)
 }
 
 fn timestamp(ms: Option<i64>) -> Option<String> {
@@ -296,20 +354,24 @@ fn timestamp(ms: Option<i64>) -> Option<String> {
 }
 
 /// The messages of history rows, oldest first, each with the index of its row; `turn` is
-/// the user message in force before the first row. `from` is left to the caller.
+/// the turn in force before the first row (`turn_before`). `from` is left to the caller.
+///
+/// A user message starts a turn. So does a `synthetic` row that opens an execution, after an
+/// `idle` or at the start of history: a background result, which no agent-talk message
+/// started (docs/agents/opencode.md#sending-and-turn-end). One inside an execution (a
+/// restart notice, a result delivered while the execution ran) belongs to its turn.
 pub fn messages(rows: &[Value], mut turn: Option<String>) -> Vec<(usize, Message)> {
     let mut out = Vec::new();
     for (i, row) in rows.iter().enumerate() {
         let kind = row["type"].as_str().unwrap_or_default();
         let id = id(row);
-        if kind == "user" {
-            turn = Some(id.into());
+        match kind {
+            "user" => turn = Some(id.into()),
+            "synthetic" if turn.is_none() => turn = Some(id.into()),
+            "idle" => turn = None,
+            _ => {}
         }
-        let turn_id = match kind {
-            // A synthetic row before any user message starts a turn of its own.
-            "synthetic" => turn.clone().unwrap_or_else(|| id.into()),
-            _ => turn.clone().unwrap_or_default(),
-        };
+        let turn_id = turn.clone().unwrap_or_default();
         let mut push = |item_id: String, role, phase, text: String, timestamp| {
             let turn_id = turn_id.clone();
             out.push((
@@ -339,7 +401,7 @@ pub fn messages(rows: &[Value], mut turn: Option<String>) -> Vec<(usize, Message
             ),
             "assistant" => {
                 let at = timestamp(row["time"]["completed"].as_i64()).or(created);
-                let reply = reply_part(row);
+                let reply = reply_part(row, rows.get(i + 1));
                 for (p, part) in parts(row).iter().enumerate() {
                     let (phase, text) = match part["type"].as_str() {
                         Some("text") => (
@@ -350,13 +412,15 @@ pub fn messages(rows: &[Value], mut turn: Option<String>) -> Vec<(usize, Message
                             },
                             part["text"].as_str().unwrap_or_default().into(),
                         ),
+                        // The input cut like the other adapters' tool summaries; `--raw`
+                        // keeps it whole.
                         Some("tool") => (
                             Phase::Other,
                             format!(
                                 "[tool {}] {} {}",
                                 or_unknown(&part["name"]),
                                 or_unknown(&part["state"]["status"]),
-                                part["state"]["input"]
+                                first_line(&part["state"]["input"].to_string(), 120)
                             ),
                         ),
                         _ => continue,
@@ -554,6 +618,126 @@ mod tests {
         );
     }
 
+    /// A service restart cut the reply step off after its text streamed; the resumed turn
+    /// added a short follow-up. Shapes and order from a real session (opencode 2.4.x,
+    /// 2026-11-30), texts shortened.
+    #[test]
+    fn a_reply_cut_off_by_a_restart_is_part_of_the_answer() {
+        let rows = [
+            json!({"id":"msg_u","time":{"created":1},"type":"user","text":"review this"}),
+            json!({"id":"msg_a1","time":{"created":2,"completed":3},"type":"assistant","finish":"tool-calls",
+                "content":[{"type":"text","text":"Looking."},{"type":"tool","name":"execute","state":{"status":"completed","input":{"code":"x"}}}]}),
+            json!({"id":"msg_a2","time":{"created":4,"firstToken":5,"streamed":6,"completed":9},"type":"assistant",
+                "content":[{"type":"reasoning","text":"**Refining**"},{"type":"text","text":"The full review."}]}),
+            json!({"id":"msg_s","time":{"created":7},"type":"synthetic","metadata":{"notice":"restart"},
+                "text":"The server restarted while you were working. Continue from where you left off without repeating completed work."}),
+            json!({"id":"msg_y","time":{"created":8},"type":"system","metadata":{"notice":"instructions"},"text":"The Code Mode tool catalog has changed."}),
+            json!({"id":"msg_a3","time":{"created":8,"completed":10},"type":"assistant","finish":"stop",
+                "content":[{"type":"reasoning","text":""},{"type":"text","text":"My recommendation stands."}]}),
+            json!({"id":"msg_i","time":{"created":11},"type":"idle","outcome":"succeeded"}),
+        ];
+        let finals: Vec<String> = messages(&rows, None)
+            .into_iter()
+            .filter(|(_, m)| m.phase == Phase::Final)
+            .map(|(_, m)| m.text)
+            .collect();
+        assert_eq!(finals, ["The full review.", "My recommendation stands."]);
+        let t = Span::new(rows[0].clone(), rows[1..].to_vec())
+            .turn("ses_x")
+            .unwrap();
+        assert_eq!(t.status, TurnStatus::Completed);
+        assert_eq!(
+            t.final_text.as_deref(),
+            Some("The full review.\n\nMy recommendation stands.")
+        );
+    }
+
+    /// Messages joined into one execution share its reply: the reply to the last input.
+    #[test]
+    fn joined_messages_share_the_last_reply() {
+        let rows = [
+            json!({"id":"msg_u1","type":"user","text":"count"}),
+            json!({"id":"msg_a1","type":"assistant","finish":"stop","content":[{"type":"text","text":"1 2 3"}]}),
+            json!({"id":"msg_u2","type":"user","text":"steered"}),
+            json!({"id":"msg_a2","type":"assistant","finish":"stop","content":[{"type":"text","text":"steered"}]}),
+            json!({"id":"msg_i","type":"idle","outcome":"succeeded"}),
+        ];
+        for at in [0, 2] {
+            let t = Span::new(rows[at].clone(), rows[at + 1..].to_vec())
+                .turn("ses_x")
+                .unwrap();
+            assert_eq!(t.final_text.as_deref(), Some("steered"));
+        }
+
+        // An execution that fails before answering its last input answers neither message
+        // with the reply to the first.
+        let failed = json!({"id":"msg_i","type":"idle","outcome":"failed","error":{"type":"provider.no-route"}});
+        let rows = [rows[0].clone(), rows[1].clone(), rows[2].clone(), failed];
+        for at in [0, 2] {
+            let t = Span::new(rows[at].clone(), rows[at + 1..].to_vec())
+                .turn("ses_x")
+                .unwrap();
+            assert_eq!(t.status, TurnStatus::Failed);
+            assert_eq!(t.final_text, None);
+        }
+    }
+
+    /// A background result opens an execution of its own after the turn that started the
+    /// work ended: it is a turn of its own, in `read` and for `wait`. Shapes from a real
+    /// session (opencode 2.4.3, 2026-12-01), texts shortened.
+    #[test]
+    fn a_background_result_is_a_turn_of_its_own() {
+        let rows = [
+            json!({"id":"msg_u","type":"user","text":"start a subagent"}),
+            json!({"id":"msg_a1","type":"assistant","finish":"tool-calls","content":[{"type":"tool","name":"subagent","state":{"status":"completed"}}]}),
+            json!({"id":"msg_a2","type":"assistant","finish":"stop","content":[{"type":"text","text":"Launched; I will report back."}]}),
+            json!({"id":"msg_i1","type":"idle","outcome":"succeeded"}),
+            json!({"id":"msg_bg","type":"synthetic","metadata":{"source":"subagent"},"text":"<background-result kind=\"subagent\">KIWI</background-result>"}),
+            json!({"id":"msg_a3","type":"assistant","finish":"stop","content":[{"type":"text","text":"KIWI"}]}),
+            json!({"id":"msg_i2","type":"idle","outcome":"succeeded"}),
+            json!({"id":"msg_u2","type":"user","text":"more"}),
+            json!({"id":"msg_s","type":"synthetic","metadata":{"notice":"restart"},"text":"The server restarted…"}),
+        ];
+        let turns: Vec<(String, String)> = messages(&rows, None)
+            .into_iter()
+            .map(|(_, m)| (m.item_id, m.turn_id))
+            .collect();
+        let turn = |item: &str| &turns.iter().find(|(i, _)| i == item).unwrap().1;
+        assert_eq!(turn("msg_a2#0"), "msg_u");
+        assert_eq!(turn("msg_bg"), "msg_bg");
+        assert_eq!(turn("msg_a3#0"), "msg_bg");
+        // A restart notice inside an execution keeps its turn.
+        assert_eq!(turn("msg_s"), "msg_u2");
+
+        let reply = |at: usize| {
+            Span::new(rows[at].clone(), rows[at + 1..].to_vec())
+                .turn("ses_x")
+                .unwrap()
+                .final_text
+        };
+        assert_eq!(reply(0).as_deref(), Some("Launched; I will report back."));
+        assert_eq!(reply(4).as_deref(), Some("KIWI"));
+
+        // A page that starts anywhere carries the turn `messages` gives the whole history.
+        let whole = messages(&rows, None);
+        for k in 1..rows.len() {
+            let older: Vec<Value> = rows[..k].iter().rev().cloned().collect();
+            let (before, _) = turn_behind(&older);
+            let page: Vec<(usize, String)> = messages(&rows[k..], before)
+                .into_iter()
+                .map(|(i, m)| (i + k, m.turn_id))
+                .collect();
+            let expected: Vec<(usize, String)> = whole
+                .iter()
+                .filter(|(i, _)| *i >= k)
+                .map(|(i, m)| (*i, m.turn_id.clone()))
+                .collect();
+            assert_eq!(page, expected, "page from row {k}");
+        }
+        // Rows that reach neither a user message nor an idle do not tell.
+        assert!(!turn_behind(&[rows[5].clone(), rows[4].clone()]).1);
+    }
+
     #[test]
     fn messages_group_by_user_message_and_phase() {
         let page = [
@@ -599,6 +783,13 @@ mod tests {
         // An empty tool name or status is unknown.
         let tool = json!({"id":"msg_a","type":"assistant","content":[{"type":"tool","name":"","state":{"status":""}}]});
         assert_eq!(messages(&[tool], None)[0].1.text, "[tool ?] ? null");
+        // A long input, such as a whole file to write, is cut.
+        let content = "x".repeat(500);
+        let write = json!({"id":"msg_w","type":"assistant","content":[{"type":"tool","name":"write",
+            "state":{"status":"completed","input":{"path":"a.txt","content":content}}}]});
+        let text = &messages(&[write], None)[0].1.text;
+        assert!(text.starts_with("[tool write] completed {\"content\":\"xxx"));
+        assert!(text.ends_with('…') && text.chars().count() < 160, "{text}");
     }
 
     /// A field of an unexpected type reads as absent; it does not hide its row, so the

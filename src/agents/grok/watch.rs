@@ -26,11 +26,11 @@ enum Kind {
         accepted: bool,
         running: bool,
     },
-    /// A steer message the agent acknowledged (`_x.ai/interject`): its delivered text,
-    /// whether `_x.ai/session/interjection` reported it yet, and the turn it joined once
-    /// known.
+    /// A steer message the agent acknowledged (`_x.ai/interject`): the `interjectionId` it
+    /// was sent with, whether `_x.ai/session/interjection` reported it yet, and the turn it
+    /// joined once known.
     Steer {
-        text: String,
+        interjection_id: String,
         delivered: bool,
         joined: Option<String>,
     },
@@ -41,6 +41,9 @@ pub struct Watch<'s> {
     session_id: String,
     receipt_id: String,
     kind: Kind,
+    /// The prompt's response while the events before it drain: a step dropped then (a stop
+    /// that came at that moment) leaves it for the next.
+    end: Option<End>,
     policy: ApprovalPolicy,
     /// Attached through a leader, where other clients' permission requests arrive too.
     shared: bool,
@@ -53,6 +56,10 @@ pub struct Watch<'s> {
     text: String,
     /// The prompt's tool calls.
     tools: HashSet<String>,
+    /// Direct mode: tool calls whose permission request Grok resolved without an answer
+    /// from agent-talk. No other client exists, so Grok withdrew it; the prompt's end says
+    /// why.
+    withdrawn: HashSet<String>,
     pub approvals: Vec<Approval>,
 }
 
@@ -89,12 +96,12 @@ impl<'s> Watch<'s> {
         store: &'s Store,
         session_id: &str,
         receipt_id: &str,
-        text: &str,
+        interjection_id: &str,
         running: Option<String>,
         policy: ApprovalPolicy,
     ) -> Self {
         let kind = Kind::Steer {
-            text: text.to_string(),
+            interjection_id: interjection_id.to_string(),
             delivered: false,
             joined: None,
         };
@@ -115,12 +122,14 @@ impl<'s> Watch<'s> {
             session_id: session_id.to_string(),
             receipt_id: receipt_id.to_string(),
             kind,
+            end: None,
             policy,
             shared,
             cancelling: false,
             running_prompt,
             text: String::new(),
             tools: HashSet::new(),
+            withdrawn: HashSet::new(),
             approvals: Vec::new(),
         }
     }
@@ -149,6 +158,11 @@ impl<'s> Watch<'s> {
     }
 
     /// How far the prompt got, for an observation that ended without a result.
+    /// Whether the prompt's response has arrived.
+    pub fn ended(&self) -> bool {
+        matches!(self.kind, Kind::Prompt { response: None, .. })
+    }
+
     pub fn progress(&self) -> Progress {
         if self.running() {
             Progress::Running
@@ -259,6 +273,10 @@ impl<'s> Watch<'s> {
             Response(End),
             Event(Option<Event>),
         }
+        if let Some(end) = self.end.take() {
+            self.settle_withdrawn(&end.result);
+            return Ok(Some(end));
+        }
         let next = match &mut self.kind {
             Kind::Prompt {
                 prompt_id,
@@ -279,6 +297,7 @@ impl<'s> Watch<'s> {
                 if end.result.is_ok() {
                     self.accept()?;
                 }
+                self.end = Some(end);
                 // The reader pushed the turn's last notifications before it resolved the
                 // response, and the biased select took the response first: the text chunks
                 // still buffered belong to this turn. The turn is over: an answer that fails
@@ -288,7 +307,11 @@ impl<'s> Watch<'s> {
                         tracing::warn!("after the turn ended: {e}");
                     }
                 }
-                Ok(Some(end))
+                let end = self.end.take();
+                if let Some(end) = &end {
+                    self.settle_withdrawn(&end.result);
+                }
+                Ok(end)
             }
             Next::Event(Some(ev)) => self.on_event(conn, ev).await,
             // Never reached with a response pending: the reader drops the waiters before
@@ -305,20 +328,18 @@ impl<'s> Watch<'s> {
     async fn on_event(&mut self, conn: &Conn, ev: Event) -> Result<Option<End>> {
         match ev {
             Event::Request(r) if r.method == REQUEST_PERMISSION => {
-                if let Some((mut a, answer)) = self.on_permission(r.id, r.params) {
-                    // Declined only once the answer is written; one that could not be
-                    // written leaves the request pending, recorded as such
-                    // (docs/behaviour.md#approvals).
-                    let sent = match answer {
-                        Some(answer) => conn.respond(&a.request_id, answer).await,
-                        None => Ok(()),
-                    };
-                    if sent.is_err() {
-                        a.outcome = ApprovalOutcome::Pending;
-                    }
-                    self.add_approval(a);
-                    sent?;
+                let (mut a, answer) = self.on_permission(r.id, r.params);
+                // Declined only once the answer is written; one that could not be written
+                // leaves the request pending, recorded as such (docs/behaviour.md#approvals).
+                let sent = match answer {
+                    Some(answer) => conn.respond(&a.request_id, answer).await,
+                    None => Ok(()),
+                };
+                if sent.is_err() {
+                    a.outcome = ApprovalOutcome::Pending;
                 }
+                self.add_approval(a);
+                sent?;
                 Ok(None)
             }
             // agent-talk offers no client capabilities.
@@ -338,8 +359,8 @@ impl<'s> Watch<'s> {
         }
         match method {
             // The queue lists the prompt (its id is the promptId) and then names it
-            // running; the first is the earliest proof of acceptance (direct mode: about
-            // 20 ms after the request, grok 1.0.46).
+            // running; the first is the earliest proof of acceptance (direct mode: 20 to
+            // 60 ms after the request, grok 1.0.97).
             "_x.ai/queue/changed" => {
                 let running = params["runningPromptId"].as_str();
                 if let Kind::Prompt { prompt_id, .. } = &self.kind {
@@ -361,11 +382,11 @@ impl<'s> Watch<'s> {
             }
             "_x.ai/session/interjection" => {
                 if let Kind::Steer {
-                    text,
+                    interjection_id,
                     delivered: delivered @ false,
                     ..
                 } = &mut self.kind
-                    && params["text"].as_str() == Some(text.as_str())
+                    && params["interjectionId"].as_str() == Some(interjection_id.as_str())
                 {
                     *delivered = true;
                     // Joined the running turn; with none running, Grok starts a fallback
@@ -415,12 +436,17 @@ impl<'s> Watch<'s> {
             "_x.ai/session_notification" => {
                 let u = &params["update"];
                 match updates::kind(u) {
-                    // Someone answered (or agent-talk's own answer took effect).
+                    // Someone answered (or agent-talk's own answer took effect). In direct
+                    // mode only Grok itself can resolve a request agent-talk left open.
                     "interaction_resolved" => {
                         if let Some(call_id) = u["tool_call_id"].as_str() {
-                            resolve(self.store, &mut self.approvals, |a| {
-                                a.item_id.as_deref() == Some(call_id)
-                            });
+                            if self.shared {
+                                resolve(self.store, &mut self.approvals, |a| {
+                                    a.item_id.as_deref() == Some(call_id)
+                                });
+                            } else {
+                                self.withdrawn.insert(call_id.to_string());
+                            }
                         }
                     }
                     // A fallback turn gets no `prompt_complete`
@@ -449,22 +475,13 @@ impl<'s> Watch<'s> {
     }
 
     /// A permission request: the approval to record and the answer to send before it, if
-    /// any; `None` for a request already recorded. Under `deny` the ones for this prompt's
+    /// any. Under `deny` the ones for this prompt's
     /// tool calls (matched by `toolCallId`; through a leader, other clients' turns raise
     /// them too) get the `reject_once` option. Once agent-talk cancelled the turn, the
     /// prompt's requests get `cancelled`.
-    fn on_permission(&self, request_id: Value, params: Value) -> Option<(Approval, Option<Value>)> {
+    fn on_permission(&self, request_id: Value, params: Value) -> (Approval, Option<Value>) {
         let call = &params["toolCall"];
         let call_id = call["toolCallId"].as_str().map(String::from);
-        // A request already recorded is not answered again. Unverified whether Grok
-        // ever sends the same request twice to one client.
-        if self
-            .approvals
-            .iter()
-            .any(|a| a.request_id == request_id && a.item_id == call_id)
-        {
-            return None;
-        }
         let ours = !self.shared || call_id.as_ref().is_some_and(|c| self.tools.contains(c));
         let answer = match self.policy {
             _ if !ours => None,
@@ -495,7 +512,30 @@ impl<'s> Watch<'s> {
             },
             raw: params,
         };
-        Some((a, answer))
+        (a, answer)
+    }
+
+    /// Direct mode, at the prompt's end: the requests Grok withdrew. A shutdown of the child
+    /// (`cancelTrigger: shutdown`, after a signal or a closed stdin) ran none of their tools
+    /// and ended the turn cancelled, so they are `cancelled`; on any other end `resolved`
+    /// (docs/agents/grok.md#approvals).
+    fn settle_withdrawn(&mut self, result: &Result<Value>) {
+        let shutdown = result
+            .as_ref()
+            .is_ok_and(|v| v["_meta"]["cancelTrigger"] == "shutdown");
+        for a in self.approvals.iter_mut().filter(|a| {
+            a.outcome == ApprovalOutcome::Pending
+                && a.item_id
+                    .as_ref()
+                    .is_some_and(|c| self.withdrawn.contains(c))
+        }) {
+            a.outcome = if shutdown {
+                ApprovalOutcome::Cancelled
+            } else {
+                ApprovalOutcome::Resolved
+            };
+            record(self.store, a);
+        }
     }
 
     fn add_approval(&mut self, a: Approval) {
@@ -540,8 +580,8 @@ mod tests {
     use crate::store::NewIntent;
     use serde_json::json;
 
-    // Frames as captured on grok 1.0.46, with the session id filled in and elided fields
-    // dropped.
+    // Frames as captured on the grok version each test names (1.0.46 where none is named),
+    // with the session id filled in and elided fields dropped.
 
     const SESSION: &str = "01a107e9-eede-7e82-8808-76482c1baa7e";
 
@@ -622,31 +662,36 @@ mod tests {
         assert_eq!(w.progress(), Progress::Running);
     }
 
-    /// A steer message joins the turn running when the leader reports the interjection,
-    /// and its turn ends with that turn's `prompt_complete`.
+    /// A steer message joins the turn running when the leader reports its interjection id
+    /// (frames of grok 1.0.97), and its turn ends with that turn's `prompt_complete`. Another
+    /// client's interjection, with or without an id, is not the one, whatever its text.
     #[test]
     fn steer_message_joins_the_running_turn() {
         let store = store_with_intent("c");
         store.accept("r", None, None, None).unwrap();
-        let text = "Also remember the codeword GAMMA and mention it in your final reply.";
         let mut w = Watch::steer(
             &store,
             SESSION,
             "r",
-            text,
+            "c",
             Some("l1-long-x".into()),
             ApprovalPolicy::Observe,
         );
         frame(
             &mut w,
             "_x.ai/session/interjection",
-            r#"{"sessionId":"$S","text":"Another client's message."}"#,
+            r#"{"sessionId":"$S","text":"Also end your final reply with the word KIWI."}"#,
+        );
+        frame(
+            &mut w,
+            "_x.ai/session/interjection",
+            r#"{"sessionId":"$S","text":"Also end your final reply with the word KIWI.","interjectionId":"at-int-1"}"#,
         );
         assert_eq!(receipt(&store).turn_id, None);
         frame(
             &mut w,
             "_x.ai/session/interjection",
-            r#"{"sessionId":"$S","text":"Also remember the codeword GAMMA and mention it in your final reply."}"#,
+            r#"{"sessionId":"$S","text":"Also end your final reply with the word KIWI.","interjectionId":"c"}"#,
         );
         assert_eq!(receipt(&store).turn_id.as_deref(), Some("l1-long-x"));
         frame(
@@ -678,7 +723,7 @@ mod tests {
     }
 
     /// A steer message that finds no turn running starts a fallback turn, which ends at its
-    /// `turn_completed` (frames of grok 1.0.77, the usage cut). Another client's fallback
+    /// `turn_completed` (frames of grok 1.0.77 and the interjection id of 1.0.97, the usage cut). Another client's fallback
     /// turn before the interjection is not the one, and the turn can end without agent text.
     #[test]
     fn steer_fallback_turn_ends_at_turn_completed() {
@@ -690,7 +735,7 @@ mod tests {
                 r#"{{"sessionId":"$S","update":{{"sessionUpdate":"turn_completed","prompt_id":"{prompt}","stop_reason":"{stop}"}}}}"#
             )
         };
-        let mut w = Watch::steer(&store, SESSION, "r", "hi", None, ApprovalPolicy::Observe);
+        let mut w = Watch::steer(&store, SESSION, "r", "c", None, ApprovalPolicy::Observe);
         frame(
             &mut w,
             "session/update",
@@ -701,7 +746,7 @@ mod tests {
         frame(
             &mut w,
             "_x.ai/session/interjection",
-            r#"{"sessionId":"$S","text":"hi"}"#,
+            r#"{"sessionId":"$S","text":"hi","interjectionId":"c"}"#,
         );
         assert_eq!(receipt(&store).turn_id, None);
         frame(
@@ -734,12 +779,12 @@ mod tests {
 
     fn permission(w: &mut Watch<'_>, id: u64, params: &str) -> Option<Value> {
         let params = serde_json::from_str(&params.replace("$S", SESSION)).unwrap();
-        let (a, answer) = w.on_permission(json!(id), params)?;
+        let (a, answer) = w.on_permission(json!(id), params);
         w.add_approval(a);
         answer
     }
 
-    /// In direct mode every request is this prompt's: `deny` answers `reject_once`, once;
+    /// In direct mode every request is this prompt's: `deny` answers `reject_once`;
     /// `observe` leaves it pending.
     #[test]
     fn deny_answers_reject_once() {
@@ -749,7 +794,6 @@ mod tests {
             permission(&mut w, 0, PERMISSION),
             Some(json!({"outcome": {"outcome": "selected", "optionId": "reject-once"}}))
         );
-        assert_eq!(permission(&mut w, 0, PERMISSION), None, "already answered");
         let a = &w.approvals[..];
         assert_eq!(a.len(), 1);
         assert_eq!(a[0].outcome, ApprovalOutcome::Declined);
@@ -975,6 +1019,52 @@ mod tests {
             .expect("the turn ends once the request got `cancelled`")
             .unwrap();
         assert_eq!(end.result.unwrap()["stopReason"], "cancelled");
+        assert_eq!(w.approvals[0].outcome, ApprovalOutcome::Cancelled);
+        conn.close().await;
+    }
+
+    /// In direct mode a shutdown of the child (here SIGTERM, grok 1.0.97) resolves the request
+    /// agent-talk left open and ends the turn with `cancelTrigger: shutdown`: the request is
+    /// `cancelled`, not resolved by someone else.
+    #[tokio::test]
+    async fn shutdown_cancels_the_open_request() {
+        let _children = crate::agents::acp::SPAWN_LOCK.lock().await;
+        let store = store_with_intent("p2-sigterm");
+        let request = r#"{"jsonrpc":"2.0","id":0,"method":"session/request_permission","params":{"sessionId":"$S","toolCall":{"toolCallId":"call-07bb3a20-eb9a-45e0-8d43-a0c882a0e6bb-0","kind":"execute","title":"Execute `touch sigterm.txt`","rawInput":{"variant":"Bash","command":"touch sigterm.txt","is_background":false},"_meta":{"x.ai/tool":{"version":1,"name":"run_terminal_command","kind":"execute","read_only":false},"x.ai/autoAsk":"ruleAsks"}},"options":[{"optionId":"always-allow","kind":"allow_always"},{"optionId":"allow-once","kind":"allow_once"},{"optionId":"reject-once","kind":"reject_once"},{"optionId":"reject-always","kind":"reject_always"}]}}"#;
+        let resolved = r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"$S","update":{"sessionUpdate":"interaction_resolved","tool_call_id":"call-07bb3a20-eb9a-45e0-8d43-a0c882a0e6bb-0"}}}"#;
+        let response = r#"{"jsonrpc":"2.0","id":2,"result":{"stopReason":"cancelled","_meta":{"sessionId":"$S","requestId":"p2-sigterm","promptId":"p2-sigterm","cancellationCategory":"MidTurnAbort","cancellationContext":{"trigger":"shutdown"},"cancelTrigger":"shutdown"}}}"#;
+        let script = [
+            "read l".into(),
+            format!(
+                "echo '{}'",
+                json!({"jsonrpc": "2.0", "id": 1, "result": {}})
+            ),
+            "read l".into(),
+            format!("echo '{}'", request.replace("$S", SESSION)),
+            format!("echo '{}'", resolved.replace("$S", SESSION)),
+            format!("echo '{}'", response.replace("$S", SESSION)),
+            "read l".into(),
+        ]
+        .join("; ");
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.args(["-c", &script]);
+        let mut conn = crate::agents::acp::spawn(cmd, "test agent").await.unwrap();
+        let response = conn.submit("session/prompt", json!({})).await.unwrap();
+        let mut w = Watch::prompt(
+            &store,
+            SESSION,
+            "r",
+            "p2-sigterm",
+            response,
+            ApprovalPolicy::Observe,
+            false,
+        );
+        let end = tokio::time::timeout(std::time::Duration::from_secs(10), w.finish(&mut conn))
+            .await
+            .expect("the turn ends")
+            .unwrap();
+        assert_eq!(end.result.unwrap()["stopReason"], "cancelled");
+        assert_eq!(w.approvals.len(), 1);
         assert_eq!(w.approvals[0].outcome, ApprovalOutcome::Cancelled);
         conn.close().await;
     }

@@ -94,6 +94,10 @@ impl Body {
 /// fit (docs/architecture.md#decoding-agent-records).
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each bool is an independent flag of Claude's transcript line"
+)]
 struct Line {
     #[serde(rename = "type")]
     kind: String,
@@ -135,6 +139,13 @@ struct Line {
     /// `typed`, `sdk`, `system`, …
     #[serde(default, deserialize_with = "or_default")]
     prompt_source: Option<String>,
+    /// What opened the model turn this line starts: `human`, `sdk`, `peer`, `scheduled`, ….
+    #[serde(default, deserialize_with = "or_default")]
+    turn_origin: Option<String>,
+    /// Recorded without a model turn: a task notification whose report was already delivered,
+    /// and its companion meta line.
+    #[serde(default, deserialize_with = "or_default")]
+    queue_transcript_only: bool,
     /// Set on the `[Request interrupted by user]` line.
     #[serde(default, deserialize_with = "or_default")]
     interrupted_message_id: Option<String>,
@@ -201,13 +212,16 @@ impl Line {
         }
     }
 
-    /// A user line that starts a turn: content that is not only tool results, and not
-    /// injected meta content, a compaction summary, a sub-agent line, local-command
-    /// bookkeeping or an interrupt marker.
+    /// A user line that starts a turn: content that is not only tool results, and not a
+    /// compaction summary, a sub-agent line, local-command bookkeeping, an interrupt marker or a
+    /// line recorded without a model turn. A meta line starts one only when it carries a
+    /// `turnOrigin` (a sub-agent hand-back, a scheduled prompt;
+    /// docs/agents/claude-code.md#sessions-and-history).
     fn is_prompt(&self) -> bool {
         self.kind == "user"
             && !self.is_sidechain
-            && !self.is_meta
+            && (!self.is_meta || self.turn_origin.is_some())
+            && !self.queue_transcript_only
             && !self.is_compact_summary
             && !self.is_interrupt()
             && !self.is_local_command()
@@ -509,11 +523,11 @@ pub fn messages(entries: &[Entry], branch: &HashSet<usize>) -> Vec<(usize, Messa
 }
 
 /// Normalize one transcript line. Only `user` and `assistant` lines carry content;
-/// thinking-only lines yield nothing. Injected meta content, compaction summaries and local
-/// slash-command bookkeeping are not messages (they stay in `--raw`); runtime-injected
-/// input is kept with `from: runtime`, since the model saw it.
+/// thinking-only lines yield nothing. Meta lines that start no turn, compaction summaries and
+/// local slash-command bookkeeping are not messages (they stay in `--raw`); runtime-injected
+/// input, a meta line that starts a turn among it, is kept with `from: runtime`.
 fn to_message(line: &Line, turn_id: &str, item_id: &str) -> Option<Message> {
-    if line.is_meta || line.is_compact_summary || line.is_local_command() {
+    if (line.is_meta && !line.is_prompt()) || line.is_compact_summary || line.is_local_command() {
         return None;
     }
     let body = line.message.as_ref()?;
@@ -648,7 +662,7 @@ pub fn head(path: &Path) -> Head {
 
 /// Project directory name Claude uses for a cwd: every UTF-16 unit that is not ASCII
 /// alphanumeric becomes `-` (an astral character two of them). Claude cuts a name over
-/// `SLUG_CUT` units there and appends `-<hash>` of the cwd (read in the Claude Code 2.1.311
+/// `SLUG_CUT` units there and appends `-<hash>` of the cwd (read in the Claude Code 2.1.333
 /// binary; docs/agents/claude-code.md#sessions-and-history).
 pub fn slug(cwd: &str) -> String {
     let units: Vec<u16> = cwd.encode_utf16().collect();
@@ -983,7 +997,7 @@ mod tests {
     }
 
     /// The flags of a line are independent: an interrupt marker ends the turn even when it is
-    /// also meta, only tool results, or has no message; meta hides any line; a tool result
+    /// also meta, only tool results, or has no message; meta hides a line that starts no turn; a tool result
     /// from the runtime is shown as such; a `null` flag reads as false.
     #[test]
     fn line_flags_combine() {
@@ -1045,6 +1059,79 @@ mod tests {
         assert_eq!(turns, expected);
     }
 
+    // A TUI turn that launched a background sub-agent, the agent's hand-back, the notification
+    // recorded after it, and a message posted to the inbox socket (Claude Code 2.1.333; tool
+    // lines, queue operations and environment fields cut, texts shortened, uuids known only by
+    // their prefix zero-padded, the inbox post rewired onto the notification).
+    const BACKGROUND_AGENT_LINES: [&str; 11] = [
+        r#"{"parentUuid":null,"isSidechain":false,"promptId":"0a7489dd-0000-0000-0000-000000000000","type":"user","message":{"role":"user","content":"Use the Agent tool with run_in_background set to true and model haiku. Reply launched."},"uuid":"3d4d2edf-0000-0000-0000-000000000000","timestamp":"2026-12-01T13:32:10.000Z","origin":{"kind":"human"},"promptSource":"typed","turnOrigin":"human","turnPromptId":"0a7489dd-0000-0000-0000-000000000000","turnPosition":{"promptIndex":1,"turnIndex":1}}"#,
+        r#"{"parentUuid":"3d4d2edf-0000-0000-0000-000000000000","isSidechain":false,"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"launched"}],"stop_reason":"end_turn"},"uuid":"788cb239-0000-0000-0000-000000000000"}"#,
+        r#"{"parentUuid":"788cb239-0000-0000-0000-000000000000","isSidechain":false,"type":"system","subtype":"turn_duration","durationMs":5120,"pendingBackgroundAgentCount":1,"uuid":"be12e5ee-0000-0000-0000-000000000000","isMeta":false}"#,
+        r#"{"parentUuid":"be12e5ee-0000-0000-0000-000000000000","isSidechain":false,"promptId":"95959747-51db-4f75-a3f1-fb93209092b7","type":"user","message":{"role":"user","content":"<system-reminder>\n<tools-used-before-summary>Bash</tools-used-before-summary>\n</system-reminder>"},"isMeta":true,"turnCompanion":true,"uuid":"560ab739-cd8a-44e1-a1b1-748f5fda63e7"}"#,
+        r#"{"parentUuid":"560ab739-cd8a-44e1-a1b1-748f5fda63e7","isSidechain":false,"promptId":"95959747-51db-4f75-a3f1-fb93209092b7","type":"user","message":{"role":"user","content":"Another Claude session sent a message:\n<agent-message from=\"a2528784976d9983b\">\n[Subagent hand-back] The report follows:\n  pineapple\n</agent-message>"},"isMeta":true,"uuid":"d684c964-c9c0-4f76-939b-6babed779931","timestamp":"2026-12-01T13:32:43.938Z","origin":{"kind":"peer","from":"a2528784976d9983b","senderTaskId":"a2528784976d9983b","handback":true,"name":"general-purpose","handbackToolUseId":"toolu_01AU11LiYTF9XXNce3qkFfa4"},"promptSource":"system","queueSkipSlashCommands":true,"turnOrigin":"peer","turnPromptId":"95959747-51db-4f75-a3f1-fb93209092b7","turnPosition":{"promptIndex":1,"turnIndex":2},"version":"2.1.333"}"#,
+        r#"{"parentUuid":"d684c964-c9c0-4f76-939b-6babed779931","isSidechain":false,"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"The background agent finished and reported back: pineapple."}],"stop_reason":"end_turn"},"uuid":"ddb5aeee-0000-0000-0000-000000000000"}"#,
+        r#"{"parentUuid":"ddb5aeee-0000-0000-0000-000000000000","isSidechain":false,"type":"system","subtype":"turn_duration","durationMs":2210,"pendingBackgroundAgentCount":1,"uuid":"c723a5fc-48be-43d3-bb32-c4a0c65ccd53","isMeta":false}"#,
+        r#"{"parentUuid":"c723a5fc-48be-43d3-bb32-c4a0c65ccd53","isSidechain":false,"promptId":"539db905-cebf-46b6-8e23-da0146b6203b","type":"user","message":{"role":"user","content":"<system-reminder>\n<tools-used-before-summary>SubagentHandback</tools-used-before-summary>\n</system-reminder>"},"isMeta":true,"turnCompanion":true,"uuid":"abd5feda-d67f-4307-a38b-41bacde98c22","timestamp":"2026-12-01T13:32:44.690Z","rowSource":"recorded","queueSkipAttachments":true,"queueTranscriptOnly":true,"version":"2.1.333"}"#,
+        r#"{"parentUuid":"abd5feda-d67f-4307-a38b-41bacde98c22","isSidechain":false,"promptId":"539db905-cebf-46b6-8e23-da0146b6203b","type":"user","message":{"role":"user","content":"<task-notification>\n<task-id>a2528784976d9983b</task-id>\n<status>completed</status>\n<result>This agent's report was delivered to you as a message from \"a2528784976d9983b\" (its SubagentHandback call). Read it there; it is not repeated here.</result>\n</task-notification>"},"uuid":"5a564cb6-e6c3-4023-bda2-4b248242d54b","origin":{"kind":"task-notification","producer":"session-task","runId":"0mx4qkz3a-1c37e66b"},"promptSource":"system","queueTranscriptOnly":true,"version":"2.1.333"}"#,
+        r#"{"parentUuid":"5a564cb6-e6c3-4023-bda2-4b248242d54b","isSidechain":false,"promptId":"f2f5f8fa-fcdb-45f1-a8ee-359c118aa197","type":"user","message":{"role":"user","content":"Another Claude session sent a message:\n[probe] Reply with the single word mango."},"isMeta":true,"uuid":"b5e2f2c0-23e7-434b-b615-d029580bd077","timestamp":"2026-12-01T13:34:17.113Z","origin":{"kind":"peer","from":"unknown","verifiedPeerPid":62301},"promptSource":"system","turnOrigin":"peer","turnPromptId":"f2f5f8fa-fcdb-45f1-a8ee-359c118aa197","turnPosition":{"promptIndex":1,"turnIndex":3},"version":"2.1.333"}"#,
+        r#"{"parentUuid":"b5e2f2c0-23e7-434b-b615-d029580bd077","isSidechain":false,"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"mango"}],"stop_reason":"end_turn"},"uuid":"e0e0e0e0-0000-0000-0000-000000000000"}"#,
+    ];
+
+    /// A sub-agent's hand-back is a meta line with a `turnOrigin`: it starts a turn of its own,
+    /// shown from the runtime, and its answer is not a second reply of the launching turn.
+    #[test]
+    fn handback_starts_its_own_turn() {
+        let entries = parse_entries(&BACKGROUND_AGENT_LINES.join("\n"));
+        let live = live_branch(&entries);
+        assert_eq!(turn_end(&entries, &live, 0), Some(TurnEnd::Duration(2)));
+        let t = transcript_turn(handle(), &entries, &live, 0, TurnEnd::Duration(2), None);
+        assert_eq!(t.final_text.as_deref(), Some("launched"));
+
+        assert!(!entries[3].is_prompt(), "turn companion");
+        assert!(entries[4].is_prompt(), "hand-back");
+        assert_eq!(turn_end(&entries, &live, 4), Some(TurnEnd::Duration(6)));
+        let t = transcript_turn(handle(), &entries, &live, 4, TurnEnd::Duration(6), None);
+        assert_eq!(
+            (t.turn_id.as_str(), t.final_text.as_deref()),
+            (
+                "d684c964-c9c0-4f76-939b-6babed779931",
+                Some("The background agent finished and reported back: pineapple.")
+            )
+        );
+        let msgs = messages(&entries, &live);
+        let (_, m) = msgs.iter().find(|(i, _)| *i == 4).unwrap();
+        assert_eq!(
+            (m.phase, m.from.as_ref(), m.turn_id.as_str()),
+            (
+                Phase::Other,
+                Some(&Caller::RUNTIME),
+                "d684c964-c9c0-4f76-939b-6babed779931"
+            )
+        );
+        assert!(msgs.iter().all(|(i, _)| *i != 3), "companion hidden");
+    }
+
+    /// A notification recorded with `queueTranscriptOnly` had no model turn: it starts none,
+    /// and the next turn's reply stays with that turn.
+    #[test]
+    fn transcript_only_notification_starts_no_turn() {
+        let entries = parse_entries(&BACKGROUND_AGENT_LINES.join("\n"));
+        let live = live_branch(&entries);
+        assert!(!entries[7].is_prompt() && !entries[8].is_prompt());
+        assert_eq!(turn_end(&entries, &live, 9), None);
+        let turns: Vec<(usize, String)> = messages(&entries, &live)
+            .into_iter()
+            .filter(|(i, _)| *i >= 8)
+            .map(|(i, m)| (i, m.turn_id))
+            .collect();
+        let peer = "b5e2f2c0-23e7-434b-b615-d029580bd077";
+        let handback = "d684c964-c9c0-4f76-939b-6babed779931";
+        assert_eq!(
+            turns,
+            [(8, handback), (9, peer), (10, peer)].map(|(i, t)| (i, t.to_string()))
+        );
+    }
+
     /// Content this version cannot read whole starts no turn: it neither begins a turn
     /// of its own nor ends the one before it. The blocks it can read are kept.
     #[test]
@@ -1072,7 +1159,7 @@ mod tests {
         assert_eq!((m.phase, m.text.as_str()), (Phase::Other, "hi"));
     }
 
-    /// Expected names are from Claude Code's own function (2.1.311): the sanitized cwd,
+    /// Expected names are from Claude Code's own function (2.1.333): the sanitized cwd,
     /// cut at 200 UTF-16 units with `-<hash>` appended when longer.
     #[test]
     fn slug_matches_project_dirs() {

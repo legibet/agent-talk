@@ -1,19 +1,25 @@
 # Devin CLI
 
 agent-talk drives local Devin sessions over ACP, one `devin acp` child per command, and reads
-history from Devin's SQLite session store. Verified on Devin CLI 3000.12.43. Devin updates
+history from Devin's SQLite session store. Verified on Devin CLI 3000.15.14. Devin updates
 itself in the background (`auto_update`), so behaviour can change under an installation.
 
 ## Interface
 
-ACP (line-delimited JSON-RPC over stdio) to one `devin acp` child per `new`, `send`, `ls` and
-`models`, started in the session's working directory with the child environment
-([architecture.md](../architecture.md#local-state)). The child uses the CLI's stored login; no
-`authenticate` call is needed.
+ACP (line-delimited JSON-RPC over stdio) to one `devin acp --process-model in-process` child
+per `new`, `send`, `ls` and `models`, started in the session's working directory with the child
+environment ([architecture.md](../architecture.md#local-state)). The child uses the CLI's stored
+login; no `authenticate` call is needed.
+
+Devin can also run local sessions in a background `devin daemon` that every client shares; a
+command's process model comes from `--process-model`, the `process_model` setting, and
+otherwise from the user's Devin account. agent-talk pins `in-process`: it never starts a daemon,
+which is a shared process for the user to start and stop, and every fact below was observed
+in-process; the daemon model is unverified.
 
 `devin -p` is not used: it prints the final text only, names no session, rejects every
-permission request itself, and rewrites the session's `working_directory` even when it is
-refused.
+permission request itself, and rewrites the session's `working_directory` to the caller's
+directory.
 
 ## Sessions and history
 
@@ -36,16 +42,15 @@ refused.
 - In the chain a turn ends at the first later `final` node, or `interrupted` at a tool node
   Devin's cancel marked `Canceled` or the user denied in the TUI (`Rejected {interactive:
   true}`; after a rejection over ACP or in `-p` the model goes on), or at the system node a
-  cancel leaves after a reply it cut short (`telemetry.source: response_interrupted`,
-  3000.15.14). A prompt that comes before any of them leaves the earlier turn `unknown`: the
-  process that took it died, or Devin answered both together (a prompt sent on the holding
-  connection mid-turn is inserted after the running tool result), and the chain does not tell
-  which.
+  cancel leaves after a reply it cut short (`telemetry.source: response_interrupted`). A prompt
+  that comes before any of them leaves the earlier turn `unknown`: the process that took it
+  died, or Devin answered both together (a prompt sent on the holding connection mid-turn is
+  inserted after the running tool result), and the chain does not tell which.
 - `new` is `session/new`, the settings, then the prompt. Devin writes the session row only at the
   first prompt, so a refused setting leaves just a lock file, and the error says so; the session
-  is recorded as owned at `session/new`. `--name` is `_cognition.ai/session/rename` once the
-  first turn is over, because on 3000.11.92 the title Devin writes after the first prompt
-  overrode an earlier rename; a failed rename is a note on the turn, not a failure.
+  is recorded as owned at `session/new`. `--name` is `_cognition.ai/session/rename` before the
+  prompt, with the settings: Devin keeps that title over the one it generates from the prompt,
+  and a refused rename fails `new` like a refused setting.
 - `ls` is `session/list`, followed through `nextCursor`, newest `updatedAt` first; `name` is the
   title, `preview` the chain's first prompt. `origin` is `devin` for every session agent-talk did
   not start: TUI, `-p` and ACP sessions look the same.
@@ -71,10 +76,11 @@ it does not say.
 
 ## Sending and turn end
 
-- `send` checks the session row and its directory, then the mode of a session agent-talk did not
-  start, before and after `session/load` ([Approvals](#approvals)); the load's history replay is
-  discarded. It then applies a settings change, records the intent and the child's pid, and
-  prompts.
+- `send` checks the session row and its directory, then runs `session/load`, whose history replay
+  is discarded. A locked session fails there ([Writers and liveness](#writers-and-liveness)), so a
+  locked session of the user's reports `E_FOREIGN_LIVE` whatever its mode; only a loaded one has
+  its mode compared ([Approvals](#approvals)). It then applies a settings change, records the
+  intent and the child's pid, and prompts.
 - Devin admits one process per session, so there is no queue: a send while a turn runs is refused
   by the lock. A second `session/prompt` on the holding connection would join the running turn,
   but no later command can reach that connection. A steered send is therefore refused by the lock
@@ -91,7 +97,7 @@ it does not say.
   permission requests `cancelled`; the response comes `cancelled` at once. A cancel during a tool
   call, or while its permission request waits, leaves the assistant node and a `Canceled` tool
   node, and one during a reply leaves the partial text and a system node "[Response interrupted
-  by user]" (`telemetry.source: response_interrupted`, 3000.15.14). Later readers end the turn
+  by user]" (`telemetry.source: response_interrupted`). Later readers end the turn
   `interrupted` at either. A cancel before the first step leaves only the user node.
 - `stop` cannot cancel the turn itself: `session/cancel` works only on the connection that
   prompted, and the lock admits no second process. It records a request in agent-talk's store,
@@ -106,10 +112,9 @@ it does not say.
   that is its recorded child gone, or not holding the session as far as `session/list` says
   (its pid may have been reused): `interrupted`, or `unknown` when its user node is missing.
   Otherwise it is `session/list` saying explicitly that no process holds the session: `unknown`,
-  since a killed turn and one that ended without a final reply (a `-p` run after a rejected
-  permission on 3000.11.92) leave the same chain. The chain is read once more after the proof,
-  in case the writer finished in between. Each `session/list` starts a `devin acp`, so it is
-  asked at most every five seconds.
+  since a killed turn and one that ended without a final reply leave the same chain. The chain
+  is read once more after the proof, in case the writer finished in between. Each
+  `session/list` starts a `devin acp`, so it is asked at most every five seconds.
 
 ## Approvals
 
@@ -119,15 +124,12 @@ MCP calls ask, and the user's `permissions.allow` rules apply. Sessions agent-ta
 therefore run in `accept-edits` rather than the user's default.
 
 ACP offers `accept-edits`, `smart`, `ask`, `plan` and `bypass`, but neither `normal`, the CLI's
-default, nor `autonomous`: a session stored in one of those two loads as `accept-edits`, and the
-`devin acp` process stores that when it exits, even without a prompt (on 3000.11.228 only a
-prompt stored it). So `send` refuses a session agent-talk did not start before `session/load`
-unless ACP offers its stored mode. Such a session is sent to only when the mode `session/load`
-reports equals its stored `agent_mode`, read again after the load (the lock then excludes every
-other writer). Both refusals are `E_UNSUPPORTED`, before anything is recorded.
-The first check is not atomic with the load: a session that another process turns `normal` in
-between is refused after the load, and the child's exit then stores `accept-edits`. `read` and
-`wait` work on every session.
+default, nor `autonomous`: a session stored in one of those two loads as `accept-edits`, and a
+prompt stores that with the session; a load alone stores nothing. So `send` prompts a session
+agent-talk did not start only when the mode `session/load` reports equals its stored
+`agent_mode`, read after the load, when the lock excludes every other writer. Otherwise it
+refuses with `E_UNSUPPORTED` before anything is recorded. `read` and `wait` work on every
+session.
 
 On sessions agent-talk started it answers `session/request_permission` with `reject_once` (Devin
 offers no reject-always): the tool fails, the model goes on and the turn ends `end_turn`. On the
@@ -177,6 +179,10 @@ there.
 - Sessions agent-talk starts run in `accept-edits`, not the user's default mode, and a session
   agent-talk did not start in a mode ACP does not offer (`normal`, `autonomous`) is refused for
   `send`.
+- Unverified: for a session the user's Devin daemon holds, whether `session/load` in
+  agent-talk's in-process child fails `session_locked` naming the daemon, and whether
+  `session/list` reports the daemon as its holder. If not, `send` on such a session may fail
+  with an error other than `E_FOREIGN_LIVE`, and `ls` may report it `idle`.
 - A turn killed with its process before a tool call leaves no marker, so a later reader cannot
   tell it from a running one without the lock, nor from one that ended without a final reply,
   nor a prompt joined mid-turn from one whose process died.

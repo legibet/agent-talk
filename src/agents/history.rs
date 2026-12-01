@@ -42,16 +42,34 @@ pub struct Cut {
 }
 
 impl Cut {
+    /// The page `q` asks for out of a history read whole (a file or a database), ending before
+    /// the item its cursor names. `records` is the number of records the messages came from.
+    pub fn local(q: &ReadQuery, messages: Vec<(usize, Message)>, records: usize) -> Result<Cut> {
+        cut(q, q.cursor.as_deref(), messages, records, false)
+    }
+
     /// The message the next page ends before, when there is a next page.
-    pub fn cursor_item(&self) -> Option<&(usize, Message)> {
+    fn cursor_item(&self) -> Option<&(usize, Message)> {
         self.more.then(|| self.messages.first()).flatten()
+    }
+
+    /// The page of a local history, with `raw` the agent's records of `self.records`; its
+    /// cursor is the id of the item the page starts with.
+    pub fn into_page(self, raw: Vec<Value>) -> ReadPage {
+        ReadPage {
+            messages: Page {
+                next_cursor: self.cursor_item().map(|(_, m)| m.item_id.clone()),
+                items: self.messages.into_iter().map(|(_, m)| m).collect(),
+            },
+            raw,
+        }
     }
 }
 
 /// Cuts the page `q` asks for, ending before the item `before` names. `records` is the
 /// number of records the messages came from and `older` whether records exist before them
 /// (a remote history fetched newest first stops once the page is full).
-pub fn cut(
+fn cut(
     q: &ReadQuery,
     before: Option<&str>,
     messages: Vec<(usize, Message)>,

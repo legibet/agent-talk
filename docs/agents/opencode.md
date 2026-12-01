@@ -2,7 +2,7 @@
 
 agent-talk is an HTTP client of the user's background service (`opencode serve --service`),
 shared by every OpenCode client, and follows turns over its SSE event stream. Verified on
-OpenCode 2.2.7; the desktop app cases were last read in source on 2.2.0.
+OpenCode 2.4.3.
 
 ## Interface
 
@@ -14,12 +14,17 @@ OpenCode 2.2.7; the desktop app cases were last read in source on 2.2.0.
   a connect failure while the pid is alive is `E_TRANSPORT` (a sandbox, for instance).
 - Any request naming a directory makes the service load that location for its lifetime, so
   agent-talk sends only directories it was given.
-- The service answers a location's first requests before its plugins applied the configuration:
-  `GET /api/agent` lists no agent, then the built-in agents with their built-in rules, and only
-  then the user's (2.2.7). Which request waits for the plugins changed between versions: `GET
-  /api/integration` up to 2.2.0, `GET /api/model/default` on 2.2.7, for at most 5 s (both read
-  in source). So `new`, `send --full-access`, and `send --effort` on a session without a model
-  first call both.
+- The service answers a location's first requests before its plugins have loaded the
+  configuration, and no read request waits for them: `GET /api/agent` lists no agent, then the
+  built-in agents with their built-in rules, and only then the user's; `GET /api/model` lists no
+  model or only some providers' models. `GET /api/plugin` lists nothing until the location's
+  first set of plugins, the agents and providers among them, is active. So before reading the
+  default agent's rules (`new`, `send --full-access`), the default model (`send --effort` on a
+  session without a model) or the model list (`models`, in the service's own location),
+  agent-talk polls `GET /api/plugin` every 50 ms until it lists plugins. The service emits a
+  `plugin.updated` event at that moment, but not for a location loaded earlier, so a poll is
+  simpler than subscribing and reading the list as well. A location takes 0.13 to 2.4 s to load;
+  after 10 s agent-talk gives up with `E_TRANSPORT` before creating or sending anything.
 - Events come over one global stream (`GET /api/event`) without replay, and executions run on
   without subscribers. So agent-talk subscribes before submitting, filters by session id, and
   then reads history and the pending permission requests.
@@ -35,12 +40,16 @@ OpenCode 2.2.7; the desktop app cases were last read in source on 2.2.0.
   service's ascending format, so that clients sorting by id keep the order) is the turn id and
   the queue id, and the metadata carries receipt, sender and depth.
 - History pages by opaque cursor, in delivery order. A page that starts mid-turn takes its turn
-  from the newest `user` row behind the page. A turn lookup searches a bounded number of pages
-  back; an older message reports as absent.
+  from the rows behind it, read back to the newest `user` row or `idle` row (see Sending and
+  turn end). A turn lookup searches a bounded number of pages back; an older message reports as
+  absent.
 - `read` shows `user` rows as prompts and service-written `synthetic` rows as `other`. The last
   text of an assistant row that finished with `stop` is `final`, its other text `commentary`.
+  A tool call shows its first 120 characters of input; `--raw` keeps the whole row.
 - `ls` lists top-level sessions, archived ones included (`--all` adds sub-sessions); `--cwd`
-  matches the directory exactly. `name` and `preview` are both the session's title.
+  matches the directory exactly. `name` and `preview` are both the session's title. The service
+  returns a next cursor with the last page as well, so a page shorter than the limit ends the
+  listing.
 
 ## Writers and liveness
 
@@ -56,13 +65,18 @@ indicator, and a session waiting on a permission request still counts as running
   possibly answered in one reply. On an idle session either starts an execution.
 - A message is `pending` while in the session's inbox and `running` once delivered. A lookup reads
   the inbox before history, so a message moving from one to the other is not missed.
-- Queue items pending at a user interrupt stay dormant until another execution runs; after a
-  `shutdown` interrupt they run at once in a successor.
+- Queue items pending at a user interrupt or at a failed execution stay dormant until another
+  execution runs; after a `shutdown` interrupt they run at once in a successor.
 - An execution end writes an `idle` row with `outcome: succeeded|failed|interrupted`; a failed
   one carries its `error` and can have no assistant row (an unknown model). The exception is an
   interrupt with reason `shutdown` (a message-less permission reject, the service going down):
-  no `idle`, and the aborted assistant row stays last. Read in source, not observed: a restart
-  resumes such a turn behind a `synthetic` row with `metadata.notice: restart`.
+  no `idle`, and the aborted assistant row stays last.
+- A service restart in the middle of a step leaves that assistant row without `finish` and
+  without an error, even when its text had streamed in full. When the service starts again, it
+  writes a `synthetic` row with `metadata.notice: restart`, and the turn goes on in the same
+  execution up to its `idle`. The cut step can hold the whole answer and the resumed step only a
+  short note on it, so the last text of a step that the restart notice directly follows also
+  counts as a reply.
 - A turn ends at the first `idle` after its user message (status = its outcome), at an aborted
   assistant row followed directly by a user row, or at an aborted row still last when the
   session is no longer active on a second read (`interrupted`). Anything else after an aborted
@@ -78,7 +92,15 @@ indicator, and a session waiting on a permission request still counts as running
   delivered into the execution ends with it, and messages still in the inbox stay there until
   the next execution.
 - Every message delivered into one execution ends at the same `idle`, so one reply can cover
-  several messages. The turn's reply is its last `final` message, else the last assistant text.
+  several messages. The turn's reply is the `final` messages after the last input delivered
+  into the execution (a user message or a `synthetic` row other than the restart notice),
+  joined in order (normally one; two after a restart), else the last assistant text after
+  that input.
+- The service writes a background job's result as a `synthetic` row (see Limitations). One that
+  opens an execution, after an `idle`, is a turn of its own whose id is the row's id: `read`
+  shows it and its reply under that id, and `wait --turn` on it returns that reply. `stop`
+  refuses it, since no agent-talk message started it. A result delivered while an execution
+  runs joins that execution's turn, as a steered message does.
 
 ## Approvals
 
@@ -86,9 +108,9 @@ indicator, and a session waiting on a permission request still counts as running
 requests. An unanswered request blocks with no timeout. `reject` with a `message` hands the text
 to the model and the execution continues; a message-less `reject` interrupts it (`shutdown`), so
 agent-talk always sends a message. The TUI's Reject on a top-level session sends none, so a user
-who rejects there ends the turn `interrupted`. Any `reject` rejects every pending request of the
-session, so a reject that finds its request gone records `resolved`. `always` would save a
-project-wide rule.
+who rejects there ends the turn `interrupted`. A `reject` also rejects the other pending requests
+of the same step (read in source), so a reject that finds its request gone records `resolved`.
+`always` would save a project-wide rule.
 
 A request is answered by the last rule matching action and resource in the agent's ruleset
 followed by the session's, and asks when none matches; the agent's ruleset already holds the
@@ -121,7 +143,10 @@ delivered: earlier requests belong to the execution ahead of it. A TUI in auto-a
 (`session.permissions: "autoaccept"` in its `cli.json`, or `--auto`: a setting of the TUI
 process, not of a session) answers `once` to every pending request of the session it displays
 and its sub-sessions, so while such a TUI shows a session agent-talk started, its requests are
-approved.
+approved. The desktop app with auto-approve on (an app setting, with per-project overrides)
+answers `once` to every request on the service in a project the setting covers, whichever
+client started the session and whether or not the app shows it, within about 160 ms, before a
+reject can arrive.
 
 ## Settings
 
@@ -146,6 +171,11 @@ serves every session of a location, so its environment does not name the caller.
 
 ## Limitations
 
+- Subagents run in the background: the subagent tool returns at once, and a turn that starts
+  one ends with its own reply, often a note that the results will follow. Each result arrives
+  later as a `synthetic` row (`<background-result kind="subagent" …>`), usually in an execution
+  and a turn of its own (see Sending and turn end); background shells report the same way.
+  `wait` on the first turn does not cover them; `read` shows them.
 - `stop` checks the execution and then interrupts the session, in two requests. An execution that
   ends in between, with another starting at once from the inbox, would take the interrupt
   instead; the service offers no interrupt that names an execution.

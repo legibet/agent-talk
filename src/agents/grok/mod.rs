@@ -19,14 +19,14 @@ use self::updates::{History, first_prompt};
 use self::watch::{End, Watch};
 use crate::agents::acp::{self, Conn};
 use crate::agents::child::{agent_cmd, cli_version, lock, pid_alive, unlocked};
-use crate::agents::history::{ReadPage, ReadQuery, cut, first_line};
+use crate::agents::history::{Cut, ReadPage, ReadQuery, first_line};
 use crate::agents::lifecycle::{
-    ApprovalPolicy, approval_policy, bounded, not_started_here, note_waiting, reject,
-    reject_unstarted, request_stop, settle, stop_requested, wait_receipt,
+    ApprovalPolicy, approval_policy, bounded, not_started_here, note_waiting, reject_unstarted,
+    request_stop, settle, stop_requested, submit_failed, wait_receipt,
 };
 use crate::agents::{
     Agent, AgentStatus, Check, ListFilter, Operation, SendRequest, Settings, StartRequest, TurnRef,
-    Wait, strip_provenance,
+    Wait, keyset_page, strip_provenance,
 };
 use crate::model::{
     self, Error, ErrorCode, Loaded, Model, Observations, Outcome, Page, Progress, Receipt,
@@ -44,7 +44,7 @@ use tokio::time::Instant;
 /// Why agent-talk refuses a second writer (docs/agents/grok.md#writers-and-liveness).
 const SECOND_WRITER: &str = "Grok has no lock between processes: a second writer marks the running turn interrupted and the two processes' memories of the session diverge";
 /// How long a command whose deadline passed keeps the direct-mode child to end the
-/// turn cleanly (wait for it to start, `session/cancel`, wait for its response).
+/// turn cleanly after `session/cancel`.
 const WIND_DOWN: Duration = Duration::from_secs(10);
 
 pub struct Grok<'a> {
@@ -97,24 +97,75 @@ async fn set_config(conn: &Conn, id: &str, config: &str, value: &str) -> Result<
     }
 }
 
-/// Set the model, then the effort, of `settings` on the session: Grok refuses an effort the
-/// current model does not offer, and a model change keeps the effort
-/// (docs/agents/grok.md#settings). A value set here stays stored even when the next
-/// one is refused. Returns the session's effort as Grok reports it after the last value set
-/// (`None` when nothing was set).
-async fn configure(conn: &Conn, id: &str, settings: &Settings) -> Result<Option<String>> {
-    let mut effort = None;
+/// Set the model, then the effort, of `settings` on session `id` (handle `h`): Grok refuses an
+/// effort the current model does not offer (docs/agents/grok.md#settings). Grok keeps each
+/// value it takes even when the next one is refused, so each is stored for a session
+/// agent-talk started as soon as Grok takes it, a model with the effort Grok reports after it
+/// (docs/behaviour.md#settings).
+async fn configure(
+    conn: &Conn,
+    store: &Store,
+    h: &str,
+    id: &str,
+    settings: &Settings,
+) -> Result<()> {
     if let Some(m) = &settings.model {
-        effort = set_config(conn, id, "model", m).await?;
+        let effort = set_config(conn, id, "model", m).await?;
+        store.update_settings(h, |s| {
+            s.model = Some(m.clone());
+            s.effort = effort;
+        })?;
     }
     if let Some(e) = &settings.effort {
-        effort = set_config(conn, id, "reasoning_effort", e).await?;
+        set_config(conn, id, "reasoning_effort", e).await?;
+        store.update_settings(h, |s| s.effort = Some(e.clone()))?;
     }
-    Ok(effort)
+    Ok(())
 }
 
-/// A session as `_x.ai/sessions/list` describes it. `resident` and `activity` describe
-/// the process that answers, so they mean something only through a leader
+/// `_x.ai/session/info` through the leader: the session's state while the leader holds it,
+/// `None` when it does not. It needs no load and, unlike `_x.ai/sessions/list`, covers every
+/// session the leader holds (docs/agents/grok.md#writers-and-liveness).
+async fn held(conn: &Conn, id: &str) -> Result<Option<Value>> {
+    let v = conn
+        .request("_x.ai/session/info", json!({"sessionId": id}))
+        .await?;
+    held_state(v, id)
+}
+
+/// The answer of `_x.ai/session/info` for session `id`. Only the empty object means the
+/// leader does not hold the session; anything else that is not its state is an error, since
+/// the direct route would then open a second writer beside the leader.
+fn held_state(v: Value, id: &str) -> Result<Option<Value>> {
+    // The state sits under a nested `result`.
+    let state = match v {
+        Value::Object(mut o) => o.remove("result"),
+        _ => None,
+    };
+    match state {
+        Some(Value::Object(s)) if s.is_empty() => Ok(None),
+        Some(Value::Object(s))
+            if s.get("sessionId").and_then(Value::as_str) == Some(id)
+                && s.get("runningPromptId")
+                    .is_none_or(|p| p.is_null() || p.is_string()) =>
+        {
+            Ok(Some(Value::Object(s)))
+        }
+        state => Err(Error::new(
+            ErrorCode::Transport,
+            format!(
+                "the Grok leader answered _x.ai/session/info for {id} with {}; agent-talk cannot tell whether the leader holds the session",
+                state.map_or_else(
+                    || "no result".to_string(),
+                    |s| first_line(&s.to_string(), 200)
+                )
+            ),
+        )),
+    }
+}
+
+/// A session as `_x.ai/sessions/list` describes it, for `ls`. `resident` and `activity`
+/// describe the process that answers, so they mean something only through a leader
 /// (docs/agents/grok.md#writers-and-liveness).
 struct Listed {
     session_id: String,
@@ -126,8 +177,7 @@ struct Listed {
 
 impl Listed {
     /// A row of the list; none without a session id. A `resident` or `activity` that does
-    /// not fit keeps the row: residency decides the route, and a dropped row would pick a
-    /// direct child beside the leader.
+    /// not fit keeps the row, so that `ls` still shows what the row says.
     fn new(row: &Value) -> Option<Listed> {
         Some(Listed {
             session_id: row["sessionId"].as_str()?.to_string(),
@@ -213,8 +263,8 @@ impl<'a> Grok<'a> {
 
     /// Connect to the leader socket. Only a missing socket, a refused connection (a
     /// stale socket file, e.g. after the leader died) or a path too long for a Unix
-    /// socket (macOS: 104 bytes; Grok cannot listen there either, grok 1.0.46) means
-    /// "no leader" (docs/agents/grok.md#interface).
+    /// socket (macOS: 104 bytes, where Grok cannot listen either) means "no leader"
+    /// (docs/agents/grok.md#interface).
     fn leader(&self) -> Result<Option<Leader>> {
         let pid = self.leader_pid();
         let socket = self.socket();
@@ -264,21 +314,8 @@ impl<'a> Grok<'a> {
         acp::spawn(opts.command(cwd), "grok agent").await
     }
 
-    /// `_x.ai/sessions/list`: every session the answering process knows.
-    async fn listed(&self, conn: &Conn) -> Result<Vec<Listed>> {
-        let v = conn.request("_x.ai/sessions/list", json!({})).await?;
-        // The sessions sit under a nested `result` (seen in direct and leader mode, grok
-        // 1.0.46).
-        Ok(v["result"]["sessions"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Listed::new)
-            .collect())
-    }
-
-    /// The leader's own view of the sessions, when one runs; what cannot be read is
-    /// left out with a warning.
+    /// The leader's own view of the sessions (`_x.ai/sessions/list`), when one runs; what
+    /// cannot be read is left out with a warning.
     async fn leader_sessions(&self) -> Vec<Listed> {
         match self.leader() {
             Ok(Some(_)) => {}
@@ -296,10 +333,19 @@ impl<'a> Grok<'a> {
                 return Vec::new();
             }
         };
-        let listed = self.listed(&conn).await.unwrap_or_else(|e| {
-            tracing::warn!("leader sessions/list: {e}");
-            Vec::new()
-        });
+        let listed = match conn.request("_x.ai/sessions/list", json!({})).await {
+            // The sessions sit under a nested `result`.
+            Ok(v) => v["result"]["sessions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Listed::new)
+                .collect(),
+            Err(e) => {
+                tracing::warn!("leader sessions/list: {e}");
+                Vec::new()
+            }
+        };
         conn.close().await;
         listed
     }
@@ -332,8 +378,8 @@ impl<'a> Grok<'a> {
     }
 
     /// Refuse a direct-mode write while another process holds the session: a TUI
-    /// listed in `active_sessions.json` (no leader lists the session resident, or the
-    /// leader path would have been taken), or a grok agent another agent-talk command
+    /// listed in `active_sessions.json` (no leader holds the session, or the leader path
+    /// would have been taken), or a grok agent another agent-talk command
     /// started.
     fn refuse_live(&self, id: &str, dir: &Path) -> Result<()> {
         if let Some(a) = sessions::active(&self.home)?
@@ -362,21 +408,17 @@ impl<'a> Grok<'a> {
     }
 
     /// How a send reaches the session, and the connection: through the leader only when
-    /// the leader lists the session resident (a listed but dormant session may be held in
-    /// process by a TUI); otherwise directly, under agent-talk's lock and only while no
-    /// other process holds the session.
+    /// the leader holds the session (a session it does not hold may be held in process by
+    /// a TUI); otherwise directly, under agent-talk's lock and only while no other process
+    /// holds the session.
     async fn route(&self, id: &str, dir: &Path, cwd: &Path) -> Result<(Route, Conn)> {
         if let Some(leader) = self.leader()? {
             let conn = self.connect(cwd, true).await?;
-            let listed = self
-                .listed(&conn)
-                .await
-                .map(|l| l.into_iter().find(|s| s.session_id == id && s.resident));
-            match listed {
-                Ok(Some(s)) => {
+            match held(&conn, id).await {
+                Ok(Some(state)) => {
                     // A turn waiting on a permission request runs too: an interject joins
                     // it (docs/agents/grok.md#sending-and-turn-end).
-                    let running = matches!(s.activity.as_str(), "working" | "needs_input");
+                    let running = !state["runningPromptId"].is_null();
                     return Ok((Route::Leader { leader, running }, conn));
                 }
                 Ok(None) => conn.close().await,
@@ -513,6 +555,8 @@ impl<'a> Grok<'a> {
         };
         let unfinished = |e: &Error| matches!(e.code, ErrorCode::Timeout | ErrorCode::Interrupted);
         let (res, note) = match (observed, route) {
+            // A stop that came as the response did finds the turn over.
+            (None, _) if w.ended() => (w.finish(conn).await, None),
             (None, _) => (cancel(&mut w, conn, id).await, None),
             (Some(mut res), Route::Leader { leader, .. }) => {
                 if let Err(e) = &mut res
@@ -528,8 +572,12 @@ impl<'a> Grok<'a> {
                 if let Err(e) = &mut res
                     && unfinished(e)
                 {
-                    let _ = cancel(&mut w, conn, id).await;
-                    e.message.push_str("; in direct mode no process outlives the command, so agent-talk ended the turn with session/cancel unless it finished first; wait --receipt reads how it ended from updates.jsonl");
+                    // A deadline that fell while the drain after the response ran finds the
+                    // turn over.
+                    if !w.ended() {
+                        let _ = cancel(&mut w, conn, id).await;
+                    }
+                    e.message.push_str("; in direct mode no process outlives the command, so agent-talk ended the turn with session/cancel unless it finished first; wait with its receipt reads how it ended from updates.jsonl");
                 }
                 (res, None)
             }
@@ -545,7 +593,7 @@ impl<'a> Grok<'a> {
             )),
             // A refusal of the prompt itself; an error after acceptance is a failed turn,
             // except a lost connection, whose outcome is unknown (docs/behaviour.md#receipts).
-            Err(e) if !w.accepted() => Err(reject(self.store, intent.receipt_id, e)),
+            Err(e) if !w.accepted() => Err(submit_failed(self.store, intent.receipt_id, e)),
             Err(e) if e.code == ErrorCode::Transport => Err(e),
             Err(e) => Ok(model::Turn {
                 handle: h.clone(),
@@ -612,23 +660,33 @@ impl<'a> Grok<'a> {
             client_msg_id: &client_msg_id,
             message: &req.message,
         })?;
-        let params = json!({"sessionId": id, "text": req.message.delivered});
+        // Grok echoes `interjectionId` in `_x.ai/session/interjection` to every attached
+        // client and stores it nowhere (docs/agents/grok.md#sending-and-turn-end).
+        let params = json!({
+            "sessionId": id,
+            "text": req.message.delivered,
+            "interjectionId": client_msg_id,
+        });
         // Bounded like the observation below: a deadline or a signal leaves the receipt
         // `unknown` instead of `pending`.
-        bounded(deadline, conn.request("_x.ai/interject", params))
-            .await
-            .map_err(|e| reject(self.store, &receipt_id, e))?;
         // The ack (`status: queued`) is the acceptance; the turn it joined comes with
-        // `_x.ai/session/interjection`.
-        self.store.accept(&receipt_id, None, None, None)?;
-        let mut w = Watch::steer(
-            self.store,
-            id,
-            &receipt_id,
-            req.message.delivered,
-            running,
-            policy,
-        );
+        // `_x.ai/session/interjection`. A store failure after the ack leaves the receipt with
+        // the error, as a lost ack does.
+        let submitted = bounded(deadline, conn.request("_x.ai/interject", params))
+            .await
+            .map_err(|e| submit_failed(self.store, &receipt_id, e))
+            .and_then(|_| self.store.accept(&receipt_id, None, None, None));
+        if let Err(e) = submitted {
+            return settle(
+                self.store,
+                h,
+                Err(e),
+                Some(&receipt_id),
+                Vec::new(),
+                Progress::Unknown,
+            );
+        }
+        let mut w = Watch::steer(self.store, id, &receipt_id, &client_msg_id, running, policy);
         let observe = async {
             if deadline.is_some() {
                 w.finish(conn).await.map(Some)
@@ -717,15 +775,11 @@ impl<'a> Grok<'a> {
 }
 
 /// End a direct-mode prompt Grok's way, so that updates.jsonl records `turn_completed`
-/// (stop_reason cancelled): `session/cancel` once the prompt runs, since Grok 1.0.46 ignored
-/// an earlier one (docs/agents/grok.md#sending-and-turn-end), then `cancelled` to the
-/// permission requests still open, as ACP requires after a cancel
-/// (docs/behaviour.md#approvals). The prompt's end follows.
+/// (stop_reason cancelled): `session/cancel`, which also ends a prompt that has not started
+/// to run (docs/agents/grok.md#sending-and-turn-end), then `cancelled` to the permission
+/// requests still open, as ACP requires after a cancel (docs/behaviour.md#approvals). The
+/// prompt's end follows.
 async fn cancel(w: &mut Watch<'_>, conn: &mut Conn, id: &str) -> Result<End> {
-    let running = tokio::time::timeout(WIND_DOWN, w.until_running(conn)).await;
-    if let Ok(Ok(Some(end))) = running {
-        return Ok(end);
-    }
     let _ = conn
         .notify("session/cancel", json!({"sessionId": id}))
         .await;
@@ -762,8 +816,7 @@ impl Agent for Grok<'_> {
                 })
             })
             .collect();
-        // Dropping kills the child: a clean exit takes about 4 s (grok 1.0.46) and there is
-        // nothing to flush.
+        // Dropping kills the child: no session was opened, so there is nothing to flush.
         drop(conn);
         Ok(models)
     }
@@ -775,7 +828,7 @@ impl Agent for Grok<'_> {
             Ok(Some(_)) => ("leader running", Ok(())),
             Ok(None) => (
                 "no leader running",
-                Err("needs a running Grok leader".into()),
+                Err("joining a running turn needs a running Grok leader".into()),
             ),
             Err(e) => ("leader not reachable", Err(e.message)),
         };
@@ -810,23 +863,7 @@ impl Agent for Grok<'_> {
     ) -> Result<Page<Session>> {
         let mut rows = sessions::summaries(&self.home);
         rows.retain(|(_, s)| filter.cwd.is_none() || s.info.cwd.as_deref() == filter.cwd);
-        // Newest first, ties by id; the cursor is `<updated_at>|<id>` of the last row of
-        // the previous page.
-        rows.sort_by(|(_, a), (_, b)| b.at().cmp(a.at()).then(a.info.id.cmp(&b.info.id)));
-        if let Some(c) = cursor {
-            let (at, id) = c.split_once('|').ok_or_else(|| {
-                Error::new(ErrorCode::Precondition, format!("invalid cursor {c}"))
-            })?;
-            rows.retain(|(_, s)| s.at() < at || (s.at() == at && s.info.id.as_str() > id));
-        }
-        let more = rows.len() > limit as usize;
-        rows.truncate(limit as usize);
-        let next_cursor = more
-            .then(|| {
-                rows.last()
-                    .map(|(_, s)| format!("{}|{}", s.at(), s.info.id))
-            })
-            .flatten();
+        let next_cursor = keyset_page(&mut rows, limit, cursor, |(_, s)| (s.at(), &s.info.id))?;
         if rows.is_empty() {
             return Ok(Page {
                 items: Vec::new(),
@@ -864,7 +901,8 @@ impl Agent for Grok<'_> {
             // unknown `-m` silently runs the default model, and a leader proxy ignores
             // `--reasoning-effort` (docs/agents/grok.md#settings). A refusal leaves the new
             // session empty and unrecorded; agent-talk deletes nothing, so the error names it.
-            configure(&conn, id, req.settings)
+            let h = handle(id);
+            configure(&conn, self.store, &h, id, req.settings)
                 .await
                 .map_err(|mut err| {
                     let _ = write!(
@@ -873,7 +911,6 @@ impl Agent for Grok<'_> {
                     );
                     err
                 })?;
-            let h = handle(id);
             let route = match leader {
                 Some(leader) => Route::Leader {
                     leader,
@@ -933,14 +970,14 @@ impl Agent for Grok<'_> {
             }
             let policy = approval_policy(self.store, &h)?;
             let direct = matches!(route, Route::Direct { .. });
-            // yoloMode only in direct mode: on a session resident in a leader it would reach
-            // every client's turns and could not be taken back
+            // yoloMode only in direct mode: on a session the leader holds it would reach every
+            // client's turns until a later load turns it off
             // (docs/agents/grok.md#settings).
             if !direct && req.change.full_access {
                 return Err(Error::new(
                     ErrorCode::Unsupported,
                     format!(
-                        "full access cannot be given to {h} while it is resident in the Grok leader; send without --full-access"
+                        "full access cannot be given to {h} while the Grok leader holds it; send without full access"
                     ),
                 ));
             }
@@ -948,18 +985,8 @@ impl Agent for Grok<'_> {
             self.session_load(&mut conn, id, &cwd, yolo).await?;
             // Model and effort are set on the session, which Grok stores at once for
             // every later load and, in a leader, every attached client. A refusal fails the
-            // send before anything is recorded, as in `start`. A value set here stays
-            // stored even if the prompt below is then refused (docs/behaviour.md#settings).
-            let effort = configure(&conn, id, req.change).await?;
-            // After a model without efforts the next model starts at its default effort, so
-            // a model change stores the effort Grok reports, or none
-            // (docs/agents/grok.md#settings).
-            if req.change.model.is_some()
-                && let Some(s) = req.settings
-                && s.effort != effort
-            {
-                self.store.set_settings(&h, &Settings { effort, ..s.clone() })?;
-            }
+            // send before anything is recorded, as in `start`.
+            configure(&conn, self.store, &h, id, req.change).await?;
             let receipt_id = uuid::Uuid::new_v4().to_string();
             let prompt_id = uuid::Uuid::new_v4().to_string();
             let intent = NewIntent {
@@ -991,23 +1018,17 @@ impl Agent for Grok<'_> {
             })
             .collect();
         let messages = messages.into_iter().map(|m| (m.line, m.message)).collect();
-        let mut cut = cut(q, q.cursor.as_deref(), messages, history.lines.len(), false)?;
+        let mut cut = Cut::local(q, messages, history.lines.len())?;
         for (_, m) in &mut cut.messages {
             if let Some(p) = prompt_ids.get(&m.item_id) {
                 m.from = self.store.sender_of(p)?;
             }
         }
-        Ok(ReadPage {
-            messages: Page {
-                next_cursor: cut.cursor_item().map(|(_, m)| m.item_id.clone()),
-                items: cut.messages.into_iter().map(|(_, m)| m).collect(),
-            },
-            // Every line in the span (thoughts, tool updates, hooks included).
-            raw: history.lines[cut.records]
-                .iter()
-                .map(|l| l.raw.clone())
-                .collect(),
-        })
+        // Every line in the span (thoughts, tool updates, hooks included).
+        let raw = history.lines[cut.records.clone()]
+            .iter()
+            .map(|l| l.raw.clone());
+        Ok(cut.into_page(raw.collect()))
     }
 
     async fn wait(&self, id: &str, target: &TurnRef, deadline: Instant) -> Result<Outcome> {
@@ -1105,6 +1126,16 @@ impl Agent for Grok<'_> {
         let h = handle(id);
         let (turn_id, receipt) = self.target(&h, target)?;
         let Some(receipt) = receipt else {
+            // A turn whose user line has no agent line yet has only a positional id, which no
+            // receipt names (docs/agents/grok.md#limitations).
+            if turn_id.starts_with("line-") {
+                return Err(Error::new(
+                    ErrorCode::Precondition,
+                    format!(
+                        "turn {turn_id} of {h} has no permanent id yet; read the session again and pass the turn_id it then shows"
+                    ),
+                ));
+            }
             return Err(not_started_here(&h, &turn_id));
         };
         if request_stop(self.store, &receipt.receipt_id).await? {
@@ -1118,8 +1149,9 @@ impl Agent for Grok<'_> {
         let conn = self.connect(&std::env::temp_dir(), true).await?;
         let info = json!({"sessionId": id});
         let res = async {
-            let state = conn.request("_x.ai/session/info", info.clone()).await?;
-            let state = &state["result"];
+            let Some(state) = held(&conn, id).await? else {
+                return Ok(());
+            };
             let queued = state["heldPrompts"]["queued"].as_array();
             if queued.is_some_and(|q| q.iter().any(|p| p == turn_id.as_str())) {
                 return Err(Error::new(
@@ -1192,6 +1224,37 @@ mod tests {
             "EACCES"
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Only the empty state routes past the leader; an answer that is neither it nor the
+    /// held session's state is an error, never "not held". Shapes from grok 1.0.97.
+    #[test]
+    fn session_info_decodes_fail_closed() {
+        let id = "01a2322d-2f66-7c61-aebf-7d108efb2622";
+        let info = |state: &str| -> Value {
+            serde_json::from_str(&format!(r#"{{"result":{state}}}"#).replace("$S", id)).unwrap()
+        };
+        assert_eq!(held_state(info("{}"), id).unwrap(), None);
+        // Idle, the state names no running prompt at all.
+        let idle = r#"{"sessionId":"$S","model":"grok-4.7","turns":6,"turnIndex":2,"heldPrompts":{"state":"reported","queued":[],"received":[]}}"#;
+        let running = idle.replace(r#""turns""#, r#""runningPromptId":"hold-count","turns""#);
+        let state = held_state(info(idle), id).unwrap().unwrap();
+        assert!(state["runningPromptId"].is_null());
+        let state = held_state(info(&running), id).unwrap().unwrap();
+        assert_eq!(state["runningPromptId"], "hold-count");
+        for odd in [
+            json!({}),
+            json!(null),
+            json!([]),
+            json!({"result": null}),
+            json!({"result": []}),
+            info(r#"{"turnIndex":1}"#),
+            info(&idle.replace("$S", "another")),
+            info(r#"{"sessionId":"$S","runningPromptId":7}"#),
+        ] {
+            let e = held_state(odd.clone(), id).unwrap_err();
+            assert_eq!(e.code, ErrorCode::Transport, "{odd}");
+        }
     }
 
     /// A leader row whose activity (or residency) does not fit keeps the row.

@@ -25,7 +25,7 @@ pub struct TurnArgs<'a> {
 /// every turn.
 pub fn command(a: &TurnArgs<'_>) -> Command {
     // A nested `claude -p` with the inherited CLAUDECODE=1 runs normally (observed on
-    // claude 2.1.288).
+    // claude 2.1.333).
     let mut cmd = agent_cmd("claude");
     cmd.args([
         "-p",
@@ -63,7 +63,6 @@ pub fn command(a: &TurnArgs<'_>) -> Command {
 }
 
 /// One entry of `claude agents --json --all` (docs/agents/claude-code.md#writers-and-liveness).
-/// Fields seen: cwd, id, kind, name, pid, sessionId, startedAt, state, status.
 /// `kind: interactive` also covers running `claude -p` processes, so it does not tell a TUI
 /// from a headless run.
 #[derive(Debug, Deserialize)]
@@ -76,13 +75,12 @@ pub struct AgentEntry {
     pub cwd: Option<String>,
     #[serde(default, deserialize_with = "or_default")]
     pub kind: Option<String>,
-    /// Background sessions, live or ended: blocked, failed, stopped, … (2.1.302). A live one
-    /// waiting for its next prompt showed `blocked` with status `idle`.
-    #[serde(default, deserialize_with = "or_default")]
-    pub state: Option<String>,
-    /// Live processes: busy | idle
+    /// While the process is alive: `busy`, `waiting` or `idle`.
     #[serde(default, deserialize_with = "or_default")]
     pub status: Option<String>,
+    /// What a `waiting` session waits for (`permission prompt`, `input needed`, …).
+    #[serde(default, deserialize_with = "or_default")]
+    pub waiting_for: Option<String>,
     pub pid: Option<u32>,
     #[serde(default, deserialize_with = "or_default")]
     pub name: Option<String>,
@@ -90,24 +88,64 @@ pub struct AgentEntry {
     pub started_at: Option<i64>,
 }
 
+/// Why `claude agents` gave no listing.
+#[derive(Debug)]
+pub enum AgentsError {
+    /// `claude` is not on PATH: Claude Code is not installed for agent-talk.
+    Missing,
+    Failed(String),
+}
+
+impl std::fmt::Display for AgentsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AgentsError::Missing => f.write_str("`claude` is not on PATH"),
+            AgentsError::Failed(e) => f.write_str(e),
+        }
+    }
+}
+
 /// `claude agents --json --all`, each entry decoded.
-pub async fn agents() -> std::result::Result<Vec<AgentEntry>, String> {
-    let out = agent_cmd("claude")
+pub async fn agents() -> std::result::Result<Vec<AgentEntry>, AgentsError> {
+    let out = match agent_cmd("claude")
         .args(["agents", "--json", "--all"])
         .stdin(Stdio::null())
         .output()
         .await
-        .map_err(|e| format!("claude agents: {e}"))?;
+    {
+        Ok(out) => out,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(AgentsError::Missing),
+        Err(e) => return Err(AgentsError::Failed(format!("claude agents: {e}"))),
+    };
     if !out.status.success() {
-        return Err(format!(
+        return Err(AgentsError::Failed(format!(
             "claude agents exited with {}: {}",
             out.status,
             String::from_utf8_lossy(&out.stderr).trim()
-        ));
+        )));
     }
     // Every entry must decode (a session id or pid of the wrong type fails; the other fields
     // default): a dropped one could be the process that is writing the session, and the
     // caller would then proceed as if nothing ran it.
     serde_json::from_slice(&out.stdout)
-        .map_err(|e| format!("claude agents --json: unexpected output: {e}"))
+        .map_err(|e| AgentsError::Failed(format!("claude agents --json: unexpected output: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A pid of another type fails the whole listing, so `send` refuses rather than write
+    /// into a session a live process may hold; an absent pid (an ended background session)
+    /// and an odd optional field keep the entry. Entries as claude 2.1.333 lists them.
+    #[test]
+    fn agent_entries_fail_closed_on_pid() {
+        let live = r#"{"pid":49025,"cwd":"/Users/me/projects/demo","kind":"interactive","startedAt":1796129038626,"sessionId":"bb3eee6f-1c61-483d-9f2c-89203f7c4484","name":"demo","status":"busy"}"#;
+        let ended = r#"{"id":"ec25f0fd","cwd":7,"kind":"background","startedAt":1782488106232,"sessionId":"ec25f0fd-c1fd-4139-af29-0776eb301383","name":"report","state":"failed"}"#;
+        let entries: Vec<AgentEntry> = serde_json::from_str(&format!("[{live},{ended}]")).unwrap();
+        assert_eq!(entries[0].pid, Some(49025));
+        assert_eq!((entries[1].pid, entries[1].cwd.as_deref()), (None, None));
+        let odd_pid = live.replace("49025", "\"49025\"");
+        assert!(serde_json::from_str::<Vec<AgentEntry>>(&format!("[{odd_pid},{ended}]")).is_err());
+    }
 }

@@ -13,7 +13,7 @@ pub struct Summary {
     /// Set by `_x.ai/session/rename` (with `title_is_manual: true`) or generated.
     #[serde(default, deserialize_with = "or_default")]
     pub generated_title: Option<String>,
-    /// `headless` for `-p`; null for TUI, ACP and leader sessions alike.
+    /// `headless` for `-p`; absent for TUI, ACP and leader sessions alike.
     #[serde(default, deserialize_with = "or_default")]
     pub session_kind: Option<String>,
     #[serde(default, deserialize_with = "or_default")]
@@ -71,8 +71,10 @@ pub fn require(home: &Path, id: &str) -> Result<PathBuf> {
 pub fn summary(dir: &Path) -> Result<Summary> {
     let path = dir.join("summary.json");
     let text = std::fs::read_to_string(&path).map_err(|e| Error::transport(path.display(), e))?;
+    // A summary agent-talk cannot read is a format of the installed Grok it does not know,
+    // like an unreadable `active_sessions.json` (docs/behaviour.md#errors).
     serde_json::from_str(&text)
-        .map_err(|e| Error::new(ErrorCode::Precondition, format!("{}: {e}", path.display())))
+        .map_err(|e| Error::new(ErrorCode::CapMissing, format!("{}: {e}", path.display())))
 }
 
 /// Every session directory with a `summary.json`, and the summary; one that cannot be read
@@ -112,5 +114,30 @@ pub fn active(home: &Path) -> Result<Vec<Active>> {
         }),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
         Err(e) => Err(Error::transport(path.display(), e)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A row whose pid does not read as one fails the whole file, so `send` refuses rather
+    /// than write into a session a live TUI may hold. The row is a 1.0.77 TUI's.
+    #[test]
+    fn active_rows_fail_closed() {
+        let home = std::env::temp_dir().join(format!("grok-active-{}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        let row = |pid: &str| {
+            format!(
+                r#"[{{"session_id": "0b7c1d2e-6f1a-4c3b-9a8d-5e4f3a2b1c0d", "pid": {pid}, "pid_start": 1794385691920703, "cwd": "/Users/me/projects/demo", "opened_at": "2026-11-11T08:28:11Z"}}]"#
+            )
+        };
+        let path = home.join("active_sessions.json");
+        std::fs::write(&path, row("4242")).unwrap();
+        let rows = active(&home).unwrap();
+        assert_eq!((rows.len(), rows[0].pid), (1, 4242));
+        std::fs::write(&path, row(r#""4242""#)).unwrap();
+        assert_eq!(active(&home).unwrap_err().code, ErrorCode::CapMissing);
+        std::fs::remove_dir_all(&home).unwrap();
     }
 }

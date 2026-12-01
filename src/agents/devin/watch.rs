@@ -16,7 +16,8 @@ use crate::store::Store;
 use serde_json::Value;
 
 const REQUEST_PERMISSION: &str = "session/request_permission";
-/// Where Devin takes and echoes a client's message id (3000.11.92).
+/// Where Devin takes and echoes a client's message id
+/// (docs/agents/devin.md#sessions-and-history).
 const CLIENT_MESSAGE_ID: &str = "cognition.ai/clientMessageId";
 
 pub struct Watch<'s> {
@@ -27,6 +28,9 @@ pub struct Watch<'s> {
     turn_id: String,
     /// The `session/prompt` response until it arrives.
     response: Option<Response>,
+    /// The response while the events before it drain: a step dropped then (a stop that came
+    /// at that moment) leaves it for the next.
+    end: Option<Result<Value>>,
     policy: ApprovalPolicy,
     /// agent-talk sent `session/cancel`: every permission request is answered `cancelled`.
     cancelling: bool,
@@ -51,6 +55,7 @@ impl<'s> Watch<'s> {
             receipt_id: receipt_id.to_string(),
             turn_id: turn_id.to_string(),
             response: Some(response),
+            end: None,
             policy,
             cancelling: false,
             accepted: false,
@@ -137,6 +142,9 @@ impl<'s> Watch<'s> {
 
     /// One event, or the prompt's response; `Some` once the turn ended.
     async fn step(&mut self, conn: &mut Conn) -> Result<Option<Result<Value>>> {
+        if let Some(end) = self.end.take() {
+            return Ok(Some(end));
+        }
         let Some(response) = &mut self.response else {
             return Err(Error::new(
                 ErrorCode::Transport,
@@ -150,6 +158,7 @@ impl<'s> Watch<'s> {
                 if result.is_ok() {
                     self.accept()?;
                 }
+                self.end = Some(result);
                 // The reader pushed the turn's last notifications before it resolved the
                 // response, which the biased select takes first. The turn is over: an answer
                 // that fails to reach the child now does not change its outcome.
@@ -158,7 +167,7 @@ impl<'s> Watch<'s> {
                         tracing::warn!("after the turn ended: {e}");
                     }
                 }
-                Ok(Some(result))
+                Ok(self.end.take())
             }
             ev = conn.next_event() => match ev {
                 Some(ev) => self.on_event(conn, ev).await.map(|()| None),
@@ -208,10 +217,7 @@ impl<'s> Watch<'s> {
         let u = &params["update"];
         match u["sessionUpdate"].as_str().unwrap_or_default() {
             "user_message_chunk" => {
-                let echoed = [&u["_meta"], &params["_meta"]]
-                    .iter()
-                    .any(|m| m[CLIENT_MESSAGE_ID] == self.turn_id.as_str());
-                if echoed {
+                if u["_meta"][CLIENT_MESSAGE_ID] == self.turn_id.as_str() {
                     self.accept()?;
                 }
             }
@@ -238,12 +244,10 @@ impl<'s> Watch<'s> {
             ApprovalPolicy::Deny => acp::reject_once(&params),
             ApprovalPolicy::Observe => None,
         };
-        // On 3000.11.228 the `toolCall` carries only its id and `_meta`, whose
-        // `editableCommand` is the command asked about.
-        let summary = call["title"]
+        // The `toolCall` carries only its id and `_meta`, whose `editableCommand` is the
+        // command asked about (Devin 3000.15.14).
+        let summary = call["_meta"]["cognition.ai/editableCommand"]
             .as_str()
-            .or(call["_meta"]["cognition.ai/editableCommand"].as_str())
-            .or(call["rawInput"]["command"].as_str())
             .map_or_else(|| "permission request".into(), |t| first_line(t, 160));
         let a = Approval {
             handle: handle(&self.session_id),
@@ -263,15 +267,14 @@ impl<'s> Watch<'s> {
     }
 
     /// The turn as the `session/prompt` result reports it; `final_text` is the agent text
-    /// after the last tool call. `note` is appended to the basis.
-    pub fn turn(&self, handle: String, result: &Value, note: Option<&str>) -> model::Turn {
+    /// after the last tool call.
+    pub fn turn(&self, handle: String, result: &Value) -> model::Turn {
         let (status, error) = match result["stopReason"].as_str().unwrap_or_default() {
             "end_turn" => (TurnStatus::Completed, None),
             "cancelled" => (TurnStatus::Interrupted, Some(result.clone())),
             "" => (TurnStatus::Unknown, Some(result.clone())),
             _ => (TurnStatus::Failed, Some(result.clone())),
         };
-        let basis = "session/prompt response";
         model::Turn {
             handle,
             turn_id: self.turn_id.clone(),
@@ -279,10 +282,7 @@ impl<'s> Watch<'s> {
             error,
             final_text: self.final_text(),
             duration_ms: None,
-            basis: Some(match note {
-                Some(n) => format!("{basis}; {n}"),
-                None => basis.into(),
-            }),
+            basis: Some("session/prompt response".into()),
         }
     }
 }
@@ -295,8 +295,8 @@ mod tests {
     use crate::store::NewIntent;
     use serde_json::json;
 
-    // Frames in the shape Devin 3000.11.92 sends them (.agents/findings/devin.md, "Sending
-    // and turn end" and "Approvals").
+    // Frames in the shape Devin 3000.15.14 sends them, trimmed to the fields read
+    // (docs/agents/devin.md#sending-and-turn-end, docs/agents/devin.md#approvals).
 
     const SESSION: &str = "swanky-towel";
     const CLIENT: &str = "7f0c3c9e-2f4b-4a43-9a43-2b1f1c0d9a11";
@@ -378,7 +378,7 @@ mod tests {
             (r.state, r.turn_id.as_deref()),
             (ReceiptState::Accepted, Some(CLIENT))
         );
-        let t = w.turn("devin:s".into(), &end, None);
+        let t = w.turn("devin:s".into(), &end);
         assert_eq!(
             (t.status, t.final_text.as_deref()),
             (TurnStatus::Completed, Some("pong"))
@@ -386,7 +386,7 @@ mod tests {
         conn.close().await;
     }
 
-    // As 3000.11.228 sends it: no `title` or `rawInput` (findings, "Approvals").
+    // As Devin 3000.15.14 sends it, with fewer options.
     const PERMISSION: &str = r#"{"jsonrpc":"2.0","id":"5b1f0c52-0d55-4d8e-a0f3-4b1d9e7f5a10","method":"session/request_permission","params":{"sessionId":"swanky-towel","toolCall":{"toolCallId":"exec:1#9f","_meta":{"cognition.ai/editableCommand":"touch probe.txt","cognition.ai/permissionRule":"Exec(touch)"}},"options":[{"optionId":"allow_once","kind":"allow_once","name":"Allow once"},{"optionId":"allow_session","kind":"allow_always","name":"Allow for this session"},{"optionId":"switch_bypass","kind":"allow_always","name":"Switch to bypass"},{"optionId":"reject_once","kind":"reject_once","name":"Reject"}]}}"#;
 
     /// `deny` answers `reject_once` and the turn goes on to its end; `observe` leaves the
@@ -401,6 +401,7 @@ mod tests {
             receipt_id: "r".into(),
             turn_id: CLIENT.into(),
             response: None,
+            end: None,
             policy: ApprovalPolicy::Deny,
             cancelling: false,
             accepted: false,
@@ -460,6 +461,7 @@ mod tests {
             receipt_id: "r".into(),
             turn_id: CLIENT.into(),
             response: None,
+            end: None,
             policy: ApprovalPolicy::Deny,
             cancelling: false,
             accepted: false,
@@ -555,15 +557,8 @@ mod tests {
             store.receipt("r").unwrap().unwrap().state,
             ReceiptState::Pending
         );
-        let t = w.turn(
-            "devin:s".into(),
-            &json!({"stopReason": "cancelled"}),
-            Some("n"),
-        );
-        assert_eq!(
-            (t.status, t.basis.as_deref()),
-            (TurnStatus::Interrupted, Some("session/prompt response; n"))
-        );
+        let t = w.turn("devin:s".into(), &json!({"stopReason": "cancelled"}));
+        assert_eq!(t.status, TurnStatus::Interrupted);
         conn.close().await;
     }
 }

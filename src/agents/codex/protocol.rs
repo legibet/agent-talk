@@ -1,4 +1,4 @@
-//! The Codex app-server protocol as agent-talk uses it (codex-cli 0.160.0): hand-written,
+//! The Codex app-server protocol as agent-talk uses it (app-server 0.172.0): hand-written,
 //! narrow structs for responses and notifications (unknown fields are ignored; callers
 //! keep the raw `Value`), plus the few request pieces shared by several call sites.
 
@@ -45,9 +45,19 @@ pub fn resume_latest_turn(thread_id: &str) -> Value {
     })
 }
 
+/// `thread/turns/list` params: the thread's turns newest first, with their full items.
+pub fn turns_newest_first(thread_id: &str) -> Value {
+    json!({
+        "threadId": thread_id,
+        "limit": 20,
+        "sortDirection": "desc",
+        "itemsView": "full",
+    })
+}
+
 /// Interactive and exec origins. `thread/list` defaults to interactive only.
 pub const DEFAULT_SOURCE_KINDS: &[&str] = &["cli", "vscode", "exec", "appServer"];
-/// Every `ThreadSourceKind` in the 0.160.0 schema.
+/// Every `ThreadSourceKind` in the 0.172.0 schema.
 pub const ALL_SOURCE_KINDS: &[&str] = &[
     "cli",
     "vscode",
@@ -274,11 +284,14 @@ pub struct AgentMessage {
     pub completed_at_ms: Option<i64>,
 }
 
+/// `MessagePhase`. The model provider sets it, and a message may have none.
 #[derive(Deserialize, Debug, Clone, Copy, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentPhase {
     FinalAnswer,
     Commentary,
+    /// Answer text that more output or tool calls may follow.
+    PartialAnswer,
     #[serde(other)]
     Other,
 }
@@ -294,7 +307,7 @@ pub struct ToolCall {
 
 /// `[kind tool] status input` for a tool call item of `kind`: the tool where the item names
 /// one, the status where it has one, and the first line of its input (fields of the
-/// codex-cli 0.167.0 schema). `None` for the kinds that are not tool calls: reasoning,
+/// codex-cli 0.172.0 schema). `None` for the kinds that are not tool calls: reasoning,
 /// plans, hook prompts, sub-agent activity, review and compaction markers.
 fn tool_text(kind: &str, item: &Value) -> Option<String> {
     let field = |k: &str| item[k].as_str().unwrap_or_default().to_string();
@@ -339,7 +352,9 @@ pub struct Incoming {
     #[serde(default)]
     pub params: Value,
     pub result: Option<Value>,
-    pub error: Option<AgentError>,
+    /// Kept raw: an error object that does not fit JSON-RPC's shape still answers its
+    /// request (`AgentError::from_value`).
+    pub error: Option<Value>,
 }
 
 // ---- errors ----
@@ -392,7 +407,7 @@ pub fn not_active(e: &Error) -> bool {
 }
 
 /// `thread/resume` refused because another app-server process holds the thread's
-/// cross-process writer lock (`~/.codex/thread-writer-locks/<id>.lock` on 0.160.0;
+/// cross-process writer lock (`~/.codex/thread-writer-locks/<id>.lock`;
 /// docs/agents/codex.md#writers-and-liveness). Becomes `E_FOREIGN_LIVE`; the Codex error
 /// stays attached. Every other error passes through unchanged.
 pub fn resume_error(e: Error) -> Error {
@@ -425,9 +440,6 @@ pub fn deny_response(method: &str) -> Option<Value> {
         "item/permissions/requestApproval" => json!({"permissions": {}}),
         "item/tool/requestUserInput" => json!({"answers": {}}),
         "mcpServer/elicitation/request" => json!({"action": "decline"}),
-        "applyPatchApproval" | "execCommandApproval" => {
-            json!({"decision": {"denied": {"rejection": "declined by agent-talk policy"}}})
-        }
         _ => return None,
     })
 }
@@ -560,19 +572,33 @@ mod tests {
         }
     }
 
+    fn agent_error(frame: &str) -> AgentError {
+        AgentError::from_value(incoming(frame).error.unwrap())
+    }
+
+    /// A response whose error object is off JSON-RPC's shape still decodes, so it answers its
+    /// request instead of leaving it to time out.
+    #[test]
+    fn odd_error_object_answers_its_request() {
+        let m = incoming(r#"{"id":7,"error":{"code":"internal","message":"boom"}}"#);
+        assert_eq!(m.id, Some(json!(7)));
+        let e = AgentError::from_value(m.error.unwrap());
+        assert_eq!((e.code, e.message.as_str()), (0, "boom"));
+    }
+
     #[test]
     fn invalid_request_errors() {
-        let e = incoming(STALE_STEER).error.unwrap();
+        let e = agent_error(STALE_STEER);
         assert_eq!(e.code, -32600);
         assert_eq!(classify_error(&e), ErrorCode::Precondition);
 
-        let e = incoming(NO_EXPERIMENTAL).error.unwrap();
+        let e = agent_error(NO_EXPERIMENTAL);
         assert_eq!(classify_error(&e), ErrorCode::CapMissing);
     }
 
     #[test]
     fn active_writer_is_foreign_live() {
-        let v = incoming(ACTIVE_WRITER).error.unwrap();
+        let v = agent_error(ACTIVE_WRITER);
         let e = resume_error(Error::from_agent(classify_error(&v), v));
         assert_eq!(e.code, ErrorCode::ForeignLive);
         assert!(e.message.contains("another Codex process"));
@@ -584,13 +610,13 @@ mod tests {
         );
 
         // Other -32600s keep their class.
-        let v = incoming(STALE_STEER).error.unwrap();
+        let v = agent_error(STALE_STEER);
         let e = resume_error(Error::from_agent(classify_error(&v), v));
         assert_eq!(e.code, ErrorCode::Precondition);
     }
 
     fn error(frame: &str) -> Error {
-        let v = incoming(frame).error.unwrap();
+        let v = agent_error(frame);
         Error::from_agent(classify_error(&v), v)
     }
 

@@ -20,14 +20,14 @@ use self::db::{Db, End, History};
 use self::watch::Watch;
 use crate::agents::acp::{self, Conn};
 use crate::agents::child::{agent_cmd, cli_version, pid_alive};
-use crate::agents::history::{ReadPage, ReadQuery, cut, first_line};
+use crate::agents::history::{Cut, ReadPage, ReadQuery, first_line};
 use crate::agents::lifecycle::{
-    ApprovalPolicy, approval_policy, bounded, note_waiting, reject, reject_unstarted, request_stop,
-    settle, stop_receipt, stop_requested, wait_receipt,
+    ApprovalPolicy, approval_policy, bounded, note_waiting, reject_unstarted, request_stop, settle,
+    stop_receipt, stop_requested, submit_failed, wait_receipt,
 };
 use crate::agents::{
     Agent, AgentStatus, Check, ListFilter, Operation, SendRequest, Settings, StartRequest, TurnRef,
-    Wait, strip_provenance,
+    Wait, keyset_page, strip_provenance,
 };
 use crate::model::{
     self, Error, ErrorCode, Loaded, Model, Observations, Outcome, Page, Progress, ReceiptState,
@@ -40,10 +40,9 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 /// How long a command whose deadline passed keeps the child to end the turn cleanly
-/// (`session/cancel`, then the `cancelled` response, which came within 40 ms on 3000.11.228).
+/// (`session/cancel`, then the `cancelled` response, which Devin sends at once:
+/// docs/agents/devin.md#sending-and-turn-end).
 const WIND_DOWN: Duration = Duration::from_secs(10);
-/// How long the rename after a first turn may take.
-const RENAME_TIMEOUT: Duration = Duration::from_secs(10);
 /// How often `wait` on a turn no agent-talk child runs asks `session/list` whether a
 /// process still holds the session (each ask starts a `devin acp`).
 const HOLDER_POLL: Duration = Duration::from_secs(5);
@@ -69,7 +68,7 @@ struct Listed {
     /// Whether a process holds Devin's lock on the session (an idle TUI does too); `None`
     /// when the listing does not say, which proves nothing either way.
     locked: Option<bool>,
-    /// The pid of that process (`null` while unlocked on 3000.11.228).
+    /// The pid of that process; absent while unlocked.
     holder: Option<u32>,
 }
 
@@ -101,22 +100,6 @@ impl Listed {
     }
 }
 
-/// The permission modes ACP offers. A session stored in one of them is opened in it; one
-/// stored in any other (`normal`, `autonomous`) is opened in `accept-edits`
-/// (docs/agents/devin.md#approvals).
-const ACP_MODES: [&str; 5] = ["accept-edits", "smart", "ask", "plan", "bypass"];
-
-/// The refusal of a `send` to a session agent-talk did not start, which Devin stored in the
-/// permission mode `stored` and ACP opens in `opened` (docs/agents/devin.md#approvals).
-fn mode_differs(h: &str, stored: &str, opened: &str) -> Error {
-    Error::new(
-        ErrorCode::Unsupported,
-        format!(
-            "{h} is stored in permission mode {stored}, but Devin's ACP interface opens it in {opened} and would store that with the user's session, so agent-talk only reads it"
-        ),
-    )
-}
-
 /// `session/set_config_option`: `config` (`model`, `thought_level`) of the session, which
 /// Devin stores with it. Devin refuses a value outside the option's list
 /// (docs/agents/devin.md#settings).
@@ -131,13 +114,26 @@ async fn set_config(conn: &Conn, id: &str, config: &str, value: &str) -> Result<
     }
 }
 
-/// Apply `change` to the loaded session; `settings` are the session's settings with the
-/// change included. A model change resets Devin's effort to the family's default, so the
-/// effort the settings hold is applied after it, changed or not. Full access is the session's
-/// `bypass` mode, which Devin stores (docs/agents/devin.md#approvals).
-async fn apply(conn: &Conn, id: &str, change: &Settings, settings: &Settings) -> Result<()> {
+/// Apply `change` to the loaded session `id` (handle `h`); `settings` are the session's
+/// settings with the change included. A model change resets Devin's effort to the family's
+/// default, so the effort the settings hold is applied after it, changed or not. Full access is
+/// the session's `bypass` mode, which Devin stores (docs/agents/devin.md#approvals). Devin keeps
+/// each value it takes even when the next one is refused, so each is stored as soon as Devin
+/// takes it (docs/behaviour.md#settings).
+async fn apply(
+    conn: &Conn,
+    store: &Store,
+    h: &str,
+    id: &str,
+    change: &Settings,
+    settings: &Settings,
+) -> Result<()> {
     if let Some(m) = &change.model {
         set_config(conn, id, "model", m).await?;
+        store.update_settings(h, |s| {
+            s.model = Some(m.clone());
+            s.effort = None;
+        })?;
     }
     let effort = match change.model {
         Some(_) => settings.effort.as_ref(),
@@ -145,6 +141,7 @@ async fn apply(conn: &Conn, id: &str, change: &Settings, settings: &Settings) ->
     };
     if let Some(e) = effort {
         set_config(conn, id, "thought_level", e).await?;
+        store.update_settings(h, |s| s.effort = Some(e.clone()))?;
     }
     if change.full_access {
         conn.request(
@@ -156,6 +153,7 @@ async fn apply(conn: &Conn, id: &str, change: &Settings, settings: &Settings) ->
             e.message = format!("mode bypass refused: {}", e.message);
             e
         })?;
+        store.update_settings(h, |s| s.full_access = true)?;
     }
     Ok(())
 }
@@ -193,8 +191,15 @@ impl<'a> Devin<'a> {
         }
     }
 
+    /// Whether Devin's store exists; a path that cannot be checked is an error.
+    fn has_store(&self) -> Result<bool> {
+        self.db_path
+            .try_exists()
+            .map_err(|e| Error::transport(self.db_path.display(), e))
+    }
+
     fn db(&self) -> Result<Db> {
-        if !self.db_path.is_file() {
+        if !self.has_store()? {
             return Err(Error::new(
                 ErrorCode::Precondition,
                 format!(
@@ -219,10 +224,12 @@ impl<'a> Devin<'a> {
         })
     }
 
-    /// A `devin acp` child in `cwd`, initialized.
+    /// A `devin acp` child in `cwd`, initialized. It runs the agent itself, never through a
+    /// shared Devin daemon (docs/agents/devin.md#interface).
     async fn connect(&self, cwd: &Path) -> Result<Conn> {
         let mut cmd = agent_cmd("devin");
-        cmd.arg("acp").current_dir(cwd);
+        cmd.args(["acp", "--process-model", "in-process"])
+            .current_dir(cwd);
         acp::spawn(cmd, "devin acp").await
     }
 
@@ -285,7 +292,7 @@ impl<'a> Devin<'a> {
     /// the holder's pid, which is `E_LOCKED` when it is a child agent-talk recorded for the
     /// session and `E_FOREIGN_LIVE` otherwise (docs/agents/devin.md#writers-and-liveness).
     /// The agent's error is kept.
-    fn locked(&self, id: &str, mut e: Error) -> Error {
+    fn load_error(&self, id: &str, mut e: Error) -> Error {
         let data = e
             .agent_error
             .as_ref()
@@ -322,10 +329,8 @@ impl<'a> Devin<'a> {
 
     /// Record the intent, submit its text as a prompt on the open session and observe it
     /// until it ends or `wait`'s deadline passes, then settle the receipt. Without a deadline
-    /// the outcome goes to `wait`'s keeper, if any, once the prompt is accepted. `name` is set
-    /// once the turn is over, since Devin's automatic title after the first prompt overrode
-    /// an earlier rename on 3000.11.92 (docs/agents/devin.md#sessions-and-history). The
-    /// caller closes `conn`.
+    /// the outcome goes to `wait`'s keeper, if any, once the prompt is accepted. The caller
+    /// closes `conn`.
     async fn run(
         &self,
         conn: &mut Conn,
@@ -333,7 +338,6 @@ impl<'a> Devin<'a> {
         intent: &NewIntent<'_>,
         policy: ApprovalPolicy,
         wait: Wait,
-        name: Option<&str>,
     ) -> Result<Outcome> {
         self.store.insert_intent(intent)?;
         // The child holds the session until it exits; a later command tells it from a
@@ -402,24 +406,22 @@ impl<'a> Devin<'a> {
                     if !w.ended() {
                         let _ = cancel(&mut w, conn, id).await;
                     }
-                    e.message.push_str("; no Devin process outlives the command, so agent-talk ended the turn with session/cancel unless it finished first; wait --receipt reads how it ended from sessions.db");
+                    e.message.push_str("; no Devin process outlives the command, so agent-talk ended the turn with session/cancel unless it finished first; wait with its receipt reads how it ended from sessions.db");
                 }
                 res
             }
+            // A stop that came as the response did finds the turn over.
+            None if w.ended() => w.finish(conn).await,
             None => cancel(&mut w, conn, id).await,
-        };
-        let note = match name {
-            Some(n) => self.rename(conn, id, n).await,
-            None => None,
         };
         let h = handle(id);
         let turn_id = w.turn_id().to_string();
         let res = match res {
-            Ok(Ok(v)) => Ok(w.turn(h.clone(), &v, note.as_deref())),
-            // Before acceptance an error is a refusal of the prompt (`reject` keeps a lost
+            Ok(Ok(v)) => Ok(w.turn(h.clone(), &v)),
+            // Before acceptance an error is a refusal of the prompt (`submit_failed` keeps a lost
             // connection unknown); after it, a failed turn, except a lost connection, whose
             // outcome is unknown (docs/behaviour.md#receipts).
-            Ok(Err(e)) if !w.accepted() => Err(reject(self.store, intent.receipt_id, e)),
+            Ok(Err(e)) if !w.accepted() => Err(submit_failed(self.store, intent.receipt_id, e)),
             Ok(Err(e)) if e.code == ErrorCode::Transport => Err(e),
             Ok(Err(e)) => Ok(model::Turn {
                 handle: h.clone(),
@@ -428,17 +430,9 @@ impl<'a> Devin<'a> {
                 error: Some(json!({"message": e.message, "agent_error": e.agent_error})),
                 final_text: w.final_text(),
                 duration_ms: None,
-                basis: Some(match &note {
-                    Some(n) => format!("session/prompt error response; {n}"),
-                    None => "session/prompt error response".into(),
-                }),
+                basis: Some("session/prompt error response".into()),
             }),
-            Err(mut e) => {
-                if let Some(n) = &note {
-                    e.message = format!("{}; {n}", e.message);
-                }
-                Err(e)
-            }
+            Err(e) => Err(e),
         };
         let progress = w.progress();
         settle(
@@ -451,36 +445,12 @@ impl<'a> Devin<'a> {
         )
     }
 
-    /// `_cognition.ai/session/rename`; a failure is a note, not a failed turn.
-    async fn rename(&self, conn: &Conn, id: &str, name: &str) -> Option<String> {
-        let params = json!({"sessionId": id, "title": name});
-        let res = tokio::time::timeout(
-            RENAME_TIMEOUT,
-            conn.request("_cognition.ai/session/rename", params),
-        )
-        .await;
-        let e = match res {
-            Ok(Ok(_)) => return None,
-            Ok(Err(e)) => e.message,
-            Err(_) => format!("no response within {}s", RENAME_TIMEOUT.as_secs()),
-        };
-        let note = format!("the session was not named {name:?}: {e}");
-        tracing::warn!("{note}");
-        Some(note)
-    }
-
     /// An `ls` row.
-    fn session(&self, db: Option<&Db>, l: Listed) -> Result<Session> {
+    fn session(&self, db: &Db, l: Listed) -> Result<Session> {
         let h = handle(&l.id);
         let owned = self.store.is_owned(&h)?;
-        let history = match db {
-            Some(db) => Some(History::new(db.chain(&l.id)?)),
-            None => None,
-        };
-        let running = match &history {
-            Some(history) => self.own_run(&l, history)?,
-            None => false,
-        };
+        let history = History::new(db.chain(&l.id)?);
+        let running = self.own_run(&l, &history)?;
         let (state, loaded) = match (running, l.locked) {
             (true, _) => (SessionState::Running, Loaded::Yes),
             (false, Some(true)) => (SessionState::Unknown, Loaded::Yes),
@@ -493,8 +463,7 @@ impl<'a> Devin<'a> {
             cwd: l.cwd,
             name: l.title,
             preview: history
-                .as_ref()
-                .and_then(|h| h.first_prompt())
+                .first_prompt()
                 .map(|p| first_line(strip_provenance(p), 200)),
             observations: Observations {
                 history: model::History::Visible,
@@ -570,32 +539,20 @@ impl Agent for Devin<'_> {
         limit: u32,
         cursor: Option<&str>,
     ) -> Result<Page<Session>> {
-        let mut rows = self.listed(filter.cwd).await?;
-        rows.retain(|l| filter.cwd.is_none() || l.cwd.as_deref() == filter.cwd);
-        // Newest first, ties by id; the cursor is `<updatedAt>|<id>` of the last row of the
-        // previous page.
-        rows.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then(a.id.cmp(&b.id)));
-        if let Some(c) = cursor {
-            let (at, id) = c.split_once('|').ok_or_else(|| {
-                Error::new(ErrorCode::Precondition, format!("invalid cursor {c}"))
-            })?;
-            rows.retain(|l| {
-                l.updated_at.as_str() < at || (l.updated_at == at && l.id.as_str() > id)
+        // Without a store Devin has no session to list, as when it is not installed.
+        if !self.has_store()? {
+            return Ok(Page {
+                items: Vec::new(),
+                next_cursor: None,
             });
         }
-        let more = rows.len() > limit as usize;
-        rows.truncate(limit as usize);
-        let next_cursor = more
-            .then(|| rows.last().map(|l| format!("{}|{}", l.updated_at, l.id)))
-            .flatten();
-        let db = if rows.is_empty() || !self.db_path.is_file() {
-            None
-        } else {
-            Some(self.db()?)
-        };
+        let mut rows = self.listed(filter.cwd).await?;
+        rows.retain(|l| filter.cwd.is_none() || l.cwd.as_deref() == filter.cwd);
+        let next_cursor = keyset_page(&mut rows, limit, cursor, |l| (&l.updated_at, &l.id))?;
+        let db = self.db()?;
         let items = rows
             .into_iter()
-            .map(|l| self.session(db.as_ref(), l))
+            .map(|l| self.session(&db, l))
             .collect::<Result<_>>()?;
         Ok(Page { items, next_cursor })
     }
@@ -616,16 +573,29 @@ impl Agent for Devin<'_> {
             // Nothing else lists the session before its first prompt.
             self.store.insert_owned(&h, req.cwd, req.settings)?;
             // Set on the session, never as `devin acp --model`, which matches names loosely
-            // and ignores an unknown one (docs/agents/devin.md#settings).
-            apply(&conn, id, req.settings, req.settings)
-                .await
-                .map_err(|mut e| {
-                    e.message = format!(
-                        "{}; Devin writes the session {id} at its first prompt, so only its lock file exists",
-                        e.message
-                    );
-                    e
-                })?;
+            // and ignores an unknown one (docs/agents/devin.md#settings). The name is set
+            // before the prompt, and Devin's own title does not replace it
+            // (docs/agents/devin.md#sessions-and-history).
+            let configured = async {
+                apply(&conn, self.store, &h, id, req.settings, req.settings).await?;
+                if let Some(name) = req.name {
+                    let params = json!({"sessionId": id, "title": name});
+                    conn.request("_cognition.ai/session/rename", params)
+                        .await
+                        .map_err(|mut e| {
+                            e.message = format!("name {name:?} refused: {}", e.message);
+                            e
+                        })?;
+                }
+                Ok(())
+            };
+            configured.await.map_err(|mut e: Error| {
+                e.message = format!(
+                    "{}; Devin writes the session {id} at its first prompt, so only its lock file exists",
+                    e.message
+                );
+                e
+            })?;
             let receipt_id = uuid::Uuid::new_v4().to_string();
             // The client message id Devin stores with the user node: the turn id.
             let client_msg_id = uuid::Uuid::new_v4().to_string();
@@ -635,7 +605,7 @@ impl Agent for Devin<'_> {
                 client_msg_id: &client_msg_id,
                 message: &req.message,
             };
-            self.run(&mut conn, id, &intent, ApprovalPolicy::Deny, wait, req.name)
+            self.run(&mut conn, id, &intent, ApprovalPolicy::Deny, wait)
                 .await
         }
         .await;
@@ -656,39 +626,36 @@ impl Agent for Devin<'_> {
             ));
         }
         let policy = approval_policy(self.store, &h)?;
-        let owned = self.store.is_owned(&h)?;
-        // ACP opens a session stored in a mode it does not offer in another one, and the
-        // child stores that when it exits, prompt or not. So the session is refused before
-        // the load (docs/agents/devin.md#approvals).
-        if !owned && !ACP_MODES.contains(&row.agent_mode.as_str()) {
-            return Err(mode_differs(&h, &row.agent_mode, "another mode"));
-        }
+        let owned = policy == ApprovalPolicy::Deny;
         let mut conn = self.connect(Path::new(&row.cwd)).await?;
         let res = async {
             let params = json!({"sessionId": id, "cwd": row.cwd, "mcpServers": []});
             let loaded = match conn.request("session/load", params).await {
                 Ok(v) => v,
-                Err(e) => return Err(self.locked(id, e)),
+                Err(e) => return Err(self.load_error(id, e)),
             };
             // The history replay, which arrives before the response.
             conn.discard_notifications();
             // A session agent-talk did not start runs only in the mode Devin stored for it,
-            // read again now that the lock excludes every other writer
+            // read now that the lock excludes every other writer. ACP opens a mode it does
+            // not offer as `accept-edits`, which a prompt would store
             // (docs/agents/devin.md#approvals).
             let mode = loaded["modes"]["currentModeId"].as_str();
             let stored = self.session_row(&self.db()?, id)?.agent_mode;
             if !owned && mode != Some(stored.as_str()) {
-                return Err(mode_differs(
-                    &h,
-                    &stored,
-                    mode.unwrap_or("no reported mode"),
+                let opened = mode.unwrap_or("no reported mode");
+                return Err(Error::new(
+                    ErrorCode::Unsupported,
+                    format!(
+                        "{h} is stored in permission mode {stored}, but Devin's ACP interface opens it in {opened} and a prompt would store that with the user's session, so agent-talk only reads it"
+                    ),
                 ));
             }
             // Devin keeps model, effort and mode with the session, so only the values the send
-            // was given are applied. A refusal fails the send before anything is recorded; a value applied
-            // before it stays.
+            // was given are applied. A refusal fails the send before anything is recorded; a
+            // value applied before it stays.
             if let Some(s) = req.settings {
-                apply(&conn, id, req.change, s).await?;
+                apply(&conn, self.store, &h, id, req.change, s).await?;
             }
             let receipt_id = uuid::Uuid::new_v4().to_string();
             let client_msg_id = uuid::Uuid::new_v4().to_string();
@@ -698,7 +665,7 @@ impl Agent for Devin<'_> {
                 client_msg_id: &client_msg_id,
                 message: &req.message,
             };
-            self.run(&mut conn, id, &intent, policy, wait, None).await
+            self.run(&mut conn, id, &intent, policy, wait).await
         }
         .await;
         conn.close().await;
@@ -710,20 +677,15 @@ impl Agent for Devin<'_> {
         self.session_row(&db, id)?;
         let history = History::new(db.chain(id)?);
         let messages = history.messages();
-        let mut cut = cut(q, q.cursor.as_deref(), messages, history.nodes.len(), false)?;
+        let mut cut = Cut::local(q, messages, history.nodes.len())?;
         for (_, m) in &mut cut.messages {
             if m.phase == model::Phase::Prompt {
                 m.from = self.store.sender_of(&m.turn_id)?;
             }
         }
-        Ok(ReadPage {
-            messages: Page {
-                next_cursor: cut.cursor_item().map(|(_, m)| m.item_id.clone()),
-                items: cut.messages.into_iter().map(|(_, m)| m).collect(),
-            },
-            // Every node in the span (system and tool nodes included).
-            raw: history.nodes[cut.records].to_vec(),
-        })
+        // Every node in the span (system and tool nodes included).
+        let raw = history.nodes[cut.records.clone()].to_vec();
+        Ok(cut.into_page(raw))
     }
 
     async fn wait(&self, id: &str, target: &TurnRef, deadline: Instant) -> Result<Outcome> {
@@ -928,13 +890,13 @@ mod tests {
                 json!({"cognition.ai/errorKind": "session_locked", "cognition.ai/retryable": true, "cognition.ai/lockHolderPid": pid}),
             )
         };
-        let e = devin.locked("swanky-towel", locked(4242));
+        let e = devin.load_error("swanky-towel", locked(4242));
         assert_eq!(e.code, ErrorCode::Locked);
         assert!(e.agent_error.is_some());
-        let e = devin.locked("swanky-towel", locked(77));
+        let e = devin.load_error("swanky-towel", locked(77));
         assert_eq!(e.code, ErrorCode::ForeignLive);
         assert!(e.message.contains("pid 77"));
-        let e = devin.locked(
+        let e = devin.load_error(
             "swanky-towel",
             refusal(json!({"cognition.ai/errorKind": "session_not_found"})),
         );

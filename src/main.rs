@@ -10,15 +10,15 @@ use clap::{Args, Parser, Subcommand};
 use model::{Approval, Caller, CallerKind, Outcome, Receipt, Role, Turn};
 use ops::{
     DEFAULT_TIMEOUT, LsArgs, Models, ModelsArgs, NewArgs, Read, ReadArgs, SendArgs, Sessions,
-    Status, StopArgs, WaitArgs, caller_from_handle, env_var,
+    Status, StopArgs, WaitArgs, env_var, pinned_caller,
 };
 use serde::Serialize;
 use serde_json::json;
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 use store::Store;
-use tokio::time::Instant;
 
 #[derive(Parser)]
 #[command(
@@ -110,7 +110,7 @@ struct WaitOpts {
 impl WaitOpts {
     fn wait(&self) -> Wait {
         if self.wait {
-            Wait::Turn(Instant::now() + Duration::from_secs(self.timeout))
+            Wait::Turn(ops::deadline(Duration::from_secs(self.timeout)))
         } else {
             Wait::Accepted(None)
         }
@@ -257,13 +257,6 @@ enum Cmd {
 }
 
 fn main() -> ExitCode {
-    // Die quietly when the reader of stdout goes away (`agent-talk ls --json | head`), like
-    // any Unix tool, instead of panicking on EPIPE. Agent connections are unaffected:
-    // std, mio and socket2 set SO_NOSIGPIPE on every socket they open on macOS.
-    // SAFETY: called before any thread exists; SIG_DFL is a valid disposition.
-    unsafe {
-        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
-    }
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_env_filter(
@@ -295,10 +288,8 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             if json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&json!({ "error": e })).expect("serializable")
-                );
+                // Nothing more can be reported when this write fails.
+                let _ = emit(|out| writeln!(out, "{}", pretty(&json!({ "error": e }))));
             } else {
                 eprintln!("error: {e}");
                 if let Some(state) = e.state {
@@ -321,12 +312,9 @@ fn main() -> ExitCode {
 }
 
 /// Sender of a CLI mutation (docs/behaviour.md#provenance-and-hops).
-fn cli_caller(explicit: Option<&str>) -> model::Result<Caller> {
-    if let Some(h) = explicit
-        .map(String::from)
-        .or_else(|| env_var("AGENT_TALK_CALLER"))
-    {
-        return caller_from_handle(&h);
+fn cli_caller(explicit: Option<String>) -> model::Result<Caller> {
+    if let Some(c) = pinned_caller(explicit)? {
+        return Ok(c);
     }
     for (var, agent) in agents::child::SESSION_VARS {
         if let Some(id) = env_var(var) {
@@ -341,7 +329,7 @@ async fn run(store: &Store, cmd: Cmd, json: bool) -> model::Result<()> {
     match cmd {
         Cmd::Status => {
             let out = ops::status(store, cli_caller(None)?).await;
-            print(json, &out, print_status);
+            print(json, &out, print_status)
         }
         Cmd::Models {
             agent,
@@ -355,7 +343,7 @@ async fn run(store: &Store, cmd: Cmd, json: bool) -> model::Result<()> {
                 limit,
                 cursor,
             };
-            print(json, &ops::models(store, args).await?, print_models);
+            print(json, &ops::models(store, args).await?, print_models)
         }
         Cmd::Ls {
             agent,
@@ -371,7 +359,7 @@ async fn run(store: &Store, cmd: Cmd, json: bool) -> model::Result<()> {
                 limit,
                 cursor,
             };
-            print(json, &ops::ls(store, args).await?, print_sessions);
+            print(json, &ops::ls(store, args).await?, print_sessions)
         }
         Cmd::New {
             agent,
@@ -389,9 +377,9 @@ async fn run(store: &Store, cmd: Cmd, json: bool) -> model::Result<()> {
                 name,
                 settings: settings.settings(),
                 wait: wait.wait(),
-                from: cli_caller(sender.from.as_deref())?,
+                from: cli_caller(sender.from)?,
             };
-            print(json, &ops::new(store, args).await?, print_outcome);
+            print(json, &ops::new(store, args).await?, print_outcome)
         }
         Cmd::Send {
             handle,
@@ -407,9 +395,9 @@ async fn run(store: &Store, cmd: Cmd, json: bool) -> model::Result<()> {
                 steer,
                 settings: settings.settings(),
                 wait: wait.wait(),
-                from: cli_caller(sender.from.as_deref())?,
+                from: cli_caller(sender.from)?,
             };
-            print(json, &ops::send(store, args).await?, print_outcome);
+            print(json, &ops::send(store, args).await?, print_outcome)
         }
         Cmd::Read {
             handle,
@@ -423,7 +411,7 @@ async fn run(store: &Store, cmd: Cmd, json: bool) -> model::Result<()> {
                 query: ReadQuery { limit, cursor, all },
                 raw,
             };
-            print(json, &ops::read(store, args).await?, print_read);
+            print(json, &ops::read(store, args).await?, print_read)
         }
         Cmd::Wait {
             handle,
@@ -435,29 +423,45 @@ async fn run(store: &Store, cmd: Cmd, json: bool) -> model::Result<()> {
                 target: turn.target(),
                 timeout: Duration::from_secs(timeout),
             };
-            print(json, &ops::wait(store, args).await?, print_outcome);
+            print(json, &ops::wait(store, args).await?, print_outcome)
         }
         Cmd::Stop { handle, turn } => {
             let args = StopArgs {
                 handle,
                 target: turn.target(),
             };
-            print(json, &ops::stop(store, args).await?, print_outcome);
+            print(json, &ops::stop(store, args).await?, print_outcome)
         }
         Cmd::Mcp { .. } => unreachable!("handled in main"),
     }
-    Ok(())
 }
 
-fn print<T: Serialize>(json: bool, out: &T, human: fn(&T)) {
-    if json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(out).expect("serializable")
-        );
-    } else {
-        human(out);
+fn print<T: Serialize>(
+    json: bool,
+    v: &T,
+    human: fn(&mut dyn Write, &T) -> io::Result<()>,
+) -> model::Result<()> {
+    emit(|out| {
+        if json {
+            writeln!(out, "{}", pretty(v))
+        } else {
+            human(out, v)
+        }
+    })
+}
+
+/// Write to stdout. A reader that went away (`agent-talk ls | head`) ends the output
+/// quietly, as with any Unix tool.
+fn emit(write: impl FnOnce(&mut dyn Write) -> io::Result<()>) -> model::Result<()> {
+    let mut out = io::stdout().lock();
+    match write(&mut out).and_then(|()| out.flush()) {
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        r => r.map_err(|e| model::Error::transport("stdout", e)),
     }
+}
+
+fn pretty(v: &impl Serialize) -> String {
+    serde_json::to_string_pretty(v).expect("serializable")
 }
 
 fn or_dash(v: Option<&str>) -> &str {
@@ -478,15 +482,12 @@ fn approval_line(a: &Approval) -> String {
     format!("approval {}: {} ({})", a.outcome, a.summary, a.kind)
 }
 
-fn print_status(Status { agents, sender }: &Status) {
+fn print_status(out: &mut dyn Write, Status { agents, sender }: &Status) -> io::Result<()> {
     for p in agents {
-        println!(
-            "{:<12} {}",
-            p.agent,
-            p.version.as_deref().unwrap_or("version unknown")
-        );
+        let version = p.version.as_deref().unwrap_or("version unknown");
+        writeln!(out, "{:<12} {version}", p.agent)?;
         if let Some(shared) = &p.shared {
-            println!("{:<12} {shared}", "");
+            writeln!(out, "{:<12} {shared}", "")?;
         }
         let available: Vec<&str> = p
             .operations
@@ -495,7 +496,7 @@ fn print_status(Status { agents, sender }: &Status) {
             .map(|o| o.name)
             .collect();
         if !available.is_empty() {
-            println!("{:<12} available: {}", "", available.join(" "));
+            writeln!(out, "{:<12} available: {}", "", available.join(" "))?;
         }
         // Operations blocked for the same reason share one line.
         let mut blocked: Vec<(&str, Vec<&str>)> = Vec::new();
@@ -507,37 +508,37 @@ fn print_status(Status { agents, sender }: &Status) {
             }
         }
         for (reason, names) in blocked {
-            println!("{:<12} {}: {reason}", "", names.join(", "));
+            writeln!(out, "{:<12} {}: {reason}", "", names.join(", "))?;
         }
     }
-    println!(
-        "{:<12} {}",
-        "sender",
-        sender.session.as_deref().unwrap_or("unknown")
-    );
+    let sender = sender.session.as_deref().unwrap_or("unknown");
+    writeln!(out, "{:<12} {sender}", "sender")
 }
 
 fn print_models(
+    out: &mut dyn Write,
     Models {
         models,
         next_cursor,
     }: &Models,
-) {
+) -> io::Result<()> {
     for m in models {
-        println!("{:<48} {}", m.id, m.efforts.join(" "));
+        writeln!(out, "{:<48} {}", m.id, m.efforts.join(" "))?;
     }
     if let Some(c) = next_cursor {
-        println!("next cursor: {c}");
+        writeln!(out, "next cursor: {c}")?;
     }
+    Ok(())
 }
 
 fn print_sessions(
+    out: &mut dyn Write,
     Sessions {
         sessions,
         next_cursors,
         errors,
     }: &Sessions,
-) {
+) -> io::Result<()> {
     for x in sessions {
         let label = x
             .name
@@ -547,7 +548,8 @@ fn print_sessions(
             .lines()
             .next()
             .unwrap_or("");
-        println!(
+        writeln!(
+            out,
             "{}  {:<7} loaded={:<3} origin={:<10} {}  {}",
             x.handle,
             x.state,
@@ -555,33 +557,35 @@ fn print_sessions(
             x.observations.origin,
             or_dash(x.cwd.as_deref()),
             label.chars().take(60).collect::<String>()
-        );
+        )?;
     }
     for (p, c) in next_cursors {
         if let Some(c) = c {
-            println!("next cursor ({p}): {c}");
+            writeln!(out, "next cursor ({p}): {c}")?;
         }
     }
     for e in errors {
-        println!("{}: {}", e.agent, e.error.message);
+        writeln!(out, "{}: {}", e.agent, e.error.message)?;
     }
+    Ok(())
 }
 
 fn print_read(
+    out: &mut dyn Write,
     Read {
         messages,
         raw,
         next_cursor,
         ..
     }: &Read,
-) {
+) -> io::Result<()> {
     for m in messages.iter().flatten() {
         let time = m
             .timestamp
             .as_deref()
             .and_then(|t| t.parse::<jiff::Timestamp>().ok())
             .map(|t| {
-                t.to_zoned(jiff::tz::TimeZone::system())
+                t.to_zoned_datetime(jiff::tz::TimeZone::system())
                     .strftime("%H:%M:%S ")
                     .to_string()
             })
@@ -595,34 +599,30 @@ fn print_read(
             (Role::User, None) => "user".to_string(),
             (role, _) => format!("{role} {}", m.phase),
         };
-        println!("{time}[{label}] {}", m.text);
+        writeln!(out, "{time}[{label}] {}", m.text)?;
     }
     if let Some(rows) = raw {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(rows).expect("serializable")
-        );
+        writeln!(out, "{}", pretty(rows))?;
     }
     if let Some(c) = next_cursor {
-        println!("next cursor: {c}");
+        writeln!(out, "next cursor: {c}")?;
     }
+    Ok(())
 }
 
-fn print_outcome(o: &Outcome) {
-    println!("handle   {}", o.handle);
+fn print_outcome(out: &mut dyn Write, o: &Outcome) -> io::Result<()> {
+    writeln!(out, "handle   {}", o.handle)?;
     if let Some(from) = &o.from {
-        println!(
-            "from     {} {}",
-            match from.kind {
-                CallerKind::Agent => "agent",
-                CallerKind::Unknown => "unknown",
-                CallerKind::Runtime => "runtime",
-            },
-            from.session.as_deref().unwrap_or("")
-        );
+        let kind = match from.kind {
+            CallerKind::Agent => "agent",
+            CallerKind::Unknown => "unknown",
+            CallerKind::Runtime => "runtime",
+        };
+        let session = from.session.as_deref().unwrap_or("");
+        writeln!(out, "from     {kind} {session}")?;
     }
     if let Some(r) = &o.receipt {
-        println!("receipt  {}", receipt_line(r));
+        writeln!(out, "receipt  {}", receipt_line(r))?;
     }
     if let Some(Turn {
         turn_id,
@@ -632,15 +632,16 @@ fn print_outcome(o: &Outcome) {
         ..
     }) = &o.turn
     {
-        println!("turn     {turn_id} status={status}");
+        writeln!(out, "turn     {turn_id} status={status}")?;
         if let Some(b) = basis {
-            println!("basis    {b}");
+            writeln!(out, "basis    {b}")?;
         }
         if let Some(text) = final_text {
-            println!("{text}");
+            writeln!(out, "{text}")?;
         }
     }
     for a in &o.approvals {
-        println!("{}", approval_line(a));
+        writeln!(out, "{}", approval_line(a))?;
     }
+    Ok(())
 }

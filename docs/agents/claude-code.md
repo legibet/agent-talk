@@ -1,7 +1,7 @@
 # Claude Code
 
 One `claude -p` process per `new` or `send` runs the turn; history, other processes' turns and
-listings come from Claude's transcripts and `claude agents`. Verified on Claude Code 2.1.322.
+listings come from Claude's transcripts and `claude agents`. Verified on Claude Code 2.1.333.
 Claude Code updates itself, so behaviour can change under an installation.
 
 ## Interface
@@ -9,10 +9,11 @@ Claude Code updates itself, so behaviour can change under an installation.
 `claude -p --verbose --input-format stream-json --output-format stream-json`, with `--session-id
 <uuid>` for `new` and `--resume <id>` for `send`, in the session's directory. agent-talk writes
 one user line carrying its own `uuid` and closes stdin; the process runs the turn to its `result`
-event and exits, writing to a run log ([architecture.md](../architecture.md#local-state)).
+event and exits once no work the turn started in the background is left, writing to a run log
+([architecture.md](../architecture.md#local-state)).
 
 Claude has no model listing, so `models` returns the aliases and effort levels `claude --help`
-names, plus `haiku` (accepted on 2.1.291): the one model list agent-talk carries itself.
+names, plus `haiku`, which `--model` accepts: the one model list agent-talk carries itself.
 
 ## Sessions and history
 
@@ -20,19 +21,23 @@ names, plus `haiku` (accepted on 2.1.291): the one model list agent-talk carries
   directory appends to the original file but runs the turn there, so transcripts are found by id
   in every folder, and `send` runs in the directory recorded at `new`, else the transcript's
   first `cwd`; when that is gone it refuses (`E_PRECONDITION`) rather than run elsewhere.
-  `ls --cwd` computes Claude's folder name (the cut of long paths read in the 2.1.322 binary).
+  `ls --cwd` computes Claude's folder name (the cut of long paths read in Claude's binary).
 - The input `uuid` becomes the prompt line's `uuid`, so the turn id is known before the run.
-- Turns group by `promptId`. User lines of tool results only, meta lines (a sub-agent's report
-  back is one), compaction summaries, sub-agent lines, local-command bookkeeping (the output
-  line of a `!` command included; its input line is the prompt) and interrupt markers start no
-  turn; runtime input (a task notification) does, shown `from: runtime`.
+- Turns group by `promptId`. User lines of tool results only, compaction summaries, sub-agent
+  lines, local-command bookkeeping (the output line of a `!` command included; its input line is
+  the prompt) and interrupt markers start no turn. A meta line starts one only when it carries a
+  `turnOrigin`, which Claude puts on a meta line only when it opens a model turn: a sub-agent's
+  hand-back, a message posted to the inbox socket, a scheduled prompt. A line with
+  `queueTranscriptOnly` starts none, since Claude recorded it without a model turn: a task
+  notification whose report the hand-back already delivered, and its companion meta line.
+  Runtime input that starts a turn (a task notification, a hand-back) is shown `from: runtime`.
 - The live branch is the `parentUuid` chain from the newest line, or from the newest
   `last-prompt.leafUuid` when the newest line does not descend from it; `logicalParentUuid`
   crosses a compaction. Other branches appear only in `read --raw`, and `wait` on a turn there is
   refused. Sub-agent transcripts are not read.
 - `ls` adds `claude agents`: `running` while an agent-talk child runs the session or the listing
-  says `busy`, `idle` when it says `idle` or lists no live process for the session, else
-  `unknown`.
+  says `busy`, `waiting` when it says `waiting`, `idle` when it says `idle` or lists no live
+  process for the session, else `unknown`.
 
 ## Writers and liveness
 
@@ -44,18 +49,37 @@ off the resumed branch. agent-talk therefore takes its own lock
 the session, an idle TUI included: `E_LOCKED` for an agent-talk child, `E_FOREIGN_LIVE` otherwise,
 `E_CAP_MISSING` when `claude agents` fails.
 
-`claude agents --json --all` lists every live process (TUI, `-p`, `claude --bg`) with pid and a
-`busy`/`idle` status. It also lists ended background sessions, with a `state` and no pid, so only
-an entry with a pid is live (2.1.302). `kind` is `interactive` for `-p` too, so agent-talk tells
-its own children by its pid records. An entry whose session id or pid has an unexpected type fails
-the listing, since a dropped entry could be the writer; an absent one is accepted.
+`claude agents --json --all`, whose output Claude's docs describe for scripts, lists every live
+process (TUI, `-p`, `claude --bg`) with pid and a `status` of `busy`, `waiting` or `idle`; a
+`waiting` entry names what it waits for in `waitingFor` (`permission prompt`, `input needed`, …),
+which the `E_FOREIGN_LIVE` message repeats. The listing also has ended background sessions, with
+a `state` and no pid, so only an entry with a pid is live. `kind` is `interactive` for `-p` too,
+so agent-talk tells its own children by its pid records. An entry whose session id or pid has an
+unexpected type fails the listing, since a dropped entry could be the writer; an absent one is
+accepted.
 
 ## Sending and turn end
 
 - The receipt is accepted at `system/init`, or at a `result` without one; a process that exits
   before either is rejected with its stderr.
-- A turn agent-talk ran is decided by its run log: `result` ends it. A process gone without one
-  leaves the turn `failed` when the sending command saw an unsuccessful exit, else `unknown`.
+- A turn agent-talk ran is decided by its run log. It ends at the `result` whose
+  `user_message_uuid` is agent-talk's input line, which the first `system/init` lists in
+  `user_message_uuids`; a `result` before any `system/init` (a `--resume` of an unknown session)
+  ends it too. When the process is gone without that `result`, `wait` reads the turn from the
+  transcript as below, since Claude writes the transcript as the turn goes; where that gives no
+  status, the turn is `failed` when the sending command saw an unsuccessful exit, else
+  `unknown`.
+- A `send` checks liveness before it looks for the transcript, so a session an agent-talk child
+  still runs is `E_LOCKED` even before the transcript exists. Claude has written the transcript
+  by the time `system/init` arrives.
+- A Bash command a turn started in the background (`run_in_background`) keeps the process alive
+  after the turn's `result`, up to `CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS` (10 minutes by
+  default). When the work ends, the process
+  runs a turn of its own on the work's notification, with a fresh `system/init` and a `result`
+  whose `user_message_uuid` is null; `read` shows it as a runtime turn. agent-talk stops
+  observing at the turn's own `result`, so `send --wait`, `wait --receipt` and `read` report the
+  same turn. The process still holds the session until it exits, so a `send` is refused with
+  `E_LOCKED`. `stop` on the ended turn returns it at once and leaves the process running.
 - Other turns are read from the transcript, best effort. The TUI ends a turn with
   `system/turn_duration`, or a `[Request interrupted by user]` line after Esc; `-p` writes no
   marker. So a turn ends at a marker, a later prompt on the live branch, or once no live process
@@ -63,7 +87,7 @@ the listing, since a dropped entry could be the writer; an absent one is accepte
   turn whose last assistant line is one Claude wrote for a refused API request
   (`isApiErrorMessage`) is `failed`, though the TUI closes it with `turn_duration` too.
   Liveness is checked before the read, so a read after every writer is gone is complete.
-- `stop` sends SIGINT to the `claude -p` process, which 2.1.332 handles as the TUI handles Esc:
+- `stop` sends SIGINT to the `claude -p` process, which 2.1.333 handles as the TUI handles Esc:
   within about a second it kills the turn's tool processes, writes `[Request interrupted by
   user]` to the transcript, emits a `result` and exits 0. That `result` has `subtype:
   error_during_execution` and a `terminal_reason` of `aborted_tools` or `aborted_streaming`, so
@@ -73,15 +97,31 @@ the listing, since a dropped entry could be the writer; an absent one is accepte
   either; agent-talk records the stop before the signal and reports that turn `interrupted` too.
   Claude kills the tool's shell, a process group of its own, so the signal goes to the pid
   alone. In the next turn the model sees the interrupted tool call as one the user rejected.
-- Claude has no steer and no queue. A running turn's process holds the session, so a send is
-  refused as above, with or without `--steer`. A line written to that process's stdin would be
-  absorbed into the turn or become the next turn, at Claude's discretion.
+- agent-talk has no steer and no queue for Claude. A running turn's process holds the session, so
+  a send is refused as above, with or without `--steer`. A line written to that process's stdin
+  would be absorbed into the turn or become the next turn, at Claude's discretion.
+- Claude's inbox socket (`messagingSocketPath`, documented for scripts that post into a session)
+  can add a message to a running turn from another process, but agent-talk does not use it:
+  - The socket sends no acknowledgement and ignores a `uuid` in the posted line, so a post gives
+    no turn id and no receipt.
+  - The format of a posted line appears only in a `--debug` hint of the binary, not in Claude's
+    docs.
+  - The model receives the text wrapped as a message from "another Claude session", with a
+    notice that the user did not type it, where a sent message is the session's own prompt.
+  - A session in bypass mode (agent-talk's full access, a TUI under
+    `--dangerously-skip-permissions`) holds such a message by default, and a `-p` process drops
+    it at exit.
 
 ## Approvals
 
-In `-p`, Claude denies a tool that would prompt and tells the model; nothing pends. agent-talk
-records the denials as `denied`, from `system/permission_denied` and `result.permission_denials`,
-once per `tool_use_id`. On sessions it started it adds `--permission-prompts none`, which also
+In `-p`, Claude denies a tool that would prompt and tells the model; nothing pends. Claude reports
+a denial live as `system/permission_denied`, with a message giving the reason, and again in the
+turn's `result.permission_denials`, with the tool input. agent-talk records each `tool_use_id`
+once, from the first report, as kind `permission_denial` with outcome `denied` and the summary
+`denied: [tool_use <tool>] <detail>`, the detail being the event's message or the entry's tool
+input. `send --wait` and `wait` both read the run log up to the turn's `result`, so they report
+the same denials, and denials of a later runtime turn in the same process are not the turn's.
+On sessions it started agent-talk adds `--permission-prompts none`, which also
 tells the model not to retry. `--permission-prompt-tool stdio` would block the turn on a
 `control_request` until answered, so it is not used. Full access is `--permission-mode
 bypassPermissions`.
@@ -114,10 +154,11 @@ current id.
 - A message sent through `agent-talk mcp` from a TUI that changed session with `/clear`,
   `/resume` or `/branch` names the session the TUI held when the server was spawned, which may
   have no transcript; reconnecting the server with `/mcp` corrects it.
-- A sub-agent's report back is a meta line, so the model's answer to it joins the turn of the
-  prompt before it, which then shows two final replies. A task notification that the model does
-  not answer starts a turn with no end marker: `wait` on it reports `running` until a later
-  prompt or the TUI's exit.
-- Unverified: `CLAUDE_CODE_SESSION_ID` in a globally registered MCP server under `-p` (verified
-  there with `--mcp-config`, and for a global server in a TUI); the end marker of a TUI turn
-  that fails after a tool call.
+- A turn that starts a background sub-agent gets its `result` only once the sub-agent has
+  finished, so `send --wait` returns then, together with the runtime turn the
+  sub-agent's report started. A background Bash command does not delay the `result`. Until then
+  the turn is running as far as agent-talk can tell, so a `stop` sends the process SIGINT while
+  the sub-agent still works (unverified: whether the sub-agent ends with it).
+- Two task notifications delivered together are answered in one model turn, but each starts a
+  turn in `read`, the first without a reply (seen on 2.1.330).
+- Unverified: the end marker of a TUI turn that fails after a tool call.

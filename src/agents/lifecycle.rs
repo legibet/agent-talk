@@ -28,8 +28,8 @@ pub enum ApprovalPolicy {
     /// once agent-talk cancels the turn itself (Grok in direct mode, Devin).
     Observe,
     /// Decline, never accept: Codex answers `decline`, OpenCode `reject` with a message,
-    /// Claude gets `--permission-prompts none`, Grok `reject_once`; Antigravity and pi have
-    /// nothing to answer. Sessions agent-talk started, where nobody else would answer.
+    /// Claude gets `--permission-prompts none`, Grok and Devin `reject_once`; Antigravity and
+    /// pi have nothing to answer. Sessions agent-talk started, where nobody else would answer.
     Deny,
 }
 
@@ -45,7 +45,7 @@ pub fn approval_policy(store: &Store, handle: &str) -> Result<ApprovalPolicy> {
 /// The submission failed. An agent response is a definitive refusal: `rejected`. A lost
 /// outcome (connection lost, HTTP 5xx, undecodable reply, no response in time, Ctrl-C)
 /// is `unknown`, to be recovered with `wait --receipt`.
-pub fn reject(store: &Store, receipt_id: &str, e: Error) -> Error {
+pub fn submit_failed(store: &Store, receipt_id: &str, e: Error) -> Error {
     let state = if e.code.is_unknown_outcome() {
         ReceiptState::Unknown
     } else {
@@ -161,7 +161,8 @@ pub async fn stop_requested(store: &Store, receipt_id: &str) {
 /// (deadline, Ctrl-C, transport loss) a still-pending receipt becomes `unknown` and the
 /// error reports `progress`, or `waiting` when an approval was unanswered as observation
 /// ended (still pending, or withdrawn by agent-talk's cancel). Approvals seen during the
-/// observation travel with the outcome either way.
+/// observation travel with the outcome either way. A store failure never hides the outcome's
+/// error, and a success whose receipt cannot be read becomes an error naming the receipt.
 pub fn settle(
     store: &Store,
     handle: String,
@@ -171,23 +172,57 @@ pub fn settle(
     progress: Progress,
 ) -> Result<Outcome> {
     let unknown_outcome = matches!(&res, Err(e) if e.code.is_unknown_outcome());
-    if unknown_outcome && let Some(r) = receipt_id {
-        store.settle_unaccepted(r, ReceiptState::Unknown, None)?;
+    if unknown_outcome
+        && let Some(r) = receipt_id
+        && let Err(e) = store.settle_unaccepted(r, ReceiptState::Unknown, None)
+    {
+        tracing::warn!("receipt {r}: {e}");
     }
-    let receipt = match receipt_id {
-        Some(r) => store.receipt(r)?,
-        None => None,
-    };
     match res {
-        Ok(turn) => Ok(Outcome {
-            handle,
-            receipt,
-            turn,
-            approvals,
-            from: None,
-        }),
+        Ok(turn) => {
+            // An accepted message without its receipt would let the caller send it again, so a
+            // receipt that cannot be read makes this an error naming it, with the approvals seen.
+            let receipt = match receipt_id {
+                None => None,
+                Some(r) => match store.receipt(r) {
+                    Ok(Some(rec)) => Some(rec),
+                    read => {
+                        let why = read.err().map_or("no such receipt".into(), |e| e.message);
+                        let mut e = Error::new(
+                            ErrorCode::Transport,
+                            format!("receipt {r} of {handle} could not be read: {why}"),
+                        );
+                        e.approvals = approvals;
+                        return Err(e);
+                    }
+                },
+            };
+            Ok(Outcome {
+                handle,
+                receipt,
+                turn,
+                approvals,
+                from: None,
+            })
+        }
         Err(mut e) => {
-            e.receipt = e.receipt.or(receipt.map(Box::new));
+            // No row means nothing was recorded, and the error stands as it is. A store error
+            // is named to the caller only where the message may have been accepted, since the
+            // receipt id is then the only way to find it.
+            if e.receipt.is_none()
+                && let Some(r) = receipt_id
+            {
+                match store.receipt(r) {
+                    Ok(rec) => e.receipt = rec.map(Box::new),
+                    Err(store_err) if unknown_outcome => {
+                        e.message = format!(
+                            "{}; receipt {r} of {handle} could not be read: {}",
+                            e.message, store_err.message
+                        );
+                    }
+                    Err(store_err) => tracing::warn!("receipt {r}: {store_err}"),
+                }
+            }
             if unknown_outcome {
                 let waiting = approvals.iter().any(|a| {
                     matches!(
@@ -295,13 +330,62 @@ mod tests {
         store.receipt(id).unwrap().unwrap().state
     }
 
+    /// An accepted message whose receipt cannot be read is not a success, which the caller
+    /// could take as a message without a receipt and send again. A refusal before anything
+    /// was recorded stays as the agent gave it.
+    #[test]
+    fn unreadable_receipt_is_no_success() {
+        let s = Store::memory();
+        let refusal = Error::new(ErrorCode::Precondition, "no such session");
+        let e = settle(
+            &s,
+            "codex:t".into(),
+            Err(refusal),
+            Some("gone"),
+            Vec::new(),
+            Progress::Running,
+        )
+        .unwrap_err();
+        assert_eq!(e.message, "no such session");
+        assert!(e.receipt.is_none());
+        let denied = Approval {
+            handle: "codex:t".into(),
+            turn_id: None,
+            item_id: None,
+            request_id: serde_json::json!(0),
+            kind: "item/commandExecution/requestApproval".into(),
+            summary: "rm x".into(),
+            outcome: ApprovalOutcome::Declined,
+            raw: serde_json::Value::Null,
+        };
+        let e = settle(
+            &s,
+            "codex:t".into(),
+            Ok(None),
+            Some("gone"),
+            vec![denied],
+            Progress::Running,
+        )
+        .unwrap_err();
+        assert!(
+            e.message.contains("gone") && e.message.contains("codex:t"),
+            "{}",
+            e.message
+        );
+        assert_eq!(
+            e.approvals.len(),
+            1,
+            "the approvals seen stay with the error"
+        );
+    }
+
     /// A lost outcome keeps the intent recoverable, only an agent refusal is final, and
     /// neither overwrites an acceptance another command already recorded.
     #[test]
     fn submission_failures_settle_by_certainty() {
         let s = Store::memory();
         pending(&s, "lost");
-        reject(&s, "lost", Error::new(ErrorCode::Timeout, "no response"));
+        submit_failed(&s, "lost", Error::new(ErrorCode::Timeout, "no response"));
         assert_eq!(state(&s, "lost"), ReceiptState::Unknown);
         // Later proof of delivery (history, queue, inbox, run log).
         s.accept("lost", None, Some("turn-1"), None).unwrap();
@@ -313,7 +397,7 @@ mod tests {
             message: "stale turn".into(),
             data: None,
         };
-        reject(
+        submit_failed(
             &s,
             "refused",
             Error::from_agent(ErrorCode::Precondition, agent_error),
@@ -325,6 +409,31 @@ mod tests {
         s.settle_unaccepted("raced", ReceiptState::Unknown, None)
             .unwrap();
         assert_eq!(state(&s, "raced"), ReceiptState::Accepted);
+    }
+
+    /// `wait` and `stop` take only a receipt of the session they name, and `stop` refuses a
+    /// turn that no agent-talk message started.
+    #[test]
+    fn turn_refs_stay_within_their_session() {
+        let s = Store::memory();
+        pending(&s, "r1");
+        s.accept("r1", None, Some("turn-1"), None).unwrap();
+        let receipt = |r: &str| TurnRef::Receipt(r.into());
+        let turn = |t: &str| TurnRef::Turn(t.into());
+        let found = |handle, target| stop_receipt(&s, handle, &target).map(|r| r.receipt_id);
+        assert_eq!(found("codex:t", receipt("r1")).unwrap(), "r1");
+        assert_eq!(found("codex:t", turn("turn-1")).unwrap(), "r1");
+        for (handle, target) in [
+            ("codex:other", receipt("r1")),
+            ("codex:other", turn("turn-1")),
+            ("codex:t", turn("turn-2")),
+            ("codex:t", receipt("r2")),
+        ] {
+            let e = found(handle, target).unwrap_err();
+            assert_eq!(e.code, ErrorCode::Precondition, "{handle}: {}", e.message);
+        }
+        let e = wait_receipt(&s, "codex:other", "r1").unwrap_err();
+        assert_eq!(e.code, ErrorCode::Precondition);
     }
 
     /// A deadline that passed while an approval was unanswered reports `waiting`, also when

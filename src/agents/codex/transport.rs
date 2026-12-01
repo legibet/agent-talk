@@ -21,6 +21,7 @@ use std::time::Duration;
 use tokio::net::UnixStream;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::{WebSocketStream, client_async};
 
@@ -32,6 +33,10 @@ const EVENT_BUFFER: usize = 4096;
 const RPC_TIMEOUT: Duration = Duration::from_secs(120);
 /// How long `close` waits for the WebSocket close handshake.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+/// The longest `connect` waits for the socket connection, the WebSocket upgrade and
+/// `initialize` together. The daemon answers in milliseconds; one that accepts the socket and
+/// then stalls must not hold a command, including one without a deadline.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug)]
 pub enum Event {
@@ -69,8 +74,10 @@ impl Drop for Conn {
     }
 }
 
-/// Connect, upgrade to WebSocket and run the initialize handshake.
-pub async fn connect(socket: &Path) -> Result<Conn> {
+/// Connect, upgrade to WebSocket and run the initialize handshake, giving up at the command's
+/// deadline or after `HANDSHAKE_TIMEOUT`, whichever comes first. Nothing has been submitted
+/// then, so a stalled handshake is `E_TRANSPORT`.
+pub async fn connect(socket: &Path, deadline: Option<Instant>) -> Result<Conn> {
     let no_daemon = || {
         Error::new(
             ErrorCode::NoDaemon,
@@ -96,16 +103,37 @@ pub async fn connect(socket: &Path) -> Result<Conn> {
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return Err(sandboxed(e)),
         Err(_) => return Err(no_daemon()),
     }
-    let stream = UnixStream::connect(socket)
+    let cap = Instant::now() + HANDSHAKE_TIMEOUT;
+    let until = deadline.map_or(cap, |d| d.min(cap));
+    let handshake = async {
+        let stream = UnixStream::connect(socket)
+            .await
+            .map_err(|e| match e.kind() {
+                std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound => no_daemon(),
+                std::io::ErrorKind::PermissionDenied => sandboxed(e),
+                _ => Error::transport(format!("connect {}", socket.display()), e),
+            })?;
+        let (ws, _) = client_async("ws://localhost/", stream)
+            .await
+            .map_err(|e| Error::transport("websocket upgrade", e))?;
+        initialize(ws).await
+    };
+    tokio::time::timeout_at(until, handshake)
         .await
-        .map_err(|e| match e.kind() {
-            std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound => no_daemon(),
-            std::io::ErrorKind::PermissionDenied => sandboxed(e),
-            _ => Error::transport(format!("connect {}", socket.display()), e),
-        })?;
-    let (ws, _) = client_async("ws://localhost/", stream)
-        .await
-        .map_err(|e| Error::transport("websocket upgrade", e))?;
+        .unwrap_or_else(|_| {
+            Err(Error::new(
+                ErrorCode::Transport,
+                format!(
+                    "the Codex daemon socket {} accepted the connection but did not complete the handshake before the deadline or within {}s",
+                    socket.display(),
+                    HANDSHAKE_TIMEOUT.as_secs()
+                ),
+            ))
+        })
+}
+
+/// Start the reader on an upgraded connection and run `initialize`.
+async fn initialize(ws: WebSocketStream<UnixStream>) -> Result<Conn> {
     let (sink, stream) = ws.split();
     let sink = tokio::sync::Mutex::new(sink);
     let pending = Arc::new(Mutex::new(Pending::default()));
@@ -326,7 +354,7 @@ async fn read_loop(
                 let waiter = pending.lock().expect("lock poisoned").waiters.remove(&id);
                 if let Some(w) = waiter {
                     let r = match msg.error {
-                        Some(e) => Err(e),
+                        Some(e) => Err(AgentError::from_value(e)),
                         None => Ok(msg.result.unwrap_or(Value::Null)),
                     };
                     let _ = w.send(r);
@@ -340,4 +368,28 @@ async fn read_loop(
     p.closed = Some(reason);
     // Dropping the waiters wakes their requests with a closed-connection error.
     p.waiters.clear();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A daemon socket that accepts connections and never answers the upgrade ends the
+    /// handshake at the command's deadline as `E_TRANSPORT`.
+    #[tokio::test]
+    async fn stalled_handshake_ends_at_the_deadline() {
+        let socket = std::env::temp_dir().join(format!("agent-talk-{}.sock", uuid::Uuid::new_v4()));
+        // Never accepted: the kernel completes the connection, nothing ever answers.
+        let _listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let started = Instant::now();
+        let res = connect(&socket, Some(started + Duration::from_millis(200))).await;
+        std::fs::remove_file(&socket).unwrap();
+        let e = res.err().expect("a stalled handshake fails");
+        assert_eq!(e.code, ErrorCode::Transport, "{}", e.message);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+    }
 }

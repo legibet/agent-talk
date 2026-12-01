@@ -15,10 +15,9 @@ exclude = [".github/", "tests/", "AGENTS.md", "CLAUDE.md", "dist-workspace.toml"
 bytes = "1.12.1"
 clap = { version = "4.6.7", features = ["derive"] }
 futures-util = { version = "0.3.34", features = ["sink"] }
-jiff = "0.2.37"
-libc = "0.2"
+jiff = "1.0.3"
 reqwest = { version = "0.13", default-features = false, features = ["json", "query", "stream"] }
-rmcp = { version = "3.5.0", features = ["server", "transport-io", "macros"] }
+rmcp = { version = "3.12.0", default-features = false, features = ["server", "transport-io", "macros"] }
 rusqlite = { version = "0.40.2", features = ["bundled"] }
 rustix = { version = "1.1.5", features = ["process"] }
 schemars = "1"

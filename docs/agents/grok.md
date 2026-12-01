@@ -2,7 +2,7 @@
 
 agent-talk speaks ACP (line-delimited JSON-RPC over stdio) to one `grok agent ... stdio` child per
 command: a proxy into the user's shared leader when one runs, otherwise an in-process agent
-(direct mode). Verified on Grok CLI 1.0.77. Grok updates itself, so behaviour can change under an
+(direct mode). Verified on Grok CLI 1.0.97. Grok updates itself, so behaviour can change under an
 installation.
 
 ## Interface
@@ -37,8 +37,8 @@ leader sessions.
 - A steer message that joined a running turn is a user line with `interjection: true` inside that
   turn. Its text is wrapped in instructions to the model; `read` shows the original
   (`content._meta.displayText`).
-- `summary.json` has id, cwd, title and `session_kind` (`headless` for `-p`, null or absent for
-  TUI, ACP and leader sessions alike), so `ls` shows origin `headless` or `grok`.
+- `summary.json` has id, cwd, title and `session_kind` (`headless` for `-p`, absent for TUI, ACP
+  and leader sessions alike), so `ls` shows origin `headless` or `grok`.
 
 ## Writers and liveness
 
@@ -51,15 +51,23 @@ Inside one leader all clients share one in-memory session: `session/load` attach
 every client, and a turn survives its client's disconnect. A TUI started with `--leader`, or with
 `[cli] use_leader = true` in its configuration, is joinable the same way and shows the other
 clients' turns as they run. The `activity` and `resident` of `_x.ai/sessions/list` describe the
-answering process, so they mean something only through a leader.
+answering process, so they mean something only through a leader. The list leaves out a `-p`
+session that a leader client loaded, also while the leader runs a turn in it.
+`_x.ai/session/info {sessionId}` through the leader covers every session the leader holds: it
+returns the session's state (`sessionId`, `heldPrompts`, and `runningPromptId` while a turn runs;
+the key is absent when idle) while the leader holds it and `{}` otherwise, without loading it.
+Only `{}` lets `send` take the direct route; any other answer that is not the session's state is
+`E_TRANSPORT`, since a leader-only session has no `active_sessions.json` row and a direct child
+would load it beside the leader.
 
-The only holder markers are the leader's list and `<GROK_HOME>/active_sessions.json`, which lists
-live TUIs with pid (`kill -9` leaves a row, so pids are checked; `-p`, ACP and leader-only sessions
-never appear). A TUI without a leader keeps a row for every session it has loaded: after `/new` the
-old session stays loaded and listed until the TUI exits. agent-talk refuses `E_FOREIGN_LIVE` when a
-live TUI row names the session and no leader lists it `resident`, and `E_LOCKED` while its own
-direct child runs an unfinished turn. It takes its own lock only in direct mode, since clients of
-one leader do not exclude each other ([architecture.md](../architecture.md#local-state)).
+The only holder markers are the leader's `_x.ai/session/info` and
+`<GROK_HOME>/active_sessions.json`, which lists live TUIs with pid (`kill -9` leaves a row, so pids
+are checked; `-p`, ACP and leader-only sessions never appear). A TUI without a leader keeps a row
+for every session it has loaded: after `/new` the old session stays loaded and listed until the
+TUI exits. agent-talk refuses `E_FOREIGN_LIVE` when a live TUI row names the session and the
+leader does not hold it, and `E_LOCKED` while its own direct child runs an unfinished turn. It
+takes its own lock only in direct mode, since clients of one leader do not exclude each other
+([architecture.md](../architecture.md#local-state)).
 
 In `ls` a session is `running` while agent-talk's child runs it or the leader lists it `working`,
 `waiting` when the leader lists it `needs_input` (a permission request is open), `idle` when the
@@ -69,32 +77,36 @@ leader lists it `idle`, else `unknown`.
 
 - `new` is `session/new`, the settings, `_x.ai/session/rename` for `--name`, then
   `session/prompt`.
-- Queue is `session/load` plus `session/prompt`, through a leader only when its list shows the
-  session `resident`: a listed but dormant session may be held in process by a TUI.
+- Queue is `session/load` plus `session/prompt`, through a leader only when its
+  `_x.ai/session/info` shows that it holds the session: a session the leader does not hold may be
+  held in process by a TUI.
 - Acceptance is the first `_x.ai/queue/changed` listing the prompt, then `runningPromptId` naming
   it. The `session/prompt` response ends the turn, possibly before `turn_completed` is persisted,
   so the reply comes from the prompt's live message chunks. A permission cancellation is an
   accepted prompt whose turn ended `cancelled`.
-- Steer is `_x.ai/interject` when the session's turn runs in a live leader, with the activity
-  `working`, or `needs_input` while a permission request waits. The interjection joins a waiting
-  turn as well. If the request is then rejected, the turn ends cancelled, and the model reads the
-  steered text in the next turn (1.0.77). Every other steer is sent as a `session/prompt`, like a
-  message without `--steer`, and on an idle session the prompt starts a turn at once. An interject
-  on an idle session would also start a turn, but as a fallback turn without agent-talk's prompt
-  id. Interject has no client id and no expected-turn check: the ack is acceptance, the turn comes
-  from `_x.ai/session/interjection`, and if the turn ended meanwhile Grok starts a fallback turn
-  that the receipt then names. The steer message's turn ends at the joined turn's
-  `_x.ai/session/prompt_complete`, and a fallback turn at its `turn_completed` notification, since
-  Grok sends no `prompt_complete` for it. A steer receipt accepted before the interjection was seen
-  names no turn, and `wait --receipt` on it is refused (`E_PRECONDITION`, pointing at `read`),
-  since nothing in the session store carries its id.
+- Steer is `_x.ai/interject` when the leader holds the session and its `_x.ai/session/info` names
+  a running prompt (`runningPromptId`), which includes a turn that waits on a permission request.
+  The interjection joins a waiting turn as well. If the request is then rejected, the turn ends
+  cancelled, and the model reads the steered text in the next turn (1.0.77). Every other steer is
+  sent as a `session/prompt`, like a message without `--steer`, and on an idle session the prompt
+  starts a turn at once. An interject on an idle session would also start a turn, but as a
+  fallback turn without agent-talk's prompt id. Interject takes an `interjectionId`, which
+  agent-talk sets to the message's client id; the leader echoes it in
+  `_x.ai/session/interjection` to every attached client and stores it nowhere. It has no
+  expected-turn check: the ack is acceptance, the command recognises its
+  interjection by the id and takes the turn it joined from the running prompt, and if the turn
+  ended meanwhile Grok starts a fallback turn that the receipt then names. The steer message's
+  turn ends at the joined turn's `_x.ai/session/prompt_complete`, and a fallback turn at its
+  `turn_completed` notification, since Grok sends no `prompt_complete` for it. A steer receipt
+  accepted before the interjection was seen names no turn, and `wait --receipt` on it is refused
+  (`E_PRECONDITION`, pointing at `read`), since nothing in the session store carries its id.
 - In direct mode the turn dies with the child: closing stdin makes Grok cancel it and write
-  `turn_completed {stop_reason: cancelled}` (on 1.0.46 it died within about two seconds with no
-  `turn_completed`, and a `session/cancel` sent before the prompt was running was ignored).
-  So agent-talk observes the turn to its end even without `--wait`, in the command or in the MCP
-  server ([behaviour.md](../behaviour.md#mcp-server)). When a deadline or signal ends observation,
-  it waits briefly for the prompt to run, cancels it, answers its pending permission requests
-  `cancelled` and waits for the `cancelled` response.
+  `turn_completed {stop_reason: cancelled}`. So agent-talk observes the turn to its end even
+  without `--wait`, in the command or in the MCP server
+  ([behaviour.md](../behaviour.md#mcp-server)). When a deadline or signal ends observation, it
+  sends `session/cancel`, answers the prompt's pending permission requests `cancelled` and waits
+  for the `cancelled` response. A cancel sent right after the prompt, before Grok runs it, ends
+  it too, with a `turn_completed` and no user line.
 - Through a leader the turn continues after the command. The command and the MCP server still
   observe it to its end without `--wait`, so requests on sessions agent-talk started are declined.
 - `stop` takes only a turn that a receipt names; any other turn of the session is not
@@ -104,8 +116,8 @@ leader lists it `idle`, else `unknown`.
   command reads within a second; it cancels as it does at a deadline, and `stop` returns once the
   `grok agent` child has exited and the session lock is free. A signal to the child is not used,
   although SIGTERM ends the turn `cancelled` too (1.0.92): only the ACP cancel lets the holding
-  command answer a pending permission request, which a shutdown leaves recorded as resolved by
-  someone else.
+  command answer a pending permission request `cancelled`, as ACP requires; at a shutdown Grok
+  withdraws the request itself (see [Approvals](#approvals)).
 - `stop` on a turn in a leader is `session/cancel {sessionId}` from a client of its own, which
   need not load the session (1.0.92). The leader ends the running prompt within milliseconds,
   kills its tool process and withdraws a pending permission request without an answer; every
@@ -132,10 +144,13 @@ client with one id, and the first answer wins. An unanswered request was still p
 - After agent-talk's direct-mode cancel, each pending request is answered `cancelled`
   ([behaviour.md](../behaviour.md#approvals)). Grok then reports `interaction_resolved`, writes
   `permission_resolved {decision: cancelled}` to `events.jsonl` and ends the prompt `cancelled`
-  within 10 ms. Unanswered, it resolves the request itself at the cancel, without a decision, and
-  the `interaction_resolved` that follows would read as an answer from another client. A
-  `cancelled` answer without a cancel ends the turn too (`PermissionCancelled`), and one after the
-  turn ended is dropped silently.
+  within 10 ms. A `cancelled` answer without a cancel ends the turn too (`PermissionCancelled`),
+  and one after the turn ended is dropped silently.
+- An unanswered request is withdrawn by Grok itself when a client cancels the turn or the child
+  shuts down (SIGTERM or a closed stdin): Grok reports `interaction_resolved` with only the tool
+  call id, writes no `permission_resolved` and does not run the tool. In direct mode no other
+  client can have answered, so agent-talk records such a request by how the prompt ended:
+  `cancelled` when the end carries `cancelTrigger: shutdown`, else `resolved`.
 - Which commands prompt with yolo off is Grok's choice. On 1.0.70, without a rule, Grok resolved
   requests `allow` itself without reaching the client, while an `ask` rule in its configuration
   (`[permission] ask = ["Bash(touch *)"]`) made it ask every time. With that rule Grok also
@@ -157,9 +172,9 @@ client with one id, and the first answer wins. An unanswered request was still p
   anything is recorded; on `new` the empty session stays on disk and the error names it.
 - **Full access** sends `_meta.yoloMode: true` on `session/new` and on a direct-mode
   `session/load`. It holds for that process only and is never stored, so every direct-mode send
-  passes it again. On a session resident in a leader it would turn full access on for every
-  client's turns until the session is unloaded, and `false` does not turn it off, so `send
-  --full-access` there is refused (`E_UNSUPPORTED`).
+  passes it again. On a session the leader holds it turns full access on for the whole session,
+  for every client's turns, until a later load passes `false` or the session is unloaded, so
+  `send --full-access` there is refused (`E_UNSUPPORTED`).
 
 ## Caller identity
 
@@ -175,8 +190,13 @@ session); `tools/call` `_meta` carries no session
   a permission request it raises.
 - A steer receipt whose outcome is unknown and that names no turn is not refused by `wait
   --receipt`: it polls the session to the deadline.
-- agent-talk routes a steer by the activity that `_x.ai/sessions/list` reports just before the
-  send. If another client starts a turn between that list call and the `session/prompt` of a steer
+- `read` shows a steer message that joined a running turn without `from`: the leader stores its
+  interjection id nowhere, so nothing in `updates.jsonl` ties the line to agent-talk's message.
+- `ls` shows a `-p` session that a leader client loaded as `loaded: no`, `state: unknown` while
+  the leader holds it, since `_x.ai/sessions/list` leaves it out. `send` and `stop` find it
+  through `_x.ai/session/info`.
+- agent-talk routes a steer by the running prompt that `_x.ai/session/info` reports just before
+  the send. If another client starts a turn between that call and the `session/prompt` of a steer
   to an idle session, the steered message queues behind that turn. An interject on idle sessions
   would close this window, but it would lose the prompt id that lets `wait --receipt` recover the
   message.
@@ -186,8 +206,8 @@ session); `tools/call` `_meta` carries no session
 - A fallback turn that a steer started (`interject-fallback-<uuid>`) carries no agent-talk prompt
   id, so `stop` refuses it.
 - The user line that opens a turn carries no prompt id, so until the turn writes an agent line,
-  `read` shows it under a temporary id (`line-<n>`), which `stop --turn` refuses. The receipt
-  names the turn from the start.
+  `read` shows it under a temporary id (`line-<n>`). `stop` refuses that id and asks the caller to
+  read again for the permanent one. The receipt names the turn from the start.
 - Unverified: leader behaviour with a grok.com subscription login (it may open a relay); whether
   `/new` in a leader TUI keeps the old session resident; the effect of `GROK_DISABLE_AUTOUPDATER` on
   a stdio agent.

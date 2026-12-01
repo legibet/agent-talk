@@ -8,10 +8,8 @@ use serde_json::Value;
 use std::path::Path;
 
 /// `pi --mode json` arguments for one turn; `session` is `--session-id <id>` for a new
-/// session or `--session <path>` to resume one. A resumed session takes the model of its
-/// newest `model_change` entry or assistant message, whichever is later, but the thinking
-/// level only from a `thinking_level_change` entry, which pi 1.0.3 writes on the first run
-/// only (docs/agents/pi.md#settings).
+/// session or `--session <path>` to resume one. `model` and `effort` are passed only when
+/// given: a resumed session restores both from its file (docs/agents/pi.md#settings).
 pub fn args(
     [flag, session]: [&str; 2],
     model: Option<&str>,

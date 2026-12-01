@@ -111,6 +111,21 @@ pub struct AgentError {
     pub data: Option<Value>,
 }
 
+impl AgentError {
+    /// A JSON-RPC error object as an agent sent it. One without an integer code or a string
+    /// message still answers its request: it keeps what it has, with the whole object as
+    /// data (docs/architecture.md#decoding-agent-records).
+    pub fn from_value(e: Value) -> Self {
+        Self::deserialize(&e).unwrap_or_else(|_| Self {
+            code: e["code"].as_i64().unwrap_or_default(),
+            message: e["message"]
+                .as_str()
+                .map_or_else(|| e.to_string(), String::from),
+            data: Some(e),
+        })
+    }
+}
+
 #[derive(Debug, thiserror::Error, Serialize, JsonSchema)]
 #[error("{code}: {message}")]
 pub struct Error {
@@ -416,4 +431,25 @@ pub struct Outcome {
     /// `new` / `send`: the sender recorded for the intent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub from: Option<Caller>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// An error object off JSON-RPC's shape keeps what it has instead of failing to decode,
+    /// which would leave its request unanswered.
+    #[test]
+    fn agent_error_of_an_odd_shape() {
+        let e = AgentError::from_value(json!({"code": -32603, "message": "boom"}));
+        assert_eq!((e.code, e.message.as_str(), e.data), (-32603, "boom", None));
+        let odd = json!({"code": "internal", "message": "boom"});
+        let e = AgentError::from_value(odd.clone());
+        assert_eq!((e.code, e.message.as_str()), (0, "boom"));
+        assert_eq!(e.data, Some(odd));
+        let odd = json!({"code": -32000});
+        let e = AgentError::from_value(odd.clone());
+        assert_eq!((e.code, e.message), (-32000, odd.to_string()));
+    }
 }

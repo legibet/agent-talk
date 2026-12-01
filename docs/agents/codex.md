@@ -2,7 +2,7 @@
 
 Each command connects to the shared app-server daemon's control socket, subscribes to a
 thread, submits, observes and disconnects; the turn goes on in the daemon. Verified on codex-cli
-0.167.0 with the daemon on 0.167.1. The daemon updates itself and can run another version than
+0.172.0 with the daemon on 0.172.0. The daemon updates itself and can run another version than
 the CLI; `status` reports both.
 
 ## Interface
@@ -12,33 +12,43 @@ over AF_UNIX, with no local auth. An absent or refusing socket is `E_NO_DAEMON`;
 starts the daemon ([architecture.md](../architecture.md#processes-and-connections)). In a sandbox
 without local network access the socket fails with EPERM while the daemon is fine: `E_TRANSPORT`.
 The queue methods need `experimentalApi` at `initialize` (`E_CAP_MISSING` otherwise). `-32600`
-covers many unrelated refusals, so errors are told apart by method and message.
+covers many unrelated refusals, so errors are told apart by method and message. The connection,
+the WebSocket upgrade and `initialize` must finish by the command's deadline and within 10
+seconds; a daemon that accepts the socket and then stalls is `E_TRANSPORT`, since nothing has
+been sent yet.
 
 ## Sessions and history
 
 - `new` is `thread/start` with `approvalPolicy: never`, which inherits the daemon's sandbox, MCP
-  servers and hooks, then `turn/start`. On 0.160.0 `thread/name/set` failed for a moment after
-  `turn/start` (empty rollout), so `--name` is set before the first turn, and the thread is
-  recorded as owned only once naming succeeded: a thread with no turn is listed nowhere.
-- History (`thread/turns/list`) needs no resume. For a moment after the first `turn/start` of
-  a thread without a name (about a second on 0.160.0, 0.1 s on 0.167.1) it is unreadable:
-  `thread/resume`, `thread/turns/list` and `thread/read` fail with `-32603 "... rollout at
-  <path> is empty"`, `thread/turns/list` also with `-32601 "list_turns is not supported yet"`
-  (cause read in daemon source). agent-talk retries the resume once a second, its only polling
-  on Codex; `read` and turn lookup treat the window as an empty history.
-- `read` maps `agentMessage` phases (`final_answer`, `commentary`) and shows each tool call item
-  as one `other` message: commands, file changes, MCP, dynamic and collaboration tool calls, web
-  searches, image views and image generations (item types of 0.167.0). Reasoning, plans, hook
-  prompts, sub-agent activity and review and compaction markers are skipped. A prompt's time is
-  its item's start, a reply's or tool call's its item's end (0.167.0); an item without them, as
-  every item was on 0.160.0, gets its turn's start or end. A prompt's sender is looked up by
-  `userMessage.clientId`, which holds the `clientUserMessageId` of the `turn/start` or
-  `thread/queue/add` that delivered the message (0.166.0).
+  servers and hooks, then `turn/start`. `--name` is set between the two, so a failed naming sends
+  nothing, and the thread is recorded as owned only once naming succeeded: a thread with no turn
+  is listed nowhere. Naming also writes the thread's rollout, so a named thread has no window of
+  unreadable history (below).
+- History (`thread/turns/list`) needs no resume. For some tens of milliseconds after the first
+  `turn/start` of a thread without a name it can be unreadable: `thread/turns/list` fails with
+  `-32601 "list_turns is not supported yet"` while the thread has no state-DB row, and the
+  daemon fails with `-32603 "... rollout at <path> is empty"` on a rollout without its first
+  record. agent-talk retries `thread/resume` up to 20 times, 100 ms apart, within the caller's
+  deadline, its only polling on Codex; `read` and turn lookup treat the window as an empty
+  history.
+- `read` maps `agentMessage` phases: `final_answer` is `final`, `commentary` and
+  `partial_answer` ("answer text that more output or tools may follow") are `commentary`. It
+  shows each tool call item as one `other` message: commands, file changes, MCP, dynamic and
+  collaboration tool calls, web searches, image views and image generations. Reasoning, plans,
+  hook prompts, sub-agent activity and review and compaction markers are skipped. A prompt's
+  time is its item's start, a reply's or tool call's its item's end; an item without them gets
+  its turn's start or end. A prompt's sender is looked up by `userMessage.clientId`, which holds
+  the `clientUserMessageId` of the `turn/start` or `thread/queue/add` that delivered the message.
+- A turn's `final_text` is the message Codex itself reports as the turn's reply in the
+  `turn/completed` summary: the last non-blank `final_answer`, else the last non-blank message
+  without a phase. Commentary and partial answers never count, so a turn interrupted before its
+  answer has none. `send --wait` reads the summary and `wait` reads history; the same rule makes
+  them agree.
 - `thread/list` returns only interactive sources unless source kinds are named (`ls --all` adds
   sub-agent and unknown kinds). It has one row per rollout file, so a thread resumed into a new
   file repeats and only its newest row counts. The state-DB-only listing avoids the repeats but
   has null `originator` and stale `updatedAt` on most rows. A thread that is not loaded shows
-  `state: unknown`.
+  `state: unknown` (Limitations).
 - `origin` is the thread's `originator`, else its `source`. The daemon gives every thread it
   creates the `clientInfo.name` of the first client that connected after it started, whoever
   created the thread, so for a daemon thread the label does not say which client made it. A
@@ -56,17 +66,20 @@ covers many unrelated refusals, so errors are told apart by method and message.
   turn agent-talk starts shows live in the user's TUI; a queued message shows there only once its
   turn starts.
 - `codex exec` and a TUI outside the daemon are standalone; the ChatGPT desktop app and the VS Code
-  extension run their own app-server. A process holds a per-thread writer lock for as long as it has
-  the thread loaded, idle or running, `codex exec` for its whole run, and `thread/resume` from
-  another process fails with `-32600 "thread <id> already has an active writer"` until the holder
-  lets go: `E_FOREIGN_LIVE`, refused before an intent is recorded.
+  extension run their own app-server. `codex exec --remote unix://` runs its thread in the daemon
+  instead, with the daemon's model, settings and working directory, since `--remote` takes no
+  other options; agent-talk sees such a thread like any daemon thread. A process holds a
+  per-thread writer lock for as long as it has the thread loaded, idle or running, `codex exec`
+  for its whole run, and `thread/resume` from another process fails with `-32600 "thread <id>
+  already has an active writer"` until the holder lets go: `E_FOREIGN_LIVE`, refused before an
+  intent is recorded.
 - "Not loaded" cannot tell a stopped thread from one running in a standalone process; agent-talk
   proceeds through the daemon.
 - `thread/resume` loads a thread and rejoins a loaded one without replaying earlier
   notifications, except pending server requests. A thread unloads `thread_unload_delay_secs`
-  after the later of its last subscriber leaving and its last turn ending (60 s up to 0.162
-  and on 0.167, 30 minutes on 0.163 to 0.165); a connected subscriber holds it loaded. A running
-  thread keeps running and drains its queue with nobody subscribed.
+  after the later of its last subscriber leaving and its last turn ending (default 60 s); a
+  connected subscriber holds it loaded. A running thread keeps running and drains its queue with
+  nobody subscribed.
 
 ## Sending and turn end
 
@@ -98,8 +111,8 @@ some client resumes, and the response's newest turn tells whether the thread is 
   before it is not a turn end. `wait` observes a turn an accepted receipt names even while
   history is still empty, and refuses a turn id nobody vouches for.
 - **Stop** is `turn/interrupt {threadId, turnId}`, which the daemon takes from any connection for
-  a loaded thread, without a `thread/resume` (0.172.0). `stop` reads the turn first: it must be
-  in progress, and its first user message must carry the `clientId` of an agent-talk message. A
+  a loaded thread, without a `thread/resume`. `stop` reads the turn first: it must be in
+  progress, and its first user message must carry the `clientId` of an agent-talk message. A
   message steered into a turn comes later in it, so a turn the user started is refused. The
   daemon checks `turnId` against the running turn and refuses a turn that ended in between
   (`-32600`, `"no active turn to interrupt"` or `"expected active turn id ..."`), which `stop`
@@ -132,11 +145,11 @@ and effort, which it does not take, on `turn/start`. Full access is the `danger-
 sandbox. Effort is a model-specific string; an invalid value fails the turn, not the submission.
 
 What `turn/start` sets (`model`, `effort`, `sandboxPolicy`, `approvalPolicy`) becomes the thread's
-setting for later turns (0.161.0). Model, effort and approval policy survive unloading; the sandbox
-does not (a resume after an unload restores the daemon's, 0.160.1), so every resume of a full-access
-thread passes it again (a loaded busy thread ignores it, 0.161.0). `thread/queue/add` ignores all
-four fields (0.161.0), so a send given a model, effort or full access goes through `turn/start` and
-is refused (`E_PRECONDITION`) while a turn is running.
+setting for later turns. Model, effort and approval policy survive unloading; the sandbox does not
+(a resume after an unload restores the daemon's), so every resume of a full-access thread passes
+it again (a loaded busy thread ignores it, 0.161.0). `thread/queue/add` takes none of the four
+fields, so a send given a model, effort or full access goes through `turn/start` and is refused
+(`E_PRECONDITION`) while a turn is running.
 
 ## Caller identity
 
@@ -151,8 +164,11 @@ Under approval policy `never`, Codex fails MCP tool calls unless the server entr
 
 - `wait --turn` on a steered turn attaches the newest receipt on that turn (steered messages
   share the turn id).
-- A thread held by another process (`codex exec`, a TUI outside the daemon, the desktop app, VS
-  Code) is refused only at `thread/resume`, and `ls` shows it `unknown`, like a stopped thread.
+- `ls` shows a thread the daemon has not loaded as `unknown`: it may be stopped, or held by
+  another process (`codex exec`, a TUI outside the daemon, the desktop app, VS Code), which
+  agent-talk learns only when `thread/resume` is refused. Codex's per-thread lock files would
+  tell the two apart, but agent-talk does not query them: the query is a macOS-only `fcntl` on
+  files internal to Codex.
 - `stop` does not end the commands of the turn it interrupts, and a message queued behind that
   turn runs only after the next `send`, behind that send's message.
 - Only `send` starts a dormant queued item; `wait --receipt` on one left dormant earlier reports

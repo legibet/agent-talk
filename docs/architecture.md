@@ -11,6 +11,9 @@ In: Codex, Claude Code, OpenCode 2.x, Grok CLI, Antigravity CLI, pi and Devin CL
 sessions); a CLI and a stdio MCP server exposing the same operations; sender attribution and a
 hop limit for agent-to-agent traffic.
 
+The agents update themselves, so agent-talk targets their current versions and keeps no
+workarounds for older ones. Each agent's document names the version it was verified on.
+
 Out: a daemon of agent-talk's own, a GUI, PTY or terminal scraping, remote hosts, worktree
 management, approving tool calls on anyone's behalf, and anything undocumented or that
 impersonates an interactive user. agent-talk deletes no session, conversation or agent file, on
@@ -164,7 +167,9 @@ interrupt that reaches the process running the turn:
 In the last two cases the child is known by its recorded pid, which may have been reused, so
 `stop` acts only when the process has run as long as the record is old (`ps` elapsed time). It
 returns once the child has exited and the session lock is free, and takes no session lock
-itself, since it writes nothing to the session.
+itself, since it writes nothing to the session. A child whose run log already shows the end of the
+turn is not waited for: it may run on for background work
+([behaviour.md](behaviour.md#stopping)).
 
 **History is paged to the answer.** `read` and turn lookup follow the agent's cursor, newest
 first, until the page is full, the turn is found or history ends, because the wanted turn is

@@ -5,7 +5,7 @@ use crate::agents::{Outgoing, Settings};
 use crate::model::{
     AgentError, Approval, Caller, CallerKind, Error, Receipt, ReceiptState, Result,
 };
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::json;
 use std::path::PathBuf;
 
@@ -37,8 +37,8 @@ CREATE TABLE IF NOT EXISTS owned (
     args       TEXT NOT NULL,
     started_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 );
--- Agent processes agent-talk spawned for an intent (one `claude -p`, `grok agent` or
--- `agy -p` per mutation), so later commands can tell a run that is still alive.
+-- Agent processes agent-talk spawned for an intent (one `claude -p`, `grok agent`, `agy -p`,
+-- `pi` or `devin acp` per mutation), so later commands can tell a run that is still alive.
 CREATE TABLE IF NOT EXISTS processes (
     receipt_id TEXT PRIMARY KEY REFERENCES intents(receipt_id),
     handle     TEXT NOT NULL,
@@ -81,11 +81,14 @@ pub struct NewIntent<'a> {
     pub message: &'a Outgoing<'a>,
 }
 
+/// `~/.agent-talk`, which holds agent-talk's own state (docs/architecture.md#local-state).
+pub fn state_dir() -> PathBuf {
+    std::env::home_dir().unwrap_or_default().join(".agent-talk")
+}
+
 impl Store {
     pub fn open() -> Result<Store> {
-        let dir = std::env::home_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join(".agent-talk");
+        let dir = state_dir();
         std::fs::create_dir_all(&dir)
             .map_err(|e| Error::transport(format!("store: create {}", dir.display()), e))?;
         let db = Connection::open(dir.join("store.db"))?;
@@ -320,11 +323,23 @@ impl Store {
         Ok(args.map(|a| serde_json::from_str(&a).unwrap_or_default()))
     }
 
-    pub fn set_settings(&self, handle: &str, settings: &Settings) -> Result<()> {
-        self.db.execute(
-            "UPDATE owned SET args = ?2 WHERE handle = ?1",
-            params![handle, json!(settings).to_string()],
-        )?;
+    /// Apply `change` to the stored settings of `handle`; nothing for a session agent-talk did
+    /// not start. The read and the write are one transaction, so concurrent changes to other
+    /// fields are not undone.
+    pub fn update_settings(&self, handle: &str, change: impl FnOnce(&mut Settings)) -> Result<()> {
+        let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
+        let Some(old) = self.settings(handle)? else {
+            return Ok(());
+        };
+        let mut new = old.clone();
+        change(&mut new);
+        if new != old {
+            tx.execute(
+                "UPDATE owned SET args = ?2 WHERE handle = ?1",
+                params![handle, json!(new).to_string()],
+            )?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -399,6 +414,19 @@ impl Store {
             .optional()?)
     }
 
+    /// Moves the record of the process spawned for `receipt_id` `secs` into the past.
+    #[cfg(test)]
+    pub fn backdate_process(&self, receipt_id: &str, secs: u32) {
+        self.db
+            .execute(
+                "UPDATE processes
+                 SET started_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?2)
+                 WHERE receipt_id = ?1",
+                params![receipt_id, format!("-{secs} seconds")],
+            )
+            .unwrap();
+    }
+
     /// `agent-talk stop` interrupts the turn of `receipt_id`: asks the command that holds it
     /// to cancel it, or is about to signal its agent child.
     pub fn insert_stop(&self, receipt_id: &str) -> Result<()> {
@@ -441,6 +469,27 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each change is committed on its own and keeps the fields it does not touch; a session
+    /// agent-talk did not start has nothing to change.
+    #[test]
+    fn settings_updates_commit_per_field() {
+        let s = Store::memory();
+        s.insert_owned("opencode:s", "/tmp", &Settings::default())
+            .unwrap();
+        s.update_settings("opencode:s", |x| x.effort = Some("high".into()))
+            .unwrap();
+        s.update_settings("opencode:s", |x| x.model = Some("m".into()))
+            .unwrap();
+        let stored = s.settings("opencode:s").unwrap().unwrap();
+        assert_eq!(
+            (stored.model.as_deref(), stored.effort.as_deref()),
+            (Some("m"), Some("high"))
+        );
+        s.update_settings("opencode:other", |x| x.full_access = true)
+            .unwrap();
+        assert!(s.settings("opencode:other").unwrap().is_none());
+    }
 
     fn intent(s: &Store, id: &str, handle: &str, from: &Caller) -> u32 {
         let (depth, _) = s.hop_depth(from).unwrap();

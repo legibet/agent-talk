@@ -19,7 +19,7 @@ mod session;
 use self::run::Run;
 use self::session::{Entry, check_id, live_branch, load, transcript_turn, turn_end};
 use crate::agents::child::{Runs, agent_cmd, cli_version, lock, pid_alive, tail};
-use crate::agents::history::{ReadPage, ReadQuery, cut};
+use crate::agents::history::{Cut, ReadPage, ReadQuery};
 use crate::agents::lifecycle::{
     bounded, note_waiting, reject_unstarted, settle, stop_receipt, wait_receipt,
 };
@@ -41,7 +41,8 @@ use tokio::time::Instant;
 /// Why agent-talk refuses a second writer of its own (docs/agents/pi.md#writers-and-liveness).
 const SECOND_WRITER: &str = "a second pi process appending to the session file would branch the conversation, and the next load follows only the newest branch";
 
-/// pi's thinking levels (`pi --help`, pi 1.0.3), what `--effort` takes on a reasoning model.
+/// pi's thinking levels (`pi --help`), what `--effort` takes on a reasoning model; pi clamps
+/// a level the model lacks to one it has (docs/agents/pi.md#settings).
 const EFFORTS: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
 pub struct Pi<'a> {
@@ -128,7 +129,9 @@ impl<'a> Pi<'a> {
             store,
             sessions: agent_dir.join("sessions"),
             agent_dir,
-            runs: Runs::new("pi", "pi"),
+            // SIGTERM makes pi end its tools and mark the turn aborted in the session file
+            // (docs/agents/pi.md#sending-and-turn-end).
+            runs: Runs::new("pi", "pi", "agent_settled", settled, Signal::TERM),
         }
     }
 
@@ -167,18 +170,12 @@ impl<'a> Pi<'a> {
         )
     }
 
-    /// Of the pi processes recorded for the session, the pid of one still running its turn:
-    /// its run log not settled.
-    fn own_run(&self, procs: &[(String, u32)]) -> Option<u32> {
-        self.runs.running(procs, settled)
-    }
-
     /// Refuse while a pi process agent-talk started still runs the session. pi has no lock
     /// and no liveness marker, so a foreign process cannot be detected
     /// (docs/agents/pi.md#writers-and-liveness).
     fn refuse_own_live(&self, id: &str) -> Result<()> {
         let h = handle(id);
-        match self.own_run(&self.store.processes(&h)?) {
+        match self.runs.running(&self.store.processes(&h)?) {
             None => Ok(()),
             Some(pid) => Err(Error::new(
                 ErrorCode::Locked,
@@ -294,14 +291,8 @@ impl<'a> Pi<'a> {
             return Ok(turn);
         }
         let turn_id = turn_id.unwrap_or_default().into();
-        self.runs.exited_turn(
-            self.store,
-            receipt_id,
-            h.into(),
-            turn_id,
-            "agent_settled",
-            status,
-        )
+        self.runs
+            .exited_turn(self.store, receipt_id, h.into(), turn_id, status)
     }
 
     /// What the run log of the process agent-talk started for `receipt_id` says, `None`
@@ -465,7 +456,7 @@ impl Agent for Pi<'_> {
             let h = handle(&id);
             let owned = self.store.is_owned(&h)?;
             let head = session::head(&path);
-            let running = self.own_run(&self.store.processes(&h)?).is_some();
+            let running = self.runs.running(&self.store.processes(&h)?).is_some();
             items.push(Session {
                 handle: h,
                 agent: "pi",
@@ -541,14 +532,13 @@ impl Agent for Pi<'_> {
                 ));
             }
         };
-        // pi restores the model from the session file, so only a send given one passes it; pi 1.0.3
-        // restores only the thinking level the session was created with, so the effort of a
-        // session agent-talk started is passed on every run (docs/agents/pi.md#settings).
-        let effort = req.settings.and_then(|s| s.effort.as_deref());
+        // pi records a resumed run's model and thinking level in the session file and restores
+        // them on the next load, so only what this send was given is passed, and a change the
+        // user made in their own client stays (docs/agents/pi.md#settings).
         let args = run::args(
             ["--session", &path.display().to_string()],
             req.change.model.as_deref(),
-            effort,
+            req.change.effort.as_deref(),
             None,
         );
         self.execute(id.into(), Some(path), &cwd, &args, &req.message, deadline)
@@ -561,20 +551,15 @@ impl Agent for Pi<'_> {
         let entries = load(&self.require_file(id)?)?;
         let branch = live_branch(&entries);
         let messages = session::messages(&entries, &branch);
-        let mut cut = cut(q, q.cursor.as_deref(), messages, entries.len(), false)?;
+        let mut cut = Cut::local(q, messages, entries.len())?;
         for (_, m) in &mut cut.messages {
             if m.phase == Phase::Prompt {
                 m.from = self.store.sender_of(&m.item_id)?;
             }
         }
-        Ok(ReadPage {
-            messages: Page {
-                next_cursor: cut.cursor_item().map(|(_, m)| m.item_id.clone()),
-                items: cut.messages.into_iter().map(|(_, m)| m).collect(),
-            },
-            // Every entry in the span, other branches included.
-            raw: entries[cut.records].iter().map(|e| e.raw.clone()).collect(),
-        })
+        // Every entry in the span, other branches included.
+        let raw = entries[cut.records.clone()].iter().map(|e| e.raw.clone());
+        Ok(cut.into_page(raw.collect()))
     }
 
     async fn wait(&self, id: &str, target: &TurnRef, deadline: Instant) -> Result<Outcome> {
@@ -645,14 +630,10 @@ impl Agent for Pi<'_> {
         )
     }
 
-    /// SIGTERM to the pi process of the turn, on which pi ends its tools and marks the turn
-    /// aborted in the session file (docs/agents/pi.md#sending-and-turn-end).
     async fn stop(&self, id: &str, target: &TurnRef) -> Result<()> {
         check_id(id)?;
         let receipt = stop_receipt(self.store, &handle(id), target)?;
-        self.runs
-            .stop(self.store, &receipt, Signal::TERM, settled)
-            .await
+        self.runs.stop(self.store, &receipt).await
     }
 }
 

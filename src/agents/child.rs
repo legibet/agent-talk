@@ -2,7 +2,7 @@
 //! lock and the run log a child writes.
 
 use crate::model::{AgentError, Error, ErrorCode, Receipt, Result, Turn, TurnStatus};
-use crate::store::Store;
+use crate::store::{Store, state_dir};
 use rustix::process::{Pid, Signal};
 use serde_json::json;
 use std::fs::{File, OpenOptions, TryLockError};
@@ -122,12 +122,9 @@ fn parse_etime(etime: &str) -> Option<u64> {
 /// two agent-talk commands never write to one session at once
 /// (docs/architecture.md#local-state): the file `~/.agent-talk/locks/<agent>-<id>`, opened
 /// with O_CLOEXEC so an agent child does not inherit it (a run that outlives the command is
-/// tracked by pid). `why` says what a
-/// second writer would break.
+/// tracked by pid). `why` says what a second writer would break.
 pub fn lock(handle: &str, why: &str) -> Result<File> {
-    let dir = std::env::home_dir()
-        .unwrap_or_default()
-        .join(".agent-talk/locks");
+    let dir = state_dir().join("locks");
     std::fs::create_dir_all(&dir).map_err(|e| Error::transport("create lock dir", e))?;
     let path = dir.join(handle.replacen(':', "-", 1));
     let f = OpenOptions::new()
@@ -171,14 +168,28 @@ pub struct Runs {
     program: &'static str,
     /// `~/.agent-talk/<agent>-runs`
     dir: PathBuf,
+    /// The run-log event that ends a turn (`result`, `agent_settled`).
+    end_event: &'static str,
+    /// Whether a run log holds `end_event`.
+    ended: fn(&Path) -> bool,
+    /// The signal the CLI treats as an interrupt, which `stop` sends.
+    interrupt: Signal,
 }
 
 impl Runs {
-    pub fn new(program: &'static str, agent: &str) -> Runs {
-        let home = std::env::home_dir().unwrap_or_default();
+    pub fn new(
+        program: &'static str,
+        agent: &str,
+        end_event: &'static str,
+        ended: fn(&Path) -> bool,
+        interrupt: Signal,
+    ) -> Runs {
         Runs {
             program,
-            dir: home.join(".agent-talk").join(format!("{agent}-runs")),
+            dir: state_dir().join(format!("{agent}-runs")),
+            end_event,
+            ended,
+            interrupt,
         }
     }
 
@@ -205,8 +216,9 @@ impl Runs {
             .map_err(|e| Error::transport(format!("spawn {}", self.program), e))
     }
 
-    /// Write `message` to the child's stdin and close it: Claude and agy exit after the turn
-    /// it starts, and pi reads stdin to EOF as its prompt.
+    /// Write `message` to the child's stdin and close it: Claude and agy then run that one
+    /// turn (Claude stays up for background work the turn started), and pi reads stdin to EOF
+    /// as its prompt.
     pub async fn deliver(&self, child: &mut Child, message: &[u8]) -> Result<()> {
         let mut stdin = child.stdin.take().expect("stdin is piped");
         match stdin.write_all(message).await {
@@ -222,8 +234,7 @@ impl Runs {
         Ok(())
     }
 
-    /// The turn of a run whose process ended without its end event (`result`,
-    /// `agent_settled`): `interrupted` when `agent-talk stop` signalled it, which early in a
+    /// The turn of a run whose process ended without its end event: `interrupted` when `agent-talk stop` signalled it, which early in a
     /// turn ends the process without that event; else `failed` when the exit status says so,
     /// else `unknown`, since the agent's files may still hold a reply (Claude, Antigravity,
     /// pi; for pi only once its session file does not end the turn,
@@ -234,11 +245,10 @@ impl Runs {
         receipt_id: &str,
         handle: String,
         turn_id: String,
-        event: &str,
         status: Option<ExitStatus>,
     ) -> Result<Turn> {
         let stopped = store.stopped(receipt_id)?;
-        let program = self.program;
+        let (program, event) = (self.program, self.end_event);
         Ok(Turn {
             handle,
             turn_id,
@@ -265,35 +275,30 @@ impl Runs {
         })
     }
 
-    /// `agent-talk stop` for the run of `receipt` (docs/behaviour.md#stopping): send its
-    /// process `signal` unless the run log has `ended` the turn, and return once the process
-    /// is gone and no command holds the session lock, so that the log is complete and a send
-    /// can follow.
-    pub async fn stop(
-        &self,
-        store: &Store,
-        receipt: &Receipt,
-        signal: Signal,
-        ended: impl Fn(&Path) -> bool,
-    ) -> Result<()> {
+    /// `agent-talk stop` for the run of `receipt` (docs/behaviour.md#stopping): unless the run
+    /// log has ended the turn, send its process the interrupt signal and wait until it is gone,
+    /// so that the log is complete. A process that runs on after its turn ended (Claude's background
+    /// work, docs/agents/claude-code.md#sending-and-turn-end) is left alone. Return once no
+    /// command holds the session lock, so that a send can follow.
+    pub async fn stop(&self, store: &Store, receipt: &Receipt) -> Result<()> {
         let id = &receipt.receipt_id;
         let Some(pid) = running_child(store, id).await? else {
             return Ok(());
         };
-        if !ended(&self.log(id)) {
+        if !(self.ended)(&self.log(id)) {
             // Recorded first: a process signalled early in its turn can exit without an end
             // event, and `exited_turn` then reads why.
             store.insert_stop(id)?;
             // ESRCH: the process is gone since the check above.
             if let Some(p) = i32::try_from(pid).ok().and_then(Pid::from_raw)
-                && let Err(e) = rustix::process::kill_process(p, signal)
+                && let Err(e) = rustix::process::kill_process(p, self.interrupt)
                 && e != rustix::io::Errno::SRCH
             {
                 let what = format!("signal {} (pid {pid})", self.program);
                 return Err(Error::transport(what, e));
             }
+            exited(pid).await;
         }
-        exited(pid).await;
         unlocked(&receipt.handle).await
     }
 
@@ -315,11 +320,11 @@ impl Runs {
     }
 
     /// Of the children recorded for a session (`Store::processes`), the pid of one still
-    /// running its turn: alive, and its run log not `ended` yet.
-    pub fn running(&self, procs: &[(String, u32)], ended: impl Fn(&Path) -> bool) -> Option<u32> {
+    /// running its turn: alive, and its run log without the end event yet.
+    pub fn running(&self, procs: &[(String, u32)]) -> Option<u32> {
         procs
             .iter()
-            .find(|(receipt_id, pid)| pid_alive(*pid) && !ended(&self.log(receipt_id)))
+            .find(|(receipt_id, pid)| pid_alive(*pid) && !(self.ended)(&self.log(receipt_id)))
             .map(|(_, pid)| *pid)
     }
 }
@@ -381,6 +386,41 @@ pub async fn tail(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agents::Outgoing;
+    use crate::model::Caller;
+    use crate::store::NewIntent;
+
+    /// A recorded child counts while its process has run at least as long as the record is
+    /// old; a process that started later holds a reused pid, and a gone one is no child.
+    #[tokio::test]
+    async fn recorded_child_is_checked_against_pid_reuse() {
+        let _children = crate::agents::acp::SPAWN_LOCK.lock().await;
+        let store = Store::memory();
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+        let pid = child.id().unwrap();
+        let message = Outgoing {
+            text: "x",
+            delivered: "x",
+            from: &Caller::UNKNOWN,
+            depth: 0,
+        };
+        store
+            .insert_intent(&NewIntent {
+                receipt_id: "r",
+                handle: "claude:s",
+                client_msg_id: "c",
+                message: &message,
+            })
+            .unwrap();
+        store.insert_process("r", "claude:s", pid).unwrap();
+        assert_eq!(running_child(&store, "r").await.unwrap(), Some(pid));
+        store.backdate_process("r", 3600);
+        assert_eq!(running_child(&store, "r").await.unwrap(), None);
+        child.kill().await.unwrap();
+        store.backdate_process("r", 0);
+        assert_eq!(running_child(&store, "r").await.unwrap(), None);
+        assert_eq!(running_child(&store, "unknown").await.unwrap(), None);
+    }
 
     #[test]
     fn ps_elapsed_time() {

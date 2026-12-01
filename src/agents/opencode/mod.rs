@@ -1,6 +1,6 @@
 //! OpenCode adapter: HTTP client of the user's background service (`opencode serve
-//! --service`), which every OpenCode client shares. Built against opencode 2.0.22; the
-//! verified behaviour is in docs/agents/opencode.md.
+//! --service`), which every OpenCode client shares. The verified behaviour is in
+//! docs/agents/opencode.md.
 //!
 //! OpenCode has no turn id. agent-talk's turn id is the user message id, which the client
 //! chooses (`session.prompt.id`). Where a turn ends is decided from history (`history::Span`,
@@ -15,8 +15,8 @@ use self::history::{execution_start, find_span, messages, turn_before};
 use self::transport::{Event, Events, ModelRef, Service, SessionInfo};
 use crate::agents::history::{ReadPage, ReadQuery, RemoteHistory};
 use crate::agents::lifecycle::{
-    ApprovalPolicy, approval_policy, bounded, not_started_here, record, reject, resolve, settle,
-    wait_receipt,
+    ApprovalPolicy, approval_policy, bounded, not_started_here, record, resolve, settle,
+    submit_failed, wait_receipt,
 };
 use crate::agents::{
     Agent, AgentStatus, Check, ListFilter, Operation, Outgoing, SendRequest, StartRequest, TurnRef,
@@ -168,7 +168,7 @@ async fn default_model(svc: &Service, cwd: &str) -> Result<ModelRef> {
     svc.default_model(cwd).await?.ok_or_else(|| {
         Error::new(
             ErrorCode::Precondition,
-            format!("OpenCode has no default model for {cwd}; pass --model"),
+            format!("OpenCode has no default model for {cwd}; name a model"),
         )
     })
 }
@@ -235,7 +235,7 @@ impl<'a> OpenCode<'a> {
         if w.policy == ApprovalPolicy::Deny && delivered {
             match svc.reject(w.session_id, &request_id, DENY_MESSAGE).await {
                 Ok(()) => a.outcome = ApprovalOutcome::Declined,
-                // Gone already: one reject answers every pending request of the session
+                // Gone already: one reject answers every pending request of the step
                 // (docs/agents/opencode.md#approvals), or someone else replied first.
                 Err(e) if e.agent_error.as_ref().is_some_and(|v| v.code == 404) => {
                     a.outcome = ApprovalOutcome::Resolved;
@@ -383,7 +383,7 @@ impl<'a> OpenCode<'a> {
             });
             svc.prompt(session_id, &body)
                 .await
-                .map_err(|e| reject(self.store, &receipt_id, e))?;
+                .map_err(|e| submit_failed(self.store, &receipt_id, e))?;
             w.delivery = Delivery::Queued;
             self.store
                 .accept(&receipt_id, Some(&msg_id), Some(&msg_id), None)?;
@@ -409,8 +409,12 @@ impl<'a> OpenCode<'a> {
 
 impl Agent for OpenCode<'_> {
     async fn models(&self) -> Result<Vec<Model>> {
-        // Every model of every configured provider; a `variant` is the model's effort.
-        let models = self.connect().await?.models().await?;
+        // Every model of every configured provider; a `variant` is the model's effort. The
+        // list is read in the service's own location, whose providers are complete only once
+        // its plugins are active (docs/agents/opencode.md#interface).
+        let svc = self.connect().await?;
+        svc.load_location(None).await?;
+        let models = svc.models().await?;
         Ok(models
             .into_iter()
             .map(|m| Model {
@@ -496,7 +500,7 @@ impl Agent for OpenCode<'_> {
         let svc = self.connect().await?;
         // The service answers a location's first requests before its plugins applied the
         // configuration (docs/agents/opencode.md#interface).
-        svc.load_location(req.cwd).await?;
+        svc.load_location(Some(req.cwd)).await?;
         let mut body = json!({"location": {"directory": req.cwd}});
         let mut model = req
             .settings
@@ -538,7 +542,10 @@ impl Agent for OpenCode<'_> {
         // The session stores its model, variant and rules, and the service applies a change
         // from the next step on, so only the values the send was given are sent, before the
         // message is recorded: a refused change is a plain error
-        // (docs/agents/opencode.md#settings). The prompt has no model field.
+        // (docs/agents/opencode.md#settings). The prompt has no model field. The session keeps
+        // a change the service took even when the message is then refused, so the store takes
+        // it at once (docs/behaviour.md#settings).
+        let h = handle(session_id);
         let change = req.change;
         if change.model.is_some() || change.effort.is_some() {
             let model = if let Some(m) = &change.model {
@@ -553,7 +560,7 @@ impl Agent for OpenCode<'_> {
                     // The default model as the location's configuration sets it, read once
                     // that is applied, as in `start`.
                     let cwd = location(&session, session_id)?;
-                    svc.load_location(&cwd).await?;
+                    svc.load_location(Some(&cwd)).await?;
                     default_model(&svc, &cwd).await?
                 }
             };
@@ -564,15 +571,20 @@ impl Agent for OpenCode<'_> {
                 ..model
             };
             svc.set_model(session_id, &model).await?;
+            self.store.update_settings(&h, |s| {
+                s.model = change.model.clone().or(s.model.take());
+                s.effort = model.variant;
+            })?;
         }
         if change.full_access {
             // The default agent's rules as they are now, read once the location's
             // configuration is applied, as in `start`.
             let cwd = location(&svc.session(session_id).await?, session_id)?;
-            svc.load_location(&cwd).await?;
+            svc.load_location(Some(&cwd)).await?;
             let rules = svc.default_agent_rules(&cwd).await?;
             svc.set_permissions(session_id, &session_rules(&rules, true))
                 .await?;
+            self.store.update_settings(&h, |s| s.full_access = true)?;
         }
         self.submit(&svc, session_id, &req.message, req.steer, deadline)
             .await

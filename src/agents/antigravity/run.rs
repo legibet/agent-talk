@@ -5,6 +5,7 @@
 use crate::agents::Settings;
 use crate::agents::child::Runs;
 use crate::agents::decode::or_default;
+use crate::agents::history::first_line;
 use crate::model::{
     self, AgentError, Approval, ApprovalOutcome, Error, ErrorCode, Result, TurnStatus,
 };
@@ -68,8 +69,16 @@ pub struct StepUpdate {
     step_index: i64,
     /// user_input | agent_response | tool | system_message
     step_type: String,
+    /// ACTIVE | DONE | ERROR
+    #[serde(default, deserialize_with = "or_default")]
+    state: String,
     #[serde(default, deserialize_with = "or_default")]
     text_delta: Option<String>,
+    #[serde(default, deserialize_with = "or_default")]
+    tool_name: String,
+    /// `{name, parameters, output?, error?}`
+    #[serde(default)]
+    tool_info: Value,
 }
 
 /// The `result` event's payload. The event ends the turn whatever its fields hold, and the
@@ -93,8 +102,8 @@ impl RunResult {
         self.0["finished_reason"] == "interrupted"
     }
 
-    /// Tools headless agy denied (not allow-listed in the user's settings.json); passed
-    /// through as `Approval.raw`.
+    /// Tools headless agy denied because they needed a prompt
+    /// (docs/agents/antigravity.md#approvals); passed through as `Approval.raw`.
     fn denied_actions(&self) -> &[Value] {
         self.0["denied_actions"]
             .as_array()
@@ -116,7 +125,25 @@ pub struct Run {
     user_step: Option<i64>,
     /// Text of each agent_response step, in order (deltas joined).
     replies: Vec<(i64, String)>,
+    /// Tool steps that ended in a permission denial, in order.
+    denied_steps: Vec<DeniedStep>,
     pub result: Option<RunResult>,
+}
+
+/// A tool step whose update reported a permission denial: its index and what it ran.
+struct DeniedStep {
+    step: i64,
+    /// The command line, else the tool's name.
+    detail: String,
+}
+
+/// Whether a tool step's `ERROR` update is a permission denial. Every tool error has
+/// `type` `TOOL_ERROR`; only the message tells a denial apart (agy 1.5.5 to 1.5.21:
+/// `permission check failed for unsandboxed "<command>": user denied permission …`).
+fn is_denial(tool_info: &Value) -> bool {
+    tool_info["error"]["message"]
+        .as_str()
+        .is_some_and(|m| m.starts_with("permission check failed"))
 }
 
 impl Run {
@@ -141,6 +168,13 @@ impl Run {
                         _ => self.replies.push((s.step_index, delta.to_string())),
                     }
                 }
+                "tool" if s.state == "ERROR" && is_denial(&s.tool_info) => {
+                    let command = s.tool_info["parameters"]["CommandLine"].as_str();
+                    self.denied_steps.push(DeniedStep {
+                        step: s.step_index,
+                        detail: first_line(command.unwrap_or(&s.tool_name), 120),
+                    });
+                }
                 _ => {}
             },
             Event::Result { result } => self.result = Some(RunResult(result)),
@@ -157,6 +191,11 @@ impl Run {
             .map(|(_, t)| t.trim_end())
             .find(|t| !t.is_empty())
             .map(String::from)
+    }
+
+    /// agy took the message: the run reported the user step.
+    pub fn taken(&self) -> bool {
+        self.user_step.is_some()
     }
 
     pub fn turn_id(&self) -> Option<String> {
@@ -186,26 +225,40 @@ impl Run {
         })
     }
 
-    /// `result.denied_actions` as approvals: the denial ended the turn.
+    /// `result.denied_actions` as approvals, each with the tool step it denied: the denied
+    /// steps' updates pair with the entries in order (docs/agents/antigravity.md#approvals).
+    /// Unless there is exactly one denied step per entry, no step is named.
     pub fn denials(&self, handle: &str, receipt_id: &str) -> Vec<Approval> {
-        let denied = self.result.iter().flat_map(RunResult::denied_actions);
+        let denied = self
+            .result
+            .as_ref()
+            .map_or(&[][..], RunResult::denied_actions);
+        let steps = (self.denied_steps.len() == denied.len()).then_some(&self.denied_steps);
         denied
+            .iter()
             .enumerate()
-            .map(|(i, d)| Approval {
-                handle: handle.into(),
-                turn_id: self.turn_id(),
-                item_id: None,
-                // Antigravity gives no id: the receipt and the position make it unique and
-                // replayable.
-                request_id: json!(format!("{receipt_id}/{i}")),
-                kind: "denied_action".into(),
-                summary: format!(
+            .map(|(i, d)| {
+                let step = steps.map(|s| &s[i]);
+                let action = format!(
                     "denied: {} ({})",
                     d["display_name"].as_str().unwrap_or("tool"),
                     d["action"].as_str().unwrap_or("unknown action")
-                ),
-                outcome: ApprovalOutcome::Denied,
-                raw: d.clone(),
+                );
+                Approval {
+                    handle: handle.into(),
+                    turn_id: self.turn_id(),
+                    item_id: step.map(|s| s.step.to_string()),
+                    // Antigravity gives no id: the receipt and the position make it unique
+                    // and replayable.
+                    request_id: json!(format!("{receipt_id}/{i}")),
+                    kind: "denied_action".into(),
+                    summary: match step {
+                        Some(s) => format!("{action}: {}", s.detail),
+                        None => action,
+                    },
+                    outcome: ApprovalOutcome::Denied,
+                    raw: d.clone(),
+                }
             })
             .collect()
     }
@@ -266,7 +319,16 @@ mod tests {
         r#"{"event":"step_update","step_update":{"conversation_id":"06615f44-46a4-4237-8139-581ebfb0c167","step_index":5,"state":"DONE","step_type":"agent_response","text_delta":"\n","duration_seconds":1.838562,"usage":{"input_tokens":13136,"output_tokens":53,"thinking_tokens":51,"cache_read_tokens":0,"total_tokens":13189}}}"#,
         r#"{"event":"result","result":{"conversation_id":"06615f44-46a4-4237-8139-581ebfb0c167","status":"SUCCESS","response":"I have launched `sleep 25` and will wait for it to finish.\nDONE1\n","duration_seconds":31.833063,"num_turns":1,"usage":{"input_tokens":38285,"output_tokens":376,"thinking_tokens":244,"cache_read_tokens":0,"total_tokens":38661}}}"#,
     ];
-    const DENIED_RESULT: &str = r#"{"event":"result","result":{"conversation_id":"d3a52273-f08b-48af-8990-ad267df0433b","status":"SUCCESS","response":"","duration_seconds":4.4268979999999996,"num_turns":1,"usage":{"input_tokens":12337,"output_tokens":161,"thinking_tokens":49,"cache_read_tokens":0,"total_tokens":12498},"denied_actions":[{"action":"command","display_name":"RunCommand"}]}}"#;
+    // A denied command (agy 1.5.21, Default mode; path shortened, `usage` dropped): the tool
+    // step's `ERROR` update, then a successful `result` with `denied_actions`.
+    const DENIED_RUN: &[&str] = &[
+        r#"{"event":"step_update","step_update":{"conversation_id":"ce6f5bc7-f080-4976-9291-6a2ec3db72dc","step_index":0,"state":"DONE","step_type":"user_input"}}"#,
+        r#"{"event":"step_update","step_update":{"conversation_id":"ce6f5bc7-f080-4976-9291-6a2ec3db72dc","step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"touch /tmp/outside/denied.txt"}}}}"#,
+        r#"{"event":"step_update","step_update":{"conversation_id":"ce6f5bc7-f080-4976-9291-6a2ec3db72dc","step_index":2,"state":"ERROR","step_type":"tool","tool_name":"run_command","duration_seconds":1.350446,"tool_info":{"name":"run_command","parameters":{"CommandLine":"touch /tmp/outside/denied.txt"},"error":{"type":"TOOL_ERROR","message":"permission check failed for unsandboxed \"touch /tmp/outside/denied.txt\": user denied permission to run command:\ntouch /tmp/outside/denied.txt\nDo not attempt to circumvent this denial by rephrasing the command, using alternative tools/scripts (e.g. python, sh, curl), or accessing the same target resource. Proceed without performing this action."}}}}"#,
+        r#"{"event":"result","result":{"conversation_id":"ce6f5bc7-f080-4976-9291-6a2ec3db72dc","status":"SUCCESS","response":"","duration_seconds":9.71167,"num_turns":1,"denied_actions":[{"action":"command","display_name":"Bash"}]}}"#,
+    ];
+    // An ordinary tool error (agy 1.5.x, real line; conversation id and path replaced).
+    const READ_ERROR: &str = r#"{"event":"step_update","step_update":{"conversation_id":"ce6f5bc7-f080-4976-9291-6a2ec3db72dc","step_index":1,"state":"ERROR","step_type":"tool","tool_name":"read_file","duration_seconds":0.39786,"tool_info":{"name":"read_file","parameters":{"Path":"/tmp/demo/prompts.py"},"error":{"type":"TOOL_ERROR","message":"file does not exist"}}}}"#;
     // An invalid model selection: no init, an error result (agy exit 1).
     const MODEL_ERROR: &str = r#"{"event":"result","result":{"conversation_id":"","status":"ERROR","response":"","error":"invalid model selection (--model \"gemini-3.8-flash\" --effort \"bogus\"): invalid --effort \"bogus\" (valid: low, medium, high, xhigh, max)","duration_seconds":0,"num_turns":0,"usage":{"input_tokens":0,"output_tokens":0,"thinking_tokens":0,"cache_read_tokens":0,"total_tokens":0},"finished_reason":"error"}}"#;
 
@@ -294,16 +356,33 @@ mod tests {
         assert_eq!(t.final_text.as_deref(), Some("DONE1"));
         assert!(r.denials("antigravity:x", "r").is_empty());
 
-        let r = run(&[INIT, SLEEP_RUN[0], DENIED_RESULT]);
+        // An ordinary tool error earlier in the turn is not a denied step.
+        let mut lines = vec![INIT, DENIED_RUN[0], READ_ERROR];
+        lines.extend(&DENIED_RUN[1..]);
+        let r = run(&lines);
+        assert_eq!(r.turn("x".into()).unwrap().status, TurnStatus::Completed);
         let a = r.denials("antigravity:x", "r");
         assert_eq!(a.len(), 1);
         assert_eq!(
-            (a[0].outcome, a[0].summary.as_str(), a[0].turn_id.as_deref()),
+            (
+                a[0].outcome,
+                a[0].summary.as_str(),
+                a[0].turn_id.as_deref(),
+                a[0].item_id.as_deref()
+            ),
             (
                 ApprovalOutcome::Denied,
-                "denied: RunCommand (command)",
-                Some("0")
+                "denied: Bash (command): touch /tmp/outside/denied.txt",
+                Some("0"),
+                Some("2")
             )
+        );
+        // Without the denied step's update the denial names no step, not the ordinary error.
+        let r = run(&[INIT, DENIED_RUN[0], READ_ERROR, DENIED_RUN[3]]);
+        let a = r.denials("antigravity:x", "r");
+        assert_eq!(
+            (a[0].summary.as_str(), a[0].item_id.as_deref()),
+            ("denied: Bash (command)", None)
         );
 
         let r = run(&[MODEL_ERROR]);

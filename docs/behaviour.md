@@ -53,8 +53,8 @@ anything reaches the agent.
   agent-talk command or child. So on the agents driven through one child per command (Claude,
   Grok in direct mode, Antigravity, pi, Devin), a send while a turn runs is refused rather than
   queued. A steered send is refused the same way and with the same code, because the caller's
-  remedy is the same: send once the turn ends. `status` reports `steer` as unavailable on the
-  agents where no running turn can be joined.
+  remedy is the same: send once the holder has released the session. `status` reports `steer` as
+  unavailable on the agents where no running turn can be joined.
 
 ## Receipts
 
@@ -91,6 +91,10 @@ checks what is persisted, history or the run log of an agent-talk child, since t
 over, then observes until the turn ends or the deadline passes. `turn.basis` says how the end of a
 turn was established when it was not an end event on agent-talk's own connection.
 
+A turn ends with its own reply. Work it leaves running in the background (an OpenCode background
+subagent, a Claude background task) reports later, in a turn of its own that `read` shows; `wait`
+on the first turn does not cover it.
+
 ## Stopping
 
 `stop` names one turn as `wait` does and interrupts it if it still runs. It is for work that
@@ -109,8 +113,10 @@ corrected request to the same session, which keeps its history and what the turn
   its CLI treats as an interrupt. The agent ends the turn and records it, and `stop` sends
   nothing stronger. When the agent has not ended the turn within 30 seconds, `stop` fails with
   `E_TIMEOUT`, and `wait` reports the outcome later.
-- A `send` can follow at once: where an agent-talk child ran the turn, `stop` returns only once
-  the child has exited and the session lock is free.
+- A `send` can follow at once: where an agent-talk child ran the turn, `stop` returns once the
+  child has exited and the session lock is free. A child that runs on after its turn ended
+  (Claude's background work) is left running, and a send is refused with `E_LOCKED` until it
+  exits.
 - The whole turn ends, messages steered into it included. What happens to messages queued behind
   it and to commands it had started differs between agents and is in each agent's document.
 
@@ -130,7 +136,9 @@ The one other answer is ACP's `cancelled`. When agent-talk ends a turn itself wi
 `session/cancel` (Grok in direct mode, Devin), ACP requires the client to answer every pending
 permission request of that turn with `cancelled`, so agent-talk answers each one still pending,
 and any that arrives later, right after the cancel. `cancelled` approves nothing: the tool does
-not run and the turn ends `cancelled`.
+not run and the turn ends `cancelled`. A request that Grok in direct mode withdrew because its
+agent child shut down (a signal, a closed stdin) is recorded `cancelled` as well: no client
+answered it and its tool did not run.
 
 Each request is recorded with its outcome: `pending`, `declined` (by agent-talk), `resolved` (by
 someone else), `denied` (by the agent CLI itself) or `cancelled`.
@@ -151,9 +159,14 @@ to offer on the user's sessions.
 agent-talk stores the settings of the sessions it started and passes again, on each send, what the
 agent does not keep between turns. Where the agent keeps a change, the user's own client sees it
 too, and the user can change the session there in turn. So a value given to `send` is applied even
-when it equals the stored one, and is refused where any change would be. A change the agent refused
-is taken back from agent-talk's store. On OpenCode, Grok and Devin a change is a separate request
-made before the message; if the message is then refused, the session keeps the change.
+when it equals the stored one, and is refused where any change would be.
+
+agent-talk's store follows what the session took. Where a change travels with the message (Codex,
+Claude, Antigravity, pi, and full access on Grok), the store takes it unless the message is
+refused. Where each setting is a request of its own made before the message (OpenCode, Devin,
+and Grok's model and effort), the session keeps every value the agent took even when a later
+request or the message is refused, and the store takes each value with it. A send that waits
+stores its change when its turn ends and leaves a setting that a later send changed meanwhile.
 
 **Full access** gives a session every permission and no approval prompts. On OpenCode it allows what
 the user's rules would ask and keeps what they deny ([opencode.md](agents/opencode.md#approvals)).
@@ -205,6 +218,7 @@ globally. agent-talk never writes agent configuration or injects itself into a s
 where an agent's API allows per-session servers. It serves `models`, `ls`, `new`, `send`, `read`,
 `wait` and `stop` with the JSON the CLI prints under `--json`; refusals are tool errors, not
 protocol errors. `new` requires `cwd`, because the server's working directory is not the caller's.
+The server leaves out `ls --all` and `read --raw`.
 
 Code-mode clients call tools from a script and pass results on without the model reading them,
 so every tool declares an `outputSchema` generated from the CLI's types and returns

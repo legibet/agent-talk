@@ -66,7 +66,8 @@ agent-talk refuses a message more than three hops down an agent-to-agent chain w
 
 `new --model` and `--effort` choose a session's model and reasoning effort. Without
 `--full-access` the session runs under the agent's own permission settings; with it, the session
-has every permission and no approval prompts (on OpenCode, the user's deny rules still apply).
+has every permission and no approval prompts (on OpenCode, the user's deny rules still apply; on
+Grok CLI, the user's `ask` rules still ask, and agent-talk declines).
 `send` takes the same three options to change them from that message on, but only on sessions
 agent-talk started.
 
@@ -75,13 +76,16 @@ requests, so the agent is told not to ask, and anything that still needs approva
 a session it did not start, approval requests are left to the user; only when agent-talk cancels
 a Grok or Devin turn, at its deadline or on an interrupt, does it answer them `cancelled`, as ACP
 requires.
+
 `agent-talk status` prints what the installed CLIs and running daemons support, and
-[docs/agents/](docs/agents/) describes how each agent is handled.
+[docs/agents/](docs/agents/) describes how each agent is handled. To see what agent-talk does,
+set `AGENT_TALK_LOG=debug` (a `tracing` filter such as `agent_talk=debug` also works); the log
+goes to stderr, at `warn` by default.
 
 The exit code is one of:
 
 - 0: success.
-- 2: the request was refused, with a stable `E_*` error code.
+- 2: the request was refused, with a stable `E_*` error code, or the arguments were invalid.
 - 3: the outcome is unknown. The message may have been delivered, but the command stopped
   waiting because of a timeout, Ctrl-C or SIGTERM. agent-talk does not resend the message, and
   `wait --receipt` reports what happened to it.
@@ -113,9 +117,9 @@ agent's own TUI or app depends on the agent.
   newest branch, so a later message from agent-talk follows the TUI's messages, and the turn
   agent-talk sent before is no longer in the session's context.
 - Devin CLI: no. Devin lets one process open a session at a time, so while a TUI or another
-  client has it open, agent-talk refuses with `E_FOREIGN_LIVE`. Sessions in Devin's default
-  `normal` permission mode are read-only for agent-talk (`E_UNSUPPORTED`), because Devin's ACP
-  interface would switch them to `accept-edits`.
+  client has it open, agent-talk refuses with `E_FOREIGN_LIVE`. Sessions in Devin's `normal`
+  (the default) or `autonomous` permission mode are read-only for agent-talk (`E_UNSUPPORTED`),
+  because Devin's ACP interface would switch them to `accept-edits`.
 
 ## Skill
 

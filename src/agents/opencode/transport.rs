@@ -18,6 +18,11 @@ use std::time::Duration;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Rows per history page.
 const PAGE: u32 = 50;
+/// How long `load_location` waits for a location's plugins; a location loaded in 0.13 to
+/// 2.4 s on opencode 2.4.3.
+const LOAD_TIMEOUT: Duration = Duration::from_secs(10);
+/// The delay between two `plugin.list` reads while a location loads.
+const LOAD_POLL: Duration = Duration::from_millis(50);
 
 #[derive(Deserialize)]
 struct Registration {
@@ -70,7 +75,7 @@ impl ModelRef {
         let (provider, id) = spec.split_once('/').ok_or_else(|| {
             Error::new(
                 ErrorCode::Precondition,
-                format!("--model for OpenCode is <providerID>/<modelID>, got {spec}"),
+                format!("an OpenCode model is <providerID>/<modelID>, got {spec}"),
             )
         })?;
         Ok(ModelRef {
@@ -272,7 +277,7 @@ impl Service {
     }
 
     /// Send a request; a status other than success is an error.
-    async fn respond(&self, b: reqwest::RequestBuilder) -> Result<reqwest::Response> {
+    async fn send_checked(&self, b: reqwest::RequestBuilder) -> Result<reqwest::Response> {
         let resp = b.send().await.map_err(|e| {
             // reqwest's Display stops at "error sending request"; the io cause below it
             // (connection refused, operation not permitted) is what tells the failures apart.
@@ -297,7 +302,7 @@ impl Service {
 
     /// Send a request and decode its JSON body (an empty body reads as `null`).
     async fn call<T: DeserializeOwned>(&self, b: reqwest::RequestBuilder) -> Result<T> {
-        let resp = self.respond(b).await?;
+        let resp = self.send_checked(b).await?;
         let path = resp.url().path().to_owned();
         let body = resp
             .text()
@@ -346,23 +351,6 @@ impl Service {
             )
             .await?;
         Ok((page.data, page.cursor.next))
-    }
-
-    /// The id of the newest user message behind a history page's `cursor` toward older rows
-    /// (a cursor is an anchor row plus a direction; `type` filters any cursor read; observed
-    /// on opencode 2.0.22).
-    pub async fn user_before(&self, session_id: &str, cursor: &str) -> Result<Option<String>> {
-        let page: List<Id> = self
-            .get(
-                &format!("/api/session/{session_id}/message"),
-                &[
-                    ("cursor", cursor.into()),
-                    ("type", "user".into()),
-                    ("limit", "1".into()),
-                ],
-            )
-            .await?;
-        Ok(page.data.into_iter().next().map(|u| u.id))
     }
 
     /// The ids of the messages waiting in a session's inbox.
@@ -415,6 +403,8 @@ impl Service {
     }
 
     /// One page of sessions, newest first (`page_query`), and the cursor of the next one.
+    /// The service also returns a cursor with the last page, whose next page is empty
+    /// (opencode 2.4.3), so a page shorter than `limit` has none.
     pub async fn sessions(
         &self,
         limit: u32,
@@ -429,8 +419,16 @@ impl Service {
         if top_level {
             q.push(("parentID", "null".into()));
         }
-        let page: List<SessionInfo> = self.get("/api/session", &q).await?;
-        Ok((page.data, page.cursor.next))
+        // Read as `Value`, so that a skipped entry does not shorten the page.
+        let page: List<Value> = self.get("/api/session", &q).await?;
+        let full = u32::try_from(page.data.len()).map_or(true, |n| n >= limit);
+        let next = page.cursor.next.filter(|_| full);
+        let sessions = page
+            .data
+            .into_iter()
+            .filter_map(|v| SessionInfo::deserialize(v).ok())
+            .collect();
+        Ok((sessions, next))
     }
 
     pub async fn session(&self, session_id: &str) -> Result<SessionInfo> {
@@ -513,21 +511,42 @@ impl Service {
             })
     }
 
-    /// Wait until the location's plugins are active, and with them its configuration:
-    /// `integration.list` returns then up to 2.2.0, `model.default` on 2.2.7
-    /// (docs/agents/opencode.md#interface).
-    pub async fn load_location(&self, directory: &str) -> Result<()> {
-        self.send(
-            self.request(reqwest::Method::GET, "/api/integration")
-                .query(&[("location[directory]", directory)]),
-        )
-        .await?;
-        self.default_model(directory).await.map(drop)
+    /// Wait until the plugins of `directory`, or of the service's own location for `None`,
+    /// are active, and with them the location's agents and providers: the service answers a
+    /// location's first requests before then, and `plugin.list` stays empty until then
+    /// (docs/agents/opencode.md#interface). Nothing is created or sent before this returns.
+    pub async fn load_location(&self, directory: Option<&str>) -> Result<()> {
+        let query: Vec<(&str, String)> = directory
+            .map(|d| ("location[directory]", d.to_string()))
+            .into_iter()
+            .collect();
+        // The cap bounds the request in flight too.
+        let poll = async {
+            loop {
+                let plugins: List<IgnoredAny> = self.get("/api/plugin", &query).await?;
+                if !plugins.data.is_empty() {
+                    return Ok(());
+                }
+                tokio::time::sleep(LOAD_POLL).await;
+            }
+        };
+        tokio::time::timeout(LOAD_TIMEOUT, poll)
+            .await
+            .unwrap_or_else(|_| {
+                Err(Error::new(
+                    ErrorCode::Transport,
+                    format!(
+                        "the OpenCode service did not finish loading {} within {} s; no session was created and no message was sent",
+                        directory.unwrap_or("its own location"),
+                        LOAD_TIMEOUT.as_secs()
+                    ),
+                ))
+            })
     }
 
     pub async fn events(&self) -> Result<Events> {
         let resp = self
-            .respond(
+            .send_checked(
                 self.request(reqwest::Method::GET, "/api/event")
                     .timeout(Duration::from_secs(60 * 60 * 24)),
             )

@@ -54,20 +54,8 @@ struct Incoming {
     params: Value,
     result: Option<Value>,
     /// Kept raw: an error object that does not fit JSON-RPC's shape still answers its
-    /// request (`agent_error`).
+    /// request (`AgentError::from_value`).
     error: Option<Value>,
-}
-
-/// The agent's error object; one without an integer code or a message keeps what it has,
-/// with the whole object as data.
-fn agent_error(e: Value) -> AgentError {
-    AgentError::deserialize(&e).unwrap_or_else(|_| AgentError {
-        code: e["code"].as_i64().unwrap_or_default(),
-        message: e["message"]
-            .as_str()
-            .map_or_else(|| e.to_string(), String::from),
-        data: Some(e),
-    })
 }
 
 #[derive(Default)]
@@ -419,7 +407,7 @@ async fn read_loop(
                     .remove(&id);
                 if let Some(w) = waiter {
                     let _ = w.send(match msg.error {
-                        Some(e) => Err(agent_error(e)),
+                        Some(e) => Err(AgentError::from_value(e)),
                         None => Ok(msg.result.unwrap_or(Value::Null)),
                     });
                 }

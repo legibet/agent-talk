@@ -9,7 +9,7 @@ use crate::agents::{Settings, TurnRef, Wait};
 use crate::model::{self, Caller, Error, ErrorCode, Outcome};
 use crate::ops::{
     self, DEFAULT_TIMEOUT, LS_LIMIT, LsArgs, MODELS_LIMIT, Models, ModelsArgs, NewArgs, READ_LIMIT,
-    Read, ReadArgs, SendArgs, Sessions, StopArgs, WaitArgs, caller_from_handle, env_var,
+    Read, ReadArgs, SendArgs, Sessions, StopArgs, WaitArgs, env_var, pinned_caller,
 };
 use crate::store::Store;
 use rmcp::handler::server::tool::schema_for_type;
@@ -26,7 +26,6 @@ use std::path::PathBuf;
 use std::time::Duration;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
-use tokio::time::Instant;
 use tokio_util::task::TaskTracker;
 
 const INSTRUCTIONS: &str = "\
@@ -141,7 +140,7 @@ fn wait_for(wait: Option<bool>, timeout_s: Option<u64>) -> (Wait, oneshot::Recei
     let (keeper, kept) = oneshot::channel();
     let wait = if wait.unwrap_or(false) {
         let timeout = timeout_s.map_or(DEFAULT_TIMEOUT, Duration::from_secs);
-        Wait::Turn(Instant::now() + timeout)
+        Wait::Turn(ops::deadline(timeout))
     } else {
         Wait::Accepted(Some(keeper))
     };
@@ -515,11 +514,7 @@ impl ServerHandler for Server {
 /// kept turns included, have ended (docs/behaviour.md#mcp-server).
 pub async fn serve(caller_arg: Option<String>) -> model::Result<()> {
     // Reject a malformed handle before accepting requests.
-    let pinned = caller_arg
-        .or_else(|| env_var("AGENT_TALK_CALLER"))
-        .as_deref()
-        .map(caller_from_handle)
-        .transpose()?;
+    let pinned = pinned_caller(caller_arg)?;
     let env = [
         ("GROK_SESSION_ID", "grok"),
         ("CLAUDE_CODE_SESSION_ID", "claude"),

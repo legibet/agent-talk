@@ -8,30 +8,31 @@
 //! running when the command stops observing, and its pid is recorded, as for Claude.
 //!
 //! History comes from Antigravity's files under `~/.gemini/antigravity-cli/`: the per-
-//! conversation `brain/<id>/.system_generated/logs/transcript.jsonl` (lossy, see
+//! conversation `brain/<id>/.system_generated/logs/transcript_full.jsonl` (lossy, see
 //! `TRANSCRIPT_LOSSES`), the shared `conversation_summaries.db` (read-only) and
 //! `presence/<id>.lock`, which the process that has a conversation open keeps flocked. agy
 //! itself ignores that lock, so agent-talk refuses to write while it is held.
 //!
-//! Approvals: headless agy denies every tool the user's `settings.json` does not allow and
-//! ends the turn; nothing is pending and there is nothing to answer. The denials arrive as
-//! `result.denied_actions` and are recorded as `denied`.
+//! Approvals: headless agy decides by the user's Agent Mode and permission rules, and denies
+//! what would need a prompt, which ends the turn; nothing is pending and there is nothing to
+//! answer. The denials arrive as `result.denied_actions` and are recorded as `denied`, each
+//! with the tool step it denied.
 
 mod run;
 mod transcript;
 
-use self::run::{Event, Run, agent_error, args, decode, wait_init};
+use self::run::{Run, agent_error, args, decode, wait_init};
 use self::transcript::{
     ends_with_reply, load, messages, preview, span_reply, turn_span, user_input,
 };
 use crate::agents::child::{Runs, agent_cmd, cli_version, lock, pid_alive, tail};
-use crate::agents::history::{ReadPage, ReadQuery, cut};
+use crate::agents::history::{Cut, ReadPage, ReadQuery};
 use crate::agents::lifecycle::{
-    bounded, note_waiting, record, reject, reject_unstarted, settle, stop_receipt, wait_receipt,
+    bounded, note_waiting, record, reject_unstarted, settle, stop_receipt, wait_receipt,
 };
 use crate::agents::{
     Agent, AgentStatus, Check, ListFilter, Operation, SendRequest, Settings, StartRequest, TurnRef,
-    Wait,
+    Wait, keyset_page,
 };
 use crate::model::{
     self, Approval, Error, ErrorCode, History, Loaded, Model, Observations, Outcome, Page,
@@ -52,7 +53,7 @@ use tokio::time::Instant;
 const SECOND_WRITER: &str = "agy has no lock between writers: a second process on the same conversation overwrites its steps by index and silently drops messages";
 
 /// What the transcript cannot show, attached to every turn derived from it.
-const TRANSCRIPT_LOSSES: &str = "steps that never ran are absent (agy 1.2.16 also left out denied tool steps; 1.2.17 writes them as ERROR), a tool step written as RUNNING is never updated, long content is truncated, and two writers leave duplicate step indices";
+const TRANSCRIPT_LOSSES: &str = "steps that never ran or were interrupted are absent, a tool step written as RUNNING is never updated, long tool output is cut, steps a TUI rewind removed stay, and two writers or a rewind leave duplicate step indices";
 
 pub struct Antigravity<'a> {
     store: &'a Store,
@@ -76,22 +77,6 @@ fn check_id(id: &str) -> Result<()> {
     })
 }
 
-/// agy starts a new conversation, with a warning only, when it does not find the id
-/// (docs/agents/antigravity.md#sessions-and-history). Nothing reached the requested
-/// conversation: the receipt is rejected with this error, so a later `wait` does not take
-/// the other conversation's turn for it.
-fn mismatch(ran_in: &str, wanted: &str) -> Error {
-    Error::new(
-        ErrorCode::Precondition,
-        format!(
-            "agy ran the message in conversation {} instead of {} (agy starts a new conversation when it does not find the id); see {}",
-            handle(ran_in),
-            handle(wanted),
-            handle(ran_in)
-        ),
-    )
-}
-
 /// Whether the run log has the `result` that ends its turn.
 fn ended(log: &Path) -> bool {
     Run::from_log(log).result.is_some()
@@ -99,38 +84,27 @@ fn ended(log: &Path) -> bool {
 
 /// What this command observes of the `agy -p` run it started.
 struct RunWatch {
-    /// The conversation the run must be in.
-    id: String,
     receipt_id: String,
     run: Run,
 }
 
 impl RunWatch {
-    /// Apply one run-log line: refuse a run in another conversation, accept the receipt
-    /// on the user step. Whether agy has taken the message.
+    /// Apply one run-log line, accepting the receipt on the user step. Whether agy has
+    /// taken the message.
     fn on_event(&mut self, store: &Store, line: &str) -> Result<bool> {
         let ev = match decode(line) {
             Ok(ev) => ev,
             Err(e) => {
                 tracing::warn!("undecodable line from agy ({e}): {line}");
-                return Ok(self.run.turn_id().is_some());
+                return Ok(self.run.taken());
             }
         };
-        if let Event::Init { conversation_id } = &ev
-            && *conversation_id != self.id
-        {
-            return Err(reject(
-                store,
-                &self.receipt_id,
-                mismatch(conversation_id, &self.id),
-            ));
-        }
-        let accepted = self.run.turn_id().is_some();
+        let accepted = self.run.taken();
         self.run.apply(ev);
         if !accepted && let Some(t) = self.run.turn_id() {
             store.accept(&self.receipt_id, None, Some(&t), None)?;
         }
-        Ok(self.run.turn_id().is_some())
+        Ok(self.run.taken())
     }
 }
 
@@ -141,8 +115,8 @@ struct Summary {
     /// `YYYY-MM-DD HH:MM:SS.ffffff+00:00`; sorts as text.
     modified: String,
     cwd: Option<String>,
-    /// CASCADE_RUN_STATUS_IDLE | CASCADE_RUN_STATUS_RUNNING; empty on rows agy has not
-    /// rewritten since an older version.
+    /// CASCADE_RUN_STATUS_IDLE | CASCADE_RUN_STATUS_RUNNING, or empty (the column's default,
+    /// which some rows hold).
     status: String,
 }
 
@@ -150,8 +124,8 @@ struct Summary {
 /// (docs/agents/antigravity.md#writers-and-liveness).
 const RUNNING: &str = "CASCADE_RUN_STATUS_RUNNING";
 
-/// How long after a turn's process freed the presence lock the status can still say RUNNING
-/// (5 to 30 ms on agy 1.5.5), with a margin.
+/// How long after a turn's process freed the presence lock the status can still say RUNNING,
+/// with a margin (docs/agents/antigravity.md#sending-and-turn-end).
 const STATUS_LAG: Duration = Duration::from_millis(200);
 
 const SUMMARY_COLUMNS: &str = "conversation_id, title, last_modified_time, workspace_uris, status";
@@ -200,7 +174,9 @@ impl<'a> Antigravity<'a> {
         Antigravity {
             store,
             dir: home.join(".gemini/antigravity-cli"),
-            runs: Runs::new("agy", "antigravity"),
+            // SIGINT ends the turn with a `result` whose `finished_reason` is `interrupted`
+            // (docs/agents/antigravity.md#sending-and-turn-end).
+            runs: Runs::new("agy", "antigravity", "result", ended, Signal::INT),
         }
     }
 
@@ -208,7 +184,7 @@ impl<'a> Antigravity<'a> {
         self.dir
             .join("brain")
             .join(id)
-            .join(".system_generated/logs/transcript.jsonl")
+            .join(".system_generated/logs/transcript_full.jsonl")
     }
 
     /// `conversation_summaries.db`, read-only in place; `None` when agy never ran. The db
@@ -231,15 +207,14 @@ impl<'a> Antigravity<'a> {
         Ok(Some(db))
     }
 
-    /// Every summary row, newest first (id as tie-breaker).
+    /// Every summary row, in no order.
     fn summaries(&self) -> Result<Vec<Summary>> {
         let Some(db) = self.summaries_db()? else {
             return Ok(Vec::new());
         };
         let rows = db
             .prepare(&format!(
-                "SELECT {SUMMARY_COLUMNS} FROM conversation_summaries
-                 ORDER BY last_modified_time DESC, conversation_id ASC"
+                "SELECT {SUMMARY_COLUMNS} FROM conversation_summaries"
             ))
             .and_then(|mut stmt| stmt.query_map([], summary_row)?.collect())
             .map_err(|e| Error::transport("conversation_summaries.db", e))?;
@@ -263,8 +238,8 @@ impl<'a> Antigravity<'a> {
         Ok(row)
     }
 
-    /// An unknown `--conversation` id silently starts a new conversation, so `send`
-    /// requires the conversation's database or summary row first.
+    /// `send` runs in the conversation's workspace and `read` reads its transcript, so both
+    /// require the conversation's database or summary row first.
     fn require_conversation(&self, id: &str) -> Result<Option<Summary>> {
         let summary = self.summary(id)?;
         let db = self.dir.join("conversations").join(format!("{id}.db"));
@@ -272,7 +247,7 @@ impl<'a> Antigravity<'a> {
             return Err(Error::new(
                 ErrorCode::Precondition,
                 format!(
-                    "no Antigravity conversation {} ({} and its summary row are absent); agy would silently start a new conversation instead",
+                    "no Antigravity conversation {} ({} and its summary row are absent)",
                     handle(id),
                     db.display()
                 ),
@@ -321,16 +296,10 @@ impl<'a> Antigravity<'a> {
         }
     }
 
-    /// Of the conversation's recorded agy processes, the pid of one still running its
-    /// turn: its run log has no `result` yet.
-    fn own_run(&self, procs: &[(String, u32)]) -> Option<u32> {
-        self.runs.running(procs, ended)
-    }
-
     /// Refuse while anything else has the conversation open. agent-talk's own children are
     /// classified by its `processes` table; flock does not name the holder.
     fn refuse_live(&self, id: &str) -> Result<()> {
-        if let Some(pid) = self.own_run(&self.store.processes(&handle(id))?) {
+        if let Some(pid) = self.runs.running(&self.store.processes(&handle(id))?) {
             return Err(Error::new(
                 ErrorCode::Locked,
                 format!(
@@ -370,14 +339,9 @@ impl<'a> Antigravity<'a> {
             return Err(reject_unstarted(self.store, receipt_id, e));
         };
         let Some(turn) = run.turn(h.to_string()) else {
-            let turn = self.runs.exited_turn(
-                self.store,
-                receipt_id,
-                h.to_string(),
-                turn_id,
-                "result",
-                status,
-            )?;
+            let turn =
+                self.runs
+                    .exited_turn(self.store, receipt_id, h.to_string(), turn_id, status)?;
             return Ok((turn, Vec::new()));
         };
         let approvals = run.denials(h, receipt_id);
@@ -393,12 +357,12 @@ impl<'a> Antigravity<'a> {
     /// conversation lock.
     async fn execute(
         &self,
+        h: String,
         mut child: Child,
         mut watch: RunWatch,
         prompt: &str,
         deadline: Option<Instant>,
     ) -> Result<Outcome> {
-        let h = handle(&watch.id);
         let log = self.runs.log(&watch.receipt_id);
         if let Some(pid) = child.id() {
             self.store.insert_process(&watch.receipt_id, &h, pid)?;
@@ -560,9 +524,14 @@ fn session_state(own_run: bool, held: Option<bool>, running: bool) -> (SessionSt
     (state, loaded)
 }
 
-/// `agy models` output: one line per model and effort, `gemini-3.8-flash-low\tGemini 3.8
-/// Flash (Low)`. `--model` takes the alias before the effort suffix, with that `--effort`
+/// The `--effort` levels agy accepts (`agy --help`).
+const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+
+/// `agy models` output: one line per model and effort, `gemini-4-neon-low\tGemini 4 Neon
+/// (Low)`. `--model` takes the alias before the effort suffix, with that `--effort`
 /// (docs/agents/antigravity.md#interface), so the lines fold into the alias with its efforts.
+/// A line whose parentheses name no effort level (`gemini-pro-orchestrator-neon\tOrchestrator
+/// (Neon)`) is a model of its own that takes no `--effort`.
 fn parse_models(out: &str) -> Vec<Model> {
     let mut models: Vec<Model> = Vec::new();
     for line in out.lines() {
@@ -573,7 +542,8 @@ fn parse_models(out: &str) -> Vec<Model> {
             .trim()
             .rsplit_once(" (")
             .and_then(|(_, e)| e.strip_suffix(')'))
-            .map(str::to_lowercase);
+            .map(str::to_lowercase)
+            .filter(|e| EFFORTS.contains(&e.as_str()));
         let alias = effort
             .as_deref()
             .and_then(|e| id.strip_suffix(e)?.strip_suffix('-'));
@@ -633,7 +603,10 @@ impl Agent for Antigravity<'_> {
                 Operation::new("stop", &Ok(())),
                 Operation::new(
                     "steer",
-                    &Err("Antigravity CLI cannot add a message to a running turn".into()),
+                    &Err(
+                        "agy -p, which agent-talk runs, cannot add a message to a running turn"
+                            .into(),
+                    ),
                 ),
                 Operation::new(
                     "name",
@@ -654,23 +627,12 @@ impl Agent for Antigravity<'_> {
             .into_iter()
             .filter(|r| filter.cwd.is_none() || r.cwd.as_deref() == filter.cwd)
             .collect();
-        // Cursor: `<last_modified_time>|<id>` of the last row of the previous page.
-        if let Some(c) = cursor {
-            let (t, id) = c.split_once('|').ok_or_else(|| {
-                Error::new(ErrorCode::Precondition, format!("invalid cursor {c}"))
-            })?;
-            rows.retain(|r| r.modified.as_str() < t || (r.modified == t && r.id.as_str() > id));
-        }
-        let more = rows.len() > limit as usize;
-        rows.truncate(limit as usize);
-        let next_cursor = more
-            .then(|| rows.last().map(|r| format!("{}|{}", r.modified, r.id)))
-            .flatten();
+        let next_cursor = keyset_page(&mut rows, limit, cursor, |r| (&r.modified, &r.id))?;
         let mut items = Vec::new();
         for row in rows {
             let h = handle(&row.id);
             let owned = self.store.is_owned(&h)?;
-            let own_run = self.own_run(&self.store.processes(&h)?).is_some();
+            let own_run = self.runs.running(&self.store.processes(&h)?).is_some();
             // A lock error leaves this row unknown rather than failing the whole listing
             // (`send` treats it as fatal).
             let held = self.presence_held(&row.id).ok();
@@ -704,7 +666,7 @@ impl Agent for Antigravity<'_> {
         if req.name.is_some() {
             return Err(Error::new(
                 ErrorCode::Unsupported,
-                "Antigravity has no title interface outside its TUI (/rename); start without --name",
+                "Antigravity has no title interface outside its TUI (/rename); start without a name",
             ));
         }
         let receipt_id = uuid::Uuid::new_v4().to_string();
@@ -742,11 +704,10 @@ impl Agent for Antigravity<'_> {
             message: &req.message,
         })?;
         let watch = RunWatch {
-            id,
             receipt_id,
             run: Run::default(),
         };
-        self.execute(child, watch, req.message.delivered, deadline)
+        self.execute(h, child, watch, req.message.delivered, deadline)
             .await
     }
 
@@ -772,11 +733,10 @@ impl Agent for Antigravity<'_> {
             .spawn(agent_cmd("agy").args(&args), &cwd, &receipt_id)
             .map_err(|e| reject_unstarted(self.store, &receipt_id, e))?;
         let watch = RunWatch {
-            id: id.to_string(),
             receipt_id,
             run: Run::default(),
         };
-        self.execute(child, watch, req.message.delivered, deadline)
+        self.execute(h, child, watch, req.message.delivered, deadline)
             .await
     }
 
@@ -785,19 +745,14 @@ impl Agent for Antigravity<'_> {
         self.require_conversation(id)?;
         let h = handle(id);
         let lines = load(&self.transcript_path(id))?;
-        let mut cut = cut(q, q.cursor.as_deref(), messages(&lines), lines.len(), false)?;
+        let mut cut = Cut::local(q, messages(&lines), lines.len())?;
         for (_, m) in &mut cut.messages {
             if m.role == Role::User && m.from.is_none() {
                 m.from = self.store.sender_by_turn(&h, &m.turn_id)?;
             }
         }
-        Ok(ReadPage {
-            messages: Page {
-                next_cursor: cut.cursor_item().map(|(_, m)| m.item_id.clone()),
-                items: cut.messages.into_iter().map(|(_, m)| m).collect(),
-            },
-            raw: lines[cut.records].iter().map(|l| l.raw.clone()).collect(),
-        })
+        let raw = lines[cut.records.clone()].iter().map(|l| l.raw.clone());
+        Ok(cut.into_page(raw.collect()))
     }
 
     async fn wait(&self, id: &str, target: &TurnRef, deadline: Instant) -> Result<Outcome> {
@@ -828,11 +783,6 @@ impl Agent for Antigravity<'_> {
                     // after that is complete.
                     let pid = self.store.process(r)?.filter(|&p| pid_alive(p));
                     let run = Run::from_log(log);
-                    if let Some(c) = &run.conversation_id
-                        && c != id
-                    {
-                        return Err(reject(self.store, r, mismatch(c, id)));
-                    }
                     if unaccepted && let Some(t) = run.turn_id() {
                         self.store.accept(r, None, Some(&t), None)?;
                         unaccepted = false;
@@ -883,55 +833,16 @@ impl Agent for Antigravity<'_> {
         )
     }
 
-    /// SIGINT to the agy process of the turn, which ends it with a `result` whose
-    /// `finished_reason` is `interrupted` (docs/agents/antigravity.md#sending-and-turn-end).
     async fn stop(&self, id: &str, target: &TurnRef) -> Result<()> {
         check_id(id)?;
         let receipt = stop_receipt(self.store, &handle(id), target)?;
-        self.runs
-            .stop(self.store, &receipt, Signal::INT, ended)
-            .await
+        self.runs.stop(self.store, &receipt).await
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A run agy started in another conversation is refused and its receipt rejected, so
-    /// a later `wait` does not take that conversation's turn for it.
-    #[test]
-    fn mismatched_conversation_is_refused() {
-        use crate::agents::Outgoing;
-        use crate::model::{Caller, ReceiptState};
-
-        let s = Store::memory();
-        s.insert_intent(&NewIntent {
-            receipt_id: "r",
-            handle: "antigravity:11111111-2222-3333-4444-555555555555",
-            client_msg_id: "c",
-            message: &Outgoing {
-                text: "x",
-                delivered: "x",
-                from: &Caller::UNKNOWN,
-                depth: 0,
-            },
-        })
-        .unwrap();
-        let mut w = RunWatch {
-            id: "11111111-2222-3333-4444-555555555555".into(),
-            receipt_id: "r".into(),
-            run: Run::default(),
-        };
-        let init = r#"{"event":"init","conversation_id":"06615f44-46a4-4237-8139-581ebfb0c167","init":{}}"#;
-        let e = w.on_event(&s, init).unwrap_err();
-        assert_eq!(e.code, ErrorCode::Precondition);
-        assert!(e.message.contains("06615f44") && e.message.contains("11111111"));
-        assert_eq!(
-            s.receipt("r").unwrap().unwrap().state,
-            ReceiptState::Rejected
-        );
-    }
 
     /// A run that never took the message rejects its receipt; one that took it but has no
     /// `result` failed when the process exited unsuccessfully, else its outcome is unknown.
@@ -1035,8 +946,8 @@ mod tests {
 
     #[test]
     fn models_fold_efforts_into_aliases() {
-        // Literal `agy models` stdout (agy 1.3.4).
-        let out = "gemini-3.8-flash-high\tGemini 3.8 Flash (High)\ngemini-3.8-flash-medium\tGemini 3.8 Flash (Medium)\ngemini-3.8-flash-low\tGemini 3.8 Flash (Low)\nclaude-opus-5-5-low\tClaude Opus 5.5 (Low)\nclaude-opus-5-5-medium\tClaude Opus 5.5 (Medium)\nclaude-opus-5-5-high\tClaude Opus 5.5 (High)\ngpt-oss-120b-medium\tGPT-OSS 120B (Medium)\n";
+        // Literal `agy models` stdout (agy 1.5.21).
+        let out = "gemini-4-neon-high\tGemini 4 Neon (High)\ngemini-4-neon-xhigh\tGemini 4 Neon (XHigh)\ngemini-4-neon-medium\tGemini 4 Neon (Medium)\ngemini-4-neon-low\tGemini 4 Neon (Low)\ngemini-4-carbon-medium\tGemini 4 Carbon (Medium)\ngemini-4-carbon-high\tGemini 4 Carbon (High)\ngemini-4-carbon-low\tGemini 4 Carbon (Low)\ngemini-4-hydrogen-high\tGemini 4 Hydrogen (High)\ngemini-4-hydrogen-xhigh\tGemini 4 Hydrogen (XHigh)\ngemini-4-hydrogen-medium\tGemini 4 Hydrogen (Medium)\ngemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)\ngemini-pro-orchestrator-neon\tOrchestrator (Neon)\ngemini-pro-orchestrator\tOrchestrator (Carbon)\ngemini-pro-orchestrator-argon\tOrchestrator (Argon)\nclaude-opus-5-5-low\tClaude Opus 5.5 (Low)\nclaude-opus-5-5-medium\tClaude Opus 5.5 (Medium)\nclaude-opus-5-5-high\tClaude Opus 5.5 (High)\nclaude-sonnet-5-5-low\tClaude Sonnet 5.5 (Low)\nclaude-sonnet-5-5-medium\tClaude Sonnet 5.5 (Medium)\nclaude-sonnet-5-5-high\tClaude Sonnet 5.5 (High)\n";
         let models: Vec<(String, Vec<String>)> = parse_models(out)
             .into_iter()
             .map(|m| (m.id, m.efforts))
@@ -1050,13 +961,16 @@ mod tests {
         assert_eq!(
             models,
             [
-                row("gemini-3.8-flash", &["high", "medium", "low"]),
+                row("gemini-4-neon", &["high", "xhigh", "medium", "low"]),
+                row("gemini-4-carbon", &["medium", "high", "low"]),
+                row("gemini-4-hydrogen", &["high", "xhigh", "medium", "low"]),
+                row("gemini-pro-orchestrator-neon", &[]),
+                row("gemini-pro-orchestrator", &[]),
+                row("gemini-pro-orchestrator-argon", &[]),
                 row("claude-opus-5-5", &["low", "medium", "high"]),
-                row("gpt-oss-120b", &["medium"]),
+                row("claude-sonnet-5-5", &["low", "medium", "high"]),
             ]
         );
-        // A line without an effort suffix keeps its id.
-        assert_eq!(parse_models("some-model\tSome Model\n")[0].id, "some-model");
     }
 
     #[test]

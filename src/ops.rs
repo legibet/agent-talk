@@ -26,6 +26,8 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(30);
 /// Agent-to-agent hops allowed before a message is refused
 /// (docs/behaviour.md#provenance-and-hops).
 pub const MAX_HOPS: u32 = 3;
+/// A deadline no turn reaches: a hundred years.
+const UNREACHED: Duration = Duration::from_secs(100 * 365 * 24 * 3600);
 pub const LS_LIMIT: u32 = 25;
 pub const READ_LIMIT: usize = 20;
 pub const MODELS_LIMIT: usize = 50;
@@ -139,7 +141,7 @@ pub struct Read {
 
 pub async fn status(store: &Store, sender: Caller) -> Status {
     let adapters = Adapter::all(store);
-    let agents = join_all(adapters.iter().map(super::agents::Agent::status)).await;
+    let agents = join_all(adapters.iter().map(Agent::status)).await;
     Status { agents, sender }
 }
 
@@ -166,7 +168,7 @@ pub async fn ls(store: &Store, a: LsArgs) -> Result<Sessions> {
     if a.cursor.is_some() {
         return Err(Error::new(
             ErrorCode::Precondition,
-            "--cursor belongs to one agent; pass --agent with it",
+            "a cursor belongs to one agent; pass that agent with it",
         ));
     }
     let adapters = Adapter::all(store);
@@ -219,8 +221,7 @@ pub async fn send(store: &Store, a: SendArgs) -> Result<Outcome> {
     // Settings change only on sessions agent-talk started, and for a turn of their own. A
     // given value is applied even when it equals the stored one: the store holds what
     // agent-talk set, not what the user set in their own client since
-    // (docs/behaviour.md#settings). The change is recorded first and taken back if the agent
-    // refused the message, so a refused value is not passed again.
+    // (docs/behaviour.md#settings).
     let current = store.settings(&a.handle)?;
     let change = a.settings;
     if current.is_none() && !change.is_empty() {
@@ -232,17 +233,11 @@ pub async fn send(store: &Store, a: SendArgs) -> Result<Outcome> {
     if a.steer && !change.is_empty() {
         return Err(Error::new(
             ErrorCode::Precondition,
-            "--steer may join a running turn, which a settings change cannot reach; send the change without it",
+            "a steered message may join a running turn, which a settings change cannot reach; send the change without steer",
         ));
     }
     let depth = hop_depth(store, &a.from)?;
     let settings = current.as_ref().map(|c| c.with(&change));
-    // Written only when the store changes, so a repeated value neither overwrites nor takes
-    // back what a concurrent send stored.
-    let updated = settings.as_ref().filter(|s| Some(*s) != current.as_ref());
-    if let Some(s) = updated {
-        store.set_settings(&a.handle, s)?;
-    }
     let delivered = delivered(&a.from, &a.text);
     let req = SendRequest {
         message: Outgoing {
@@ -260,17 +255,22 @@ pub async fn send(store: &Store, a: SendArgs) -> Result<Outcome> {
         // (docs/behaviour.md#sending).
         if a.steer && matches!(e.code, ErrorCode::Locked | ErrorCode::ForeignLive) {
             e.message
-                .push_str("; --steer cannot join a turn another process holds");
+                .push_str("; a steered message cannot join a turn another process holds");
         }
         e
     });
-    if let Err(e) = &res
-        && let (Some(c), Some(_)) = (&current, updated)
-        && e.receipt
-            .as_ref()
-            .is_none_or(|r| r.state == ReceiptState::Rejected)
+    // A message the agent took, or may have taken, carried the change to the session. Where
+    // a change is a request of its own (OpenCode, Grok, Devin), the adapter has already stored
+    // each value the agent accepted, which stays when the message is refused; that value, or
+    // one a later send stored while this one waited, is kept (docs/behaviour.md#settings).
+    let refused = matches!(&res, Err(e) if e.receipt.as_ref().is_none_or(|r| r.state == ReceiptState::Rejected));
+    if !refused
+        && let Some(read) = &current
+        && !change.is_empty()
+        && let Err(store_err) = store.update_settings(&a.handle, |s| s.apply_unmoved(read, &change))
     {
-        store.set_settings(&a.handle, c)?;
+        // The send's own outcome is what the caller needs.
+        tracing::warn!("settings of {}: {store_err}", a.handle);
     }
     let mut o = res?;
     o.from = Some(a.from);
@@ -341,10 +341,14 @@ fn split_handle(handle: &str) -> Result<(&str, &str)> {
     }
 }
 
-/// A sender named by a handle (`--from`, `--caller`, AGENT_TALK_CALLER).
-pub fn caller_from_handle(h: &str) -> Result<Caller> {
-    split_handle(h)?;
-    Ok(Caller::agent(h))
+/// The sender pinned by `explicit` (`--from`, `--caller`), else by AGENT_TALK_CALLER
+/// (docs/behaviour.md#provenance-and-hops).
+pub fn pinned_caller(explicit: Option<String>) -> Result<Option<Caller>> {
+    let Some(h) = explicit.or_else(|| env_var("AGENT_TALK_CALLER")) else {
+        return Ok(None);
+    };
+    split_handle(&h)?;
+    Ok(Some(Caller::agent(&h)))
 }
 
 /// A non-empty environment variable.
@@ -358,8 +362,11 @@ fn absolute(p: &Path) -> Result<String> {
         .map_err(|e| Error::new(ErrorCode::Precondition, format!("{}: {e}", p.display())))
 }
 
-fn deadline(after: Duration) -> Instant {
-    Instant::now() + after
+/// The instant `after` from now. A deadline too far ahead to represent is one no turn
+/// reaches, so it becomes `UNREACHED` from now.
+pub fn deadline(after: Duration) -> Instant {
+    let now = Instant::now();
+    now.checked_add(after).unwrap_or(now + UNREACHED)
 }
 
 /// Hop depth of a new intent, refused above `MAX_HOPS`.

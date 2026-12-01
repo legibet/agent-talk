@@ -1,4 +1,4 @@
-//! Conversation transcripts, `brain/<id>/.system_generated/logs/transcript.jsonl`:
+//! Conversation transcripts, `brain/<id>/.system_generated/logs/transcript_full.jsonl`:
 //! decoding, turn boundaries and normalized messages. Pure apart from reading the file;
 //! the records are narrow and unknown fields and step types are tolerated.
 
@@ -13,7 +13,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 
-/// One line of `transcript.jsonl`: one step, written when it first finishes or runs.
+/// One line of `transcript_full.jsonl`: one step, written when it first finishes or runs.
 #[derive(Debug, Deserialize)]
 struct Step {
     #[serde(default, deserialize_with = "or_default")]
@@ -31,6 +31,9 @@ struct Step {
     created_at: Option<String>,
     #[serde(default, deserialize_with = "or_default")]
     content: Option<String>,
+    /// Why a step ended in ERROR, such as a denied permission.
+    #[serde(default, deserialize_with = "or_default")]
+    error: Option<String>,
     #[serde(default)]
     tool_calls: ToolCalls,
 }
@@ -71,7 +74,7 @@ impl ToolCalls {
 struct ToolCall {
     #[serde(default, deserialize_with = "or_default")]
     name: String,
-    /// Values are JSON-encoded strings (`"CommandLine": "\"ls\""`).
+    /// The tool's arguments as JSON values (`"CommandLine": "ls"`).
     #[serde(default)]
     args: Value,
 }
@@ -193,14 +196,10 @@ fn system_text(content: &str) -> &str {
 
 /// `[tool_use name] detail` for one call of a planner response.
 fn tool_summary(call: &ToolCall) -> String {
-    let arg = |k: &str| {
-        call.args[k]
-            .as_str()
-            .map(|s| serde_json::from_str::<String>(s).unwrap_or_else(|_| s.to_string()))
-    };
-    let detail = arg("CommandLine")
-        .or_else(|| arg("toolSummary"))
-        .map(|d| format!(" {}", first_line(&d, 120)))
+    let detail = ["CommandLine", "toolSummary"]
+        .into_iter()
+        .find_map(|k| call.args[k].as_str())
+        .map(|d| format!(" {}", first_line(d, 120)))
         .unwrap_or_default();
     format!("[tool_use {}]{detail}", call.name)
 }
@@ -300,16 +299,11 @@ pub fn messages(lines: &[Entry]) -> Vec<(usize, Message)> {
             let name = pending_tools
                 .pop_front()
                 .unwrap_or_else(|| s.kind.to_lowercase());
-            out.push((
-                i,
-                msg(
-                    item,
-                    Role::Assistant,
-                    Phase::Other,
-                    format!("[{name}] {}", s.status),
-                    None,
-                ),
-            ));
+            let text = match &s.error {
+                Some(e) => format!("[{name}] {}: {}", s.status, first_line(e, 200)),
+                None => format!("[{name}] {}", s.status),
+            };
+            out.push((i, msg(item, Role::Assistant, Phase::Other, text, None)));
         }
     }
     out
@@ -346,10 +340,10 @@ pub fn span_reply(span: &[Entry]) -> Option<String> {
 mod tests {
     use super::*;
 
-    // Literal transcript lines (brain/<id>/.system_generated/logs/transcript.jsonl, agy
-    // 1.2.16, three conversations): a chat with a runtime system message, an open turn
-    // whose last step is a tool step, and a turn whose tool step stays RUNNING (background
-    // task) before the reply.
+    // Literal transcript lines (brain/<id>/.system_generated/logs/transcript_full.jsonl, agy
+    // 1.2.16, three conversations; paths shortened): a chat with a runtime system message, an
+    // open turn whose last step is a tool step, and a turn whose tool step stays RUNNING
+    // (background task) before the reply.
     const CHAT: &str = r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-10-03T12:59:21Z","content":"<USER_REQUEST>\nRemember the word: banana. Reply OK.\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-10-03T06:59:21-06:00.\n</ADDITIONAL_METADATA>\n<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` from None to Gemini 3.8 Flash (Low). No need to comment on this change if the user doesn't ask about it. If reporting what model you are, please use a human readable name instead of the exact string.\n</USER_SETTINGS_CHANGE>"}
 {"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-10-03T12:59:22Z","input_tokens":12330,"cache_read_tokens":0,"output_tokens":24,"content":"OK"}
 {"step_index":2,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-10-03T12:59:31Z","content":"<USER_REQUEST>\nWhat word did I ask you to remember?\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-10-03T06:59:31-06:00.\n</ADDITIONAL_METADATA>"}
@@ -357,11 +351,11 @@ mod tests {
 {"step_index":4,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-10-03T12:59:32Z","input_tokens":12563,"cache_read_tokens":0,"output_tokens":26,"content":"You asked me to remember **banana**."}"#;
 
     const TOOL_OPEN: &str = r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-10-03T13:07:54Z","content":"<USER_REQUEST>\nRun 'ls' and reply with the number of files.\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-10-03T07:07:54-06:00.\n</ADDITIONAL_METADATA>\n<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` from None to Gemini 3.8 Flash (High). No need to comment on this change if the user doesn't ask about it. If reporting what model you are, please use a human readable name instead of the exact string.\n</USER_SETTINGS_CHANGE>"}
-{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-10-03T13:07:54Z","input_tokens":12325,"cache_read_tokens":0,"output_tokens":356,"tool_calls":[{"name":"run_command","args":{"CommandLine":"\"ls\"","Cwd":"\"/Users/me/projects/demo\"","WaitMsBeforeAsync":"5000","toolAction":"\"Listing directory\"","toolSummary":"\"List directory contents\""}}]}
+{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-10-03T13:07:54Z","input_tokens":12325,"cache_read_tokens":0,"output_tokens":356,"tool_calls":[{"name":"run_command","args":{"CommandLine":"ls","Cwd":"/Users/me/projects/demo","WaitMsBeforeAsync":5000,"toolAction":"Listing directory","toolSummary":"List directory contents"}}]}
 {"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-10-03T13:07:58Z","content":"Created At: 2026-10-03T07:07:58-06:00\nCompleted At: 2026-10-03T07:07:59-06:00\n\nThe command exited with code 0.\nOutput:\nc1.txt\t\tc5.txt\t\te1.txt\t\terr.txt\t\tto.err\r\nc2.txt\t\td1.txt\t\te2.txt\t\tmarker.txt\tto.json\r\nc3.txt\t\td2.txt\t\te3.txt\t\treq.txt\t\tto2.err\r\nc4.txt\t\td3.txt\t\te4.txt\t\tt1.json\r\n\n"}"#;
 
     const BACKGROUND: &str = r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-10-03T13:00:34Z","content":"<USER_REQUEST>\nRun 'sleep 60' in the shell, then reply DONE.\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-10-03T07:00:34-06:00.\n</ADDITIONAL_METADATA>\n<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` from None to Gemini 3.8 Flash (Low). No need to comment on this change if the user doesn't ask about it. If reporting what model you are, please use a human readable name instead of the exact string.\n</USER_SETTINGS_CHANGE>"}
-{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-10-03T13:00:34Z","input_tokens":12341,"cache_read_tokens":0,"output_tokens":357,"tool_calls":[{"name":"run_command","args":{"CommandLine":"\"sleep 60\"","Cwd":"\"/Users/me/projects/demo\"","WaitMsBeforeAsync":"500","toolAction":"\"Running sleep command\"","toolSummary":"\"Run sleep 60\""}}]}
+{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-10-03T13:00:34Z","input_tokens":12341,"cache_read_tokens":0,"output_tokens":357,"tool_calls":[{"name":"run_command","args":{"CommandLine":"sleep 60","Cwd":"/Users/me/projects/demo","WaitMsBeforeAsync":500,"toolAction":"Running sleep command","toolSummary":"Run sleep 60"}}]}
 {"step_index":2,"source":"MODEL","type":"GENERIC","status":"RUNNING","created_at":"2026-10-03T13:00:38Z","content":"Created At: 2026-10-03T07:00:38-06:00\nTool is running as a background task with task id: 1e880a1a-480a-4b24-8456-e971eb1f5656/task-2\nTask Description: sleep 60\nTask logs are available at: file:///Users/me/.gemini/antigravity-cli/brain/1e880a1a-480a-4b24-8456-e971eb1f5656/.system_generated/tasks/task-2.log\nYOU MUST TAKE ONE OF THE FOLLOWING TWO ACTIONS: A) either proceed to other relevant work (if any) or, B) simply update the user with a short message (that you have launched the command and will wait for it to finish) and end the turn.\n DO NOTHING ELSE."}
 {"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-10-03T13:00:38Z","input_tokens":12924,"cache_read_tokens":0,"output_tokens":53,"content":"I have started `sleep 60` in the background and will wait for it to complete."}"#;
 
@@ -493,6 +487,24 @@ mod tests {
         assert_eq!(turn_span(&tools, 0), (3, false));
         assert!(!ends_with_reply(&tools));
         assert_eq!(span_reply(&tools), None);
+    }
+
+    /// A denied tool step shows the first line of its error (agy 1.5.21; path shortened).
+    #[test]
+    fn denied_step_shows_its_error() {
+        let lines = r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-01T13:33:39Z","model":"gemini-4-neon-low","input_tokens":9979,"cache_read_tokens":0,"output_tokens":218,"tool_calls":[{"name":"run_command","args":{"CommandLine":"touch /tmp/outside/denied.txt","WaitMsBeforeAsync":5000,"toolSummary":"Touch file outside workspace"}}]}
+{"step_index":2,"source":"MODEL","type":"GENERIC","status":"ERROR","error":"permission check failed for unsandboxed \"touch /tmp/outside/denied.txt\": user denied permission to run command:\ntouch /tmp/outside/denied.txt\nDo not attempt to circumvent this denial by rephrasing the command, using alternative tools/scripts (e.g. python, sh, curl), or accessing the same target resource. Proceed without performing this action.","created_at":"2026-12-01T13:33:48Z","content":"Created At: 2026-12-01T06:33:48-07:00\nCompleted At: 2026-12-01T06:33:49-07:00\nEncountered error in step execution: permission check failed for unsandboxed \"touch /tmp/outside/denied.txt\": user denied permission to run command:\ntouch /tmp/outside/denied.txt\nDo not attempt to circumvent this denial by rephrasing the command, using alternative tools/scripts (e.g. python, sh, curl), or accessing the same target resource. Proceed without performing this action."}"#;
+        let texts: Vec<String> = messages(&parse_entries(lines))
+            .into_iter()
+            .map(|(_, m)| m.text)
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                "[tool_use run_command] touch /tmp/outside/denied.txt",
+                "[run_command] ERROR: permission check failed for unsandboxed \"touch /tmp/outside/denied.txt\": user denied permission to run command:",
+            ]
+        );
     }
 
     /// A planner step whose `tool_calls` this version cannot read whole may hold calls: it

@@ -21,11 +21,11 @@ use tokio::time::Instant;
 /// The text delivered for `text` from `from`: agent senders get a one-line provenance
 /// header so the receiving model, and a person watching its session, sees who is
 /// talking and that the answer belongs in the turn's final response
-/// (docs/behaviour.md#provenance-and-hops). Not doubled when the text already starts with one
-/// (`[from `).
+/// (docs/behaviour.md#provenance-and-hops). A text that already starts with a header keeps
+/// it and gets no second one.
 pub fn delivered(from: &Caller, text: &str) -> String {
     match (&from.kind, &from.session) {
-        (CallerKind::Agent, Some(h)) if !text.starts_with("[from ") => {
+        (CallerKind::Agent, Some(h)) if after_provenance(text).is_none() => {
             format!("[from {h} via agent-talk; answer in your final response]\n\n{text}")
         }
         _ => text.to_string(),
@@ -33,19 +33,17 @@ pub fn delivered(from: &Caller, text: &str) -> String {
 }
 
 /// `text` without the provenance header `delivered` adds, for previews: the agent's
-/// first-prompt preview would otherwise show only the header. Also strips the older
-/// `[from <handle> via agent-talk]` form still in session histories.
+/// first-prompt preview would otherwise show only the header.
 pub fn strip_provenance(text: &str) -> &str {
-    match text.split_once("\n\n") {
-        Some((line, body))
-            if line.starts_with("[from ")
-                && line.ends_with(']')
-                && line.contains(" via agent-talk") =>
-        {
-            body
-        }
-        _ => text,
-    }
+    after_provenance(text).unwrap_or(text)
+}
+
+/// The body after a provenance header at the start of `text`. The older
+/// `[from <handle> via agent-talk]` form, still in session histories, counts too.
+fn after_provenance(text: &str) -> Option<&str> {
+    let (line, body) = text.split_once("\n\n")?;
+    (line.starts_with("[from ") && line.ends_with(']') && line.contains(" via agent-talk"))
+        .then_some(body)
 }
 
 /// The adapters, dispatched by agent name.
@@ -237,6 +235,36 @@ pub struct ListFilter<'a> {
     pub all: bool,
 }
 
+/// One `ls` page of the agents that list from their own store (Grok, Devin, Antigravity):
+/// newest first by the time `key` gives, ties by id ascending. The cursor is `<time>|<id>` of
+/// the last row of the previous page; the returned cursor is that of this page's last row when
+/// more rows follow.
+pub fn keyset_page<T>(
+    rows: &mut Vec<T>,
+    limit: u32,
+    cursor: Option<&str>,
+    key: impl Fn(&T) -> (&str, &str),
+) -> Result<Option<String>> {
+    rows.sort_by(|a, b| {
+        let ((at_a, id_a), (at_b, id_b)) = (key(a), key(b));
+        at_b.cmp(at_a).then(id_a.cmp(id_b))
+    });
+    if let Some(c) = cursor {
+        let (at, id) = c
+            .split_once('|')
+            .ok_or_else(|| Error::new(ErrorCode::Precondition, format!("invalid cursor {c}")))?;
+        rows.retain(|r| {
+            let (r_at, r_id) = key(r);
+            r_at < at || (r_at == at && r_id > id)
+        });
+    }
+    let more = rows.len() > limit as usize;
+    rows.truncate(limit as usize);
+    Ok(more
+        .then(|| rows.last().map(&key).map(|(at, id)| format!("{at}|{id}")))
+        .flatten())
+}
+
 /// A session's `--model`, `--effort` and `--full-access`, passed through unvalidated in the
 /// agent's syntax (docs/behaviour.md#settings). `new` chooses them; agent-talk stores them for
 /// the sessions it started, where a later `send` may set them again. Each adapter passes again
@@ -260,6 +288,21 @@ impl Settings {
             model: change.model.clone().or_else(|| self.model.clone()),
             effort: change.effort.clone().or_else(|| self.effort.clone()),
             full_access: self.full_access || change.full_access,
+        }
+    }
+
+    /// Apply `change`, made against `read`, field by field, each only where these stored
+    /// settings still hold the value of `read`: a value stored since, by the adapter or by a
+    /// later send, stays (docs/behaviour.md#settings).
+    pub fn apply_unmoved(&mut self, read: &Settings, change: &Settings) {
+        if change.model.is_some() && self.model == read.model {
+            self.model.clone_from(&change.model);
+        }
+        if change.effort.is_some() && self.effort == read.effort {
+            self.effort.clone_from(&change.effort);
+        }
+        if change.full_access && self.full_access == read.full_access {
+            self.full_access = true;
         }
     }
 }
@@ -356,13 +399,60 @@ pub trait Agent {
     /// Interrupt the turn `target` names if it is still running and an agent-talk message
     /// started it (docs/behaviour.md#stopping). A turn that already ended is left as it is;
     /// `wait` reports the outcome either way. Where an agent-talk child runs the turn, this
-    /// returns once the child is gone, so a send can follow.
+    /// returns once the child is gone, so a send can follow, unless the child runs on after its
+    /// turn ended (Claude's background work).
     async fn stop(&self, id: &str, target: &TurnRef) -> Result<()>;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A send that waits stores its change when its turn ends: a value stored since then, by
+    /// a later send or by the adapter, is kept.
+    #[test]
+    fn a_late_change_keeps_what_was_stored_since() {
+        let effort = |e: &str| Settings {
+            effort: Some(e.into()),
+            ..Settings::default()
+        };
+        let read = Settings::default();
+        // A later send stored `low` while this one waited on `high`.
+        let mut stored = effort("low");
+        stored.apply_unmoved(&read, &effort("high"));
+        assert_eq!(stored, effort("low"));
+        // Nothing stored since: the change is taken, field by field.
+        let mut stored = Settings::default();
+        let change = Settings {
+            model: Some("m".into()),
+            effort: Some("high".into()),
+            full_access: true,
+        };
+        stored.apply_unmoved(&read, &change);
+        assert_eq!(stored, change);
+    }
+
+    #[test]
+    fn keyset_pages_cover_every_row_once() {
+        // Two rows share a time, and the first page ends between them.
+        let all = [
+            ("2026-02", "b"),
+            ("2026-01", "x"),
+            ("2026-02", "a"),
+            ("2026-03", "c"),
+        ];
+        let mut seen = Vec::new();
+        let mut cursor = None;
+        loop {
+            let mut rows = all.to_vec();
+            cursor = keyset_page(&mut rows, 2, cursor.as_deref(), |r| *r).unwrap();
+            seen.extend(rows.iter().map(|r| r.1));
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert_eq!(seen, ["c", "a", "b", "x"]);
+    }
 
     #[test]
     fn provenance_header_only_for_agents() {
@@ -377,12 +467,11 @@ mod tests {
         let own = "[from codex:x via agent-talk]\n\nhi";
         assert_eq!(delivered(&agent, own), own);
         assert_eq!(strip_provenance(own), "hi");
-        // People and unknown senders: unchanged, and a text that merely starts with
-        // "[from " is not a header.
+        // People and unknown senders: unchanged.
         assert_eq!(delivered(&Caller::UNKNOWN, "hi"), "hi");
-        assert_eq!(
-            strip_provenance("[from the top] again"),
-            "[from the top] again"
-        );
+        // A text that merely starts with "[from " is not a header and gets one.
+        let plain = "[from the top]\n\nagain";
+        assert_eq!(strip_provenance(plain), plain);
+        assert_eq!(strip_provenance(&delivered(&agent, plain)), plain);
     }
 }
