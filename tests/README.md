@@ -16,9 +16,10 @@ reason, with an `ask` rule for `touch` in its `config.toml`; prompts that must o
 Codex, where `sleep` runs under any sandbox.
 
 Every tier but `offline` makes real model calls, so name the tiers you need: the one for the
-adapter you changed, `offline` always, `all` before a release. Default models are gpt-6-luna,
-sonnet, deepseek/deepseek-flash, grok-4.7, gemini-3.8-flash, deepseek/deepseek-flash and
-swe-2-high (at effort medium); override them with `LIVE_CODEX_MODEL`, `LIVE_CLAUDE_MODEL`,
+adapter you changed, `offline` always, `all` before a release. CI runs `offline` on a runner with
+no agent installed, so its checks need none. Default models are gpt-6-luna, sonnet,
+deepseek/deepseek-flash, grok-4.7, gemini-4-neon, deepseek/deepseek-flash and swe-2-high (at
+effort medium); override them with `LIVE_CODEX_MODEL`, `LIVE_CLAUDE_MODEL`,
 `LIVE_OPENCODE_MODEL`, `LIVE_GROK_MODEL`, `LIVE_ANTIGRAVITY_MODEL`, `LIVE_PI_MODEL`,
 `LIVE_DEVIN_MODEL`. pi's `settings` also runs deepseek/deepseek-v4-pro as the model a user
 switched to (`LIVE_PI_OTHER_MODEL`). Codex's `foreign-writer` starts its own thread with an unload delay of 5 s
@@ -29,22 +30,32 @@ reports `new` and `send` available for its agent; otherwise it prints `SKIP <age
 Approval checks on sessions agent-talk did not start create those sessions themselves, with
 approvals on, and end the request with `turn/interrupt` (Codex), `reject` (OpenCode) or the
 deadline's `session/cancel` (Devin, whose session the harness's own `devin acp` child creates;
-Grok, whose session `grok -p` creates in the tier's `GROK_HOME`), never an approval. Grok leader cases are not covered: they need a leader, which the harness never starts.
+Grok, whose session `grok -p` creates in the tier's `GROK_HOME`), never an approval. OpenCode's
+`foreign-approval` is INCONCLUSIVE while another client approves the request first: the desktop
+app with auto-approve on, or a TUI in auto-accept mode showing the session. Grok leader cases are
+not covered: they need a leader, which the harness never starts.
 
-The Devin tier runs in the user's Devin store, whose hooks may report to herdr; run it with those
-variables unset: `env -u HERDR_ENV -u HERDR_SOCKET_PATH -u HERDR_PANE_ID uv run tests/live.py
-devin`. Its own sessions live in `target/live-work`: the foreign holder is a `devin acp` child the
-harness opens on one of them, and the `normal`-mode session is one `devin -p` creates there. Its
-permission check needs a command the user's `permissions.allow` does not allow (`touch`), and is
-INCONCLUSIVE otherwise.
+The Devin tier runs in the user's Devin store. Its own sessions live in `target/live-work`: the
+foreign holder is a `devin acp` child the harness opens on one of them. The `normal`-mode session
+is the one `devin -p` creates in a directory under the run's temporary directory, so concurrent
+runs never pick each other's. Every `devin` command the harness runs passes
+`--process-model in-process`, as agent-talk does, so no run starts a Devin daemon. `LIVE_DEVIN_MODEL` must be a
+model id that `agent-talk models devin` lists and that accepts the efforts `medium` and `high`,
+which `settings` sets; the listing does not show efforts. Its permission check needs a command the user's `permissions.allow` does not allow (`touch`), and is INCONCLUSIVE
+otherwise.
 
-Cleanup removes only what the run created: Codex threads are archived, OpenCode and Grok sessions
-deleted through the agent, Devin sessions with `devin rm --force` together with their lock files
-(and the lock files `models` left, once their holder is gone and no session row names them),
-Claude and pi session files and agent-talk's run logs unlinked. agy has no delete command, so
-Antigravity conversations stay and are printed at the end; intents stay in `~/.agent-talk/store.db`;
-files the checks write stay under `target/live-work`; Devin's own log of each `devin acp` run stays
-in its `logs/`.
+The script runs every agent without the calling session's variables and without `HERDR_*`, so
+that the agents' hooks do not report the harness's sessions to herdr. Its own files, Grok's
+`GROK_HOME` among them, go in a temporary directory of the run.
+
+Cleanup removes only what the run created: Codex threads are archived, OpenCode sessions deleted
+through the agent, Devin sessions with `devin rm --force` and, once it deleted them, their lock
+files (and the lock files `models` left, once their holder is gone and no session row names
+them), Claude and pi session files and agent-talk's run logs unlinked, the temporary directory
+removed with the Grok sessions in it, Antigravity conversations with
+`agy conversations clean --yes`, which leaves their `brain/<id>/` directory. `--keep` skips cleanup and prints what it left. Intents stay in
+`~/.agent-talk/store.db`, files the checks write stay under `target/live-work`, and Devin's own log
+of each `devin acp` run stays in its `logs/`.
 
 Each check prints `PASS|FAIL|SKIP|INCONCLUSIVE <agent>/<name> <secs>s`. INCONCLUSIVE means the
 model did not do what the check needs (ended a turn before its deadline, made no approval

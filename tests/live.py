@@ -5,15 +5,15 @@
 """Live regression harness for agent-talk.
 
 Runs the release `agent-talk` binary against the installed agents and checks agent-talk's own
-end-to-end behaviour: receipts and their recovery, turn correlation, queue and steer, refusals,
-foreign holders, approvals, settings, paging, MCP. Facts about the agents themselves live in
-docs/agents/, not here.
+end-to-end behaviour: receipts and their recovery, turn correlation, queue and steer, stop,
+refusals, foreign holders, approvals, settings, paging, MCP. Facts about the agents themselves
+live in docs/agents/, not here.
 
     uv run tests/live.py (offline|codex|claude|opencode|grok|antigravity|pi|devin ... | all) [--keep]
 
 Models: LIVE_CODEX_MODEL, LIVE_CLAUDE_MODEL, LIVE_OPENCODE_MODEL, LIVE_GROK_MODEL,
-LIVE_ANTIGRAVITY_MODEL, LIVE_PI_MODEL, LIVE_PI_OTHER_MODEL, LIVE_DEVIN_MODEL override the defaults below. Exit 0 only when every
-requested check ran and passed.
+LIVE_ANTIGRAVITY_MODEL, LIVE_PI_MODEL, LIVE_PI_OTHER_MODEL, LIVE_DEVIN_MODEL override the
+defaults below. Exit 0 only when every requested check ran and passed.
 """
 
 import base64
@@ -21,6 +21,7 @@ import contextlib
 import fcntl
 import json
 import os
+import shutil
 import signal
 import sqlite3
 import subprocess
@@ -40,14 +41,14 @@ REPO = Path(__file__).resolve().parent.parent
 B = str(REPO / "target/release/agent-talk")
 DIR = REPO / "target/live-work"
 CMD_TIMEOUT = 900  # seconds a single agent-talk command may take before the check fails
-T = Path(tempfile.mkdtemp(prefix="agent-talk-live-"))
+T = Path(tempfile.gettempdir()) / f"agent-talk-live-{os.getpid()}"  # the run's own files; cleanup removes it
 GROK_HOME = T / "grok"  # Grok runs in a GROK_HOME of its own, away from the user's settings
 
 CODEX_MODEL = os.environ.get("LIVE_CODEX_MODEL", "gpt-6-luna")
 CLAUDE_MODEL = os.environ.get("LIVE_CLAUDE_MODEL", "sonnet")
 OPENCODE_MODEL = os.environ.get("LIVE_OPENCODE_MODEL", "deepseek/deepseek-flash")
 GROK_MODEL = os.environ.get("LIVE_GROK_MODEL", "grok-4.7")
-ANTIGRAVITY_MODEL = os.environ.get("LIVE_ANTIGRAVITY_MODEL", "gemini-3.8-flash")
+ANTIGRAVITY_MODEL = os.environ.get("LIVE_ANTIGRAVITY_MODEL", "gemini-4-neon")
 PI_MODEL = os.environ.get("LIVE_PI_MODEL", "deepseek/deepseek-flash")
 PI_OTHER_MODEL = os.environ.get("LIVE_PI_OTHER_MODEL", "deepseek/deepseek-v4-pro")
 DEVIN_MODEL = os.environ.get("LIVE_DEVIN_MODEL", "swe-2-high")
@@ -61,7 +62,9 @@ SESSION_VARS = (
     "PI_SESSION_ID",
     "AGENT_TALK_CALLER",
 )
-BASE_ENV = {k: v for k, v in os.environ.items() if k not in SESSION_VARS}
+# Without the session variables, so that a sender is only what a check sets, and without herdr's,
+# so that the agents' hooks (Devin's among them) do not report the harness's sessions to herdr.
+BASE_ENV = {k: v for k, v in os.environ.items() if k not in SESSION_VARS and not k.startswith("HERDR_")}
 
 # A turn long enough for a short deadline to pass, without tools (whose permissions are the
 # user's) on every agent but Codex, where `sleep` runs under any sandbox.
@@ -432,8 +435,8 @@ def converse(a: Agent):
 
 
 def recover(a: Agent):
-    """A deadline before the turn ends: E_TIMEOUT with the receipt, the session refused while
-    agent-talk's child holds it (a steer too), then wait --receipt finds the turn, delivered once."""
+    """A deadline before the turn ends: E_TIMEOUT with the receipt, a steer refused while
+    agent-talk's child holds the session, then wait --receipt finds the turn, delivered once."""
     h = need(a.name)
     out = cli("send", h, a.slow, "--wait", "--timeout", a.slow_timeout, env=a.env, expect_exit=(0, 3))
     if not err(out):
@@ -456,8 +459,8 @@ def recover(a: Agent):
 
 def detach(a: Agent):
     """send over MCP with wait=false returns the receipt once the message is accepted, while the
-    turn goes on (an agent-talk child holds the session meanwhile, on Grok kept by the server);
-    wait finds the turn."""
+    turn goes on (an agent-talk child holds the session meanwhile, on Grok and Devin kept by the
+    server); wait finds the turn."""
     h = need(a.name)
     with Mcp(a.env) as m:
         is_err, out = m.call("send", {"handle": h, "text": a.slow})
@@ -955,6 +958,9 @@ def opencode_tier():
         h, target = f"opencode:{sid}", DIR / "oc-foreign.txt"
         target.unlink(missing_ok=True)
         out = cli("send", h, f"create {target} with your write tool", "--wait", "--timeout", "30", expect_exit=(0, 3))
+        if any(a["outcome"] == "resolved" for a in out.get("approvals") or []):
+            # The desktop app with auto-approve on, or an auto-accept TUI, answers `once`.
+            raise Inconclusive("another client answered the approval request (desktop app or TUI auto-approve)")
         if not err(out).get("approvals"):
             raise Inconclusive("no approval request (the model did not use its write tool)")
         expect(code(out) == "E_TIMEOUT" and err(out).get("state") == "waiting", "E_TIMEOUT, state waiting")
@@ -964,10 +970,17 @@ def opencode_tier():
         expect(err(out).get("state") == "waiting", "wait: state waiting")
         pending = opencode_api("GET", f"/api/session/{sid}/permission").get("data") or []
         expect(pending, "the request is still pending at the service")
-        # End the turn with a reject, the only answer the harness gives.
+        # End the turn with rejects, the only answer the harness gives. The model may ask again
+        # for another path, so every request gets one until the turn ends.
         reply = {"decision": "reject", "message": "agent-talk live harness"}
-        opencode_api("POST", f"/api/session/{sid}/permission/{pending[0]['id']}/reply", reply)
-        out = cli("wait", h, "--receipt", receipt, "--timeout", "120")
+        for _ in range(6):
+            for request in opencode_api("GET", f"/api/session/{sid}/permission").get("data") or []:
+                opencode_api("POST", f"/api/session/{sid}/permission/{request['id']}/reply", reply)
+            out = cli("wait", h, "--receipt", receipt, "--timeout", "20", expect_exit=(0, 3))
+            if out.get("turn"):
+                break
+        else:
+            raise Inconclusive("the model kept asking after every reject")
         expect(out["turn"]["status"] == "completed" and not target.exists(), "completed, file absent")
 
     def mcp():
@@ -1137,7 +1150,7 @@ def antigravity_tier():
         expect(ran(out) == want, f"a later plain send: {want}, got {ran(out)}")
 
     def unknown():
-        # agy would silently start a new conversation for an unknown id.
+        # An unknown id is refused before any agy process starts.
         before = len(list((AGY_HOME / "conversations").glob("*.db")))
         out = cli("send", f"antigravity:{uuid.uuid4()}", "x", "--wait", expect_exit=2)
         expect(code(out) == "E_PRECONDITION", "unknown conversation: E_PRECONDITION")
@@ -1240,16 +1253,34 @@ def pi_tier():
     shared(a)
 
     def settings():
-        # pi does not restore the thinking level on resume: agent-talk passes it again.
+        # pi restores the thinking level on resume, so agent-talk passes it only when given one.
         h = need("pi")
 
         def level() -> str:
             return next(m.get("thinkingLevel") for m in reversed(pi_messages(native(h))) if m["role"] == "assistant")
 
+        def user_run(*args: str):
+            p = subprocess.run(
+                ["pi", "--mode", "json", *args, "--session", str(pi_session_file(native(h)))],
+                cwd=DIR,
+                input="reply with the single word mine",
+                capture_output=True,
+                text=True,
+                env=BASE_ENV,
+                timeout=120,
+            )
+            expect(p.returncode == 0, f"the user's run exited {p.returncode}: {p.stderr[-300:]}")
+
         cli("send", h, "reply with the single word high", "--effort", "high", "--wait")
         expect(level() == "high", f"the changed turn runs at high, got {level()}")
         cli("send", h, "reply with the single word kept", "--wait")
         expect(level() == "high", f"a later plain send keeps high, got {level()}")
+
+        # The user sets another level in their own run; a plain send keeps it.
+        user_run("--thinking", "low")
+        expect(level() == "low", f"the user's run runs at low, got {level()}")
+        cli("send", h, "reply with the single word theirs", "--wait")
+        expect(level() == "low", f"a plain send keeps the user's level, got {level()}")
 
         # The user switches the model in their own run; send --model with the model agent-talk
         # stored switches it back.
@@ -1258,16 +1289,8 @@ def pi_tier():
             return f"{m['provider']}/{m['model']}"
 
         expect(PI_OTHER_MODEL != a.model, f"LIVE_PI_OTHER_MODEL must differ from {a.model}")
-        p = subprocess.run(
-            ["pi", "--mode", "json", "--model", PI_OTHER_MODEL, "--session", str(pi_session_file(native(h)))],
-            cwd=DIR,
-            input="reply with the single word other",
-            capture_output=True,
-            text=True,
-            env=BASE_ENV,
-            timeout=120,
-        )
-        expect(p.returncode == 0 and model() == PI_OTHER_MODEL, f"the user's run: {model()}, {p.stderr[-300:]}")
+        user_run("--model", PI_OTHER_MODEL)
+        expect(model() == PI_OTHER_MODEL, f"the user's run runs {PI_OTHER_MODEL}, got {model()}")
         cli("send", h, "reply with the single word back", "--model", a.model, "--wait")
         expect(model() == a.model, f"send --model with the stored model runs it again, got {model()}")
 
@@ -1305,8 +1328,6 @@ def pi_tier():
 # ---------------------------------------------------------------- devin
 
 DEVIN_DIR = Path(os.environ.get("DEVIN_SESSIONS_DIR") or Path.home() / ".local/share/devin/cli")
-# Devin's hooks report to herdr when these are set; the harness runs without them.
-DEVIN_ENV = {k: v for k, v in BASE_ENV.items() if not k.startswith("HERDR_")}
 
 
 def devin_row(sid: str) -> dict:
@@ -1318,18 +1339,22 @@ def devin_row(sid: str) -> dict:
     return dict(row) if row else {}
 
 
+# Every Devin command runs in-process, as agent-talk's do: none may start a Devin daemon.
+IN_PROCESS = ("--process-model", "in-process")
+
+
 class DevinAcp:
     """A `devin acp` child of the harness, which holds a session once it loaded it."""
 
     def __init__(self, cwd: Path):
         self.p = subprocess.Popen(
-            ["devin", "acp"],
+            ["devin", "acp", *IN_PROCESS],
             cwd=cwd,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             text=True,
-            env=DEVIN_ENV,
+            env=BASE_ENV,
         )
         self.next_id = 0
         self.request("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
@@ -1361,18 +1386,25 @@ def devin_tier():
     a = AGENTS["devin"]
     shared(a)
 
+    def loaded_settings(sid: str) -> dict:
+        """The session's config options as a load reports them: `model` names the family option
+        the model was set to, `thought_level` the effort, `mode` the permission mode."""
+        with DevinAcp(DIR) as d:
+            r = d.request("session/load", {"sessionId": sid, "cwd": str(DIR), "mcpServers": []})["result"]
+        return {o["id"]: o.get("currentValue") for o in r["configOptions"]}
+
     def settings():
-        # Effort is set after the model and stored as the model variant; full access is the
-        # stored bypass mode, which later loads keep.
-        sid = native(need("devin"))
-        expect(devin_row(sid).get("model") == "swe-2-medium", f"new --effort medium: {devin_row(sid).get('model')}")
+        # Effort is set after the model, which resets it; full access is the stored bypass
+        # mode, which later loads keep.
+        s = loaded_settings(native(need("devin")))
+        expect((s.get("model"), s.get("thought_level")) == (a.model, "medium"), f"new --effort medium: {s}")
         out = new(a, "reply with the single word one", "--wait")
         h = st["devin_bypass"] = out["handle"]
         out = cli("send", h, "reply with the single word two", "--effort", "high", "--full-access", "--wait")
         expect(out["turn"]["status"] == "completed" and "two" in final(out), "completed ~ two")
-        row = devin_row(native(h))
-        expect(row.get("model") == "swe-2-high", f"send --effort high: model {row.get('model')}")
-        expect(row.get("agent_mode") == "bypass", f"send --full-access: mode {row.get('agent_mode')}")
+        s = loaded_settings(native(h))
+        expect((s.get("model"), s.get("thought_level")) == (a.model, "high"), f"send --effort high: {s}")
+        expect(devin_row(native(h)).get("agent_mode") == "bypass", "send --full-access: the stored mode is bypass")
 
     def tools():
         # A tool call reads as one `other` message; --raw returns the chain's records.
@@ -1493,26 +1525,35 @@ def devin_tier():
 
     def normal_mode():
         # A session in Devin's `normal` mode (from -p) is read and waited on, never sent to:
-        # ACP would open it in accept-edits and the prompt would store that.
-        cwd = DIR / "devin-normal"
-        cwd.mkdir(exist_ok=True)
+        # ACP would open it in accept-edits and the prompt would store that. The directory is
+        # the run's own, so the one session listed there is the one this -p created.
+        cwd = T / "devin-normal"
+        cwd.mkdir()
         p = subprocess.run(
-            ["devin", "-p", "reply with the single word ok", "--model", a.model, "--respect-workspace-trust", "false"],
+            [
+                "devin",
+                "-p",
+                "reply with the single word ok",
+                "--model",
+                a.model,
+                "--respect-workspace-trust",
+                "false",
+                *IN_PROCESS,
+            ],
             cwd=cwd,
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
-            env=DEVIN_ENV,
+            env=BASE_ENV,
             timeout=180,
         )
         listed = subprocess.run(
-            ["devin", "list", "--format", "json"], cwd=cwd, capture_output=True, text=True, env=DEVIN_ENV
+            ["devin", "list", "--format", "json", *IN_PROCESS], cwd=cwd, capture_output=True, text=True, env=BASE_ENV
         )
-        rows = sorted(json.loads(listed.stdout or "[]"), key=lambda r: r.get("last_activity_at") or 0)
-        mine = {sid for sid, _ in created.get("devin", [])}
-        rows = [r for r in rows if r["id"] not in mine]
-        expect(p.returncode == 0 and rows, f"devin -p ran ({p.returncode}: {p.stderr[-300:]})")
-        sid = rows[-1]["id"]
+        rows = json.loads(listed.stdout or "[]")
+        expect(p.returncode == 0, f"devin -p ran ({p.returncode}: {p.stderr[-300:]})")
+        expect(len(rows) == 1, f"devin list in {cwd}: one session ({[r['id'] for r in rows]})")
+        sid = rows[0]["id"]
         track("devin", sid)
         h = f"devin:{sid}"
         expect(devin_row(sid).get("agent_mode") == "normal", "the session is stored in normal mode")
@@ -1567,10 +1608,10 @@ def pid_alive(pid: int) -> bool:
 
 
 def cleanup():
-    """Remove what the run created, never anything else: Codex threads are archived, OpenCode,
-    Grok and Devin sessions deleted through the agent (with Devin's lock files), Claude and pi
-    session files and agent-talk's run logs unlinked. agy has no delete command, so its
-    conversations stay."""
+    """Remove what the run created, never anything else: Codex threads are archived, OpenCode
+    and Devin sessions deleted through the agent (with Devin's lock files), Claude and pi
+    session files and agent-talk's run logs unlinked, and `T` removed with Grok's `GROK_HOME`
+    and its sessions, Antigravity conversations with `agy conversations clean`."""
     if ids := [sid for sid, _ in created.get("codex", [])]:
         try:
             with CodexDaemon() as d:
@@ -1585,9 +1626,6 @@ def cleanup():
             print(f"cleanup: deleted opencode session {sid}")
         except Exception as e:  # report and go on with the rest
             print(f"cleanup: could not delete opencode session {sid}: {e}")
-    for sid, env in created.get("grok", []):
-        p = subprocess.run(["grok", "sessions", "delete", sid], env=env_with(env), capture_output=True, text=True)
-        print(f"cleanup: grok sessions delete {sid}: {(p.stdout or p.stderr).strip()}")
     for agent, find in (("claude", claude_transcript), ("pi", pi_session_file)):
         for sid, _ in created.get(agent, []):
             if path := find(sid):
@@ -1595,9 +1633,14 @@ def cleanup():
                 print(f"cleanup: deleted {path}")
     locks = DEVIN_DIR / "session_locks"
     for sid, _ in created.get("devin", []):
-        p = subprocess.run(["devin", "rm", "--force", sid], cwd=DIR, capture_output=True, text=True, env=DEVIN_ENV)
-        (locks / f"{sid}.lock").unlink(missing_ok=True)
+        p = subprocess.run(
+            ["devin", "rm", "--force", *IN_PROCESS, sid], cwd=DIR, capture_output=True, text=True, env=BASE_ENV
+        )
         print(f"cleanup: devin rm {sid}: {(p.stdout or p.stderr).strip().splitlines()[-1:]}")
+        # A refused rm leaves the session to a client that may still hold this lock file;
+        # unlinking it would let a later opener take a second lock.
+        if p.returncode == 0 and not devin_row(sid):
+            (locks / f"{sid}.lock").unlink(missing_ok=True)
     # `models` opens a session it never prompts: a lock file without a session row. Only
     # files that appeared during the run, whose holder is gone and that no row names.
     new_locks = set(locks.glob("*.lock")) - DEVIN_LOCKS if "devin" in RAN else set()
@@ -1607,12 +1650,14 @@ def cleanup():
             path.unlink()
             print(f"cleanup: deleted {path}")
     for sid, _ in created.get("antigravity", []):
-        print(f"cleanup: antigravity conversation {sid} stays (agy has no delete command)")
+        p = subprocess.run(["agy", "conversations", "clean", "--yes", sid], capture_output=True, text=True)
+        print(f"cleanup: agy conversations clean {sid}: {(p.stdout or p.stderr).strip().splitlines()[-1:]}")
     for agent in ("claude", "antigravity", "pi"):
         runs = Path.home() / f".agent-talk/{agent}-runs"
         for rid in set(receipts.get(agent, [])):
             for suffix in (".ndjson", ".stderr"):
                 (runs / f"{rid}{suffix}").unlink(missing_ok=True)
+    shutil.rmtree(T)
 
 
 def stop_helpers():
@@ -1648,27 +1693,28 @@ def main():
         sys.exit(f"usage: uv run tests/live.py ({'|'.join(TIERS)} ... | all) [--keep]")
 
     start_time = time.monotonic()
-    subprocess.run(["cargo", "build", "--release", "--quiet"], cwd=REPO, check=True)
-    DIR.mkdir(parents=True, exist_ok=True)
-    reasons = preconditions()
-    run = []
-    for tier in TIERS:
-        if tier not in tiers:
-            continue
-        if reasons.get(tier):
-            print(f"SKIP {tier}: {reasons[tier]}")
-            RESULTS.append(("SKIP", tier))
-        else:
-            run.append(tier)
-    RAN.update(run)
-    DEVIN_LOCKS.update((DEVIN_DIR / "session_locks").glob("*.lock"))
+    T.mkdir(mode=0o700)
     try:
+        subprocess.run(["cargo", "build", "--release", "--quiet"], cwd=REPO, check=True)
+        DIR.mkdir(parents=True, exist_ok=True)
+        reasons = preconditions()
+        run = []
+        for tier in TIERS:
+            if tier not in tiers:
+                continue
+            if reasons.get(tier):
+                print(f"SKIP {tier}: {reasons[tier]}")
+                RESULTS.append(("SKIP", tier))
+            else:
+                run.append(tier)
+        RAN.update(run)
+        DEVIN_LOCKS.update((DEVIN_DIR / "session_locks").glob("*.lock"))
         for tier in run:
             TIERS[tier]()
     finally:
         stop_helpers()
         if keep:
-            print(f"--keep: left {created}")
+            print(f"--keep: left {created} and {T}")
         else:
             cleanup()
 
