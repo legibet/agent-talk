@@ -53,8 +53,10 @@ While a turn is running in the session:
 - Plain `send` queues the message after the current reply on Codex, OpenCode and Grok sessions
   held by a live leader; other agents refuse `send` while a turn runs.
 - `send --steer` adds information to the running turn, where the agent reads it at its next step,
-  and `--wait` returns when that turn ends (Codex, OpenCode, Grok session in a live leader). On an
-  idle session, `--steer` starts a turn like a plain send.
+  and `--wait` returns when that turn ends (Codex, OpenCode, Grok session in a live leader). Use it
+  for progress, a blocker or an answer the running work needs: a queued message is read only when
+  the current reply ends, which can be the end of a long task. On an idle session, `--steer` starts
+  a turn like a plain send.
 - `stop` interrupts work that should not continue, keeping history and file edits so a corrected
   `send` can follow (see [Stop a turn](#stop-a-turn)).
 
@@ -79,8 +81,8 @@ Some active clients cannot be detected, so `send` to a session they hold is not 
 ## Wait for the result
 
 `new --wait` and `send --wait` wait for the turn to end and print its status and reply. Turns can
-take minutes; use a background job or a shell execution timeout longer than `--timeout <seconds>`
-(default 600).
+take minutes, long tasks an hour: set `--timeout <seconds>` (default 600) to cover the turn, and run
+the command as a background job or under a shell execution timeout longer than that.
 
 For parallel work, run `new` and `send` without `--wait` to get a handle and receipt once the
 message is accepted, then retrieve each result:
@@ -92,6 +94,11 @@ agent-talk wait <handle> --receipt <receipt-id>
 When starting or queueing a turn on Grok or Devin, `new` and `send` run until the turn ends even
 without `--wait`, and include the reply only with `--wait`. For parallel CLI work with them, run
 each command as a separate background job with `--wait`.
+
+Nothing notifies you when a turn ends. Before ending your own turn, have a `wait` running or
+returned for every receipt whose result you still need. A turn that starts background work
+(OpenCode background subagents, Claude background tasks) ends with its own reply; the results come
+later as a separate turn, which `read` shows and `wait --turn` then returns.
 
 Exit code 0 can still accompany a failed turn. The turn status reports `completed`, `failed`,
 `interrupted` or `unknown`; a reply from an unfinished or failed turn may be partial. Each `approval
@@ -117,8 +124,9 @@ agent-talk stop <handle> --receipt <receipt-id>
 
 `stop` interrupts a running turn that an agent-talk message started and prints it as `wait` does,
 normally `interrupted`, or as it ended if it had already finished. Once `stop` succeeds, the
-interrupted turn no longer holds the session, and a corrected `send` can follow at once; the session
-keeps its history and file edits. `stop` is refused with `E_PRECONDITION` for active turns started
+interrupted turn no longer holds the session, and a corrected `send` can follow at once (on Claude,
+only after background work the turn started has exited; `E_LOCKED` until then); the session keeps
+its history and file edits. `stop` is refused with `E_PRECONDITION` for active turns started
 in the user's client (even when steered into) and for messages still queued behind another turn. On
 Codex, shell commands the interrupted turn started keep running until they exit. If `stop` has not
 finished within 30 seconds, it exits with code 3; follow up with `wait` using the same `--receipt`
@@ -140,3 +148,15 @@ agent-talk read <handle>
 `read` prints the newest prompts and final replies, oldest first. Pass `--all` to include
 commentary, tool calls and runtime messages when inspecting what a session did or why a turn failed
 or ended without a reply, and `--json` when you need message metadata such as `turn_id` and `from`.
+
+## JSON output
+
+- `ls`: `{sessions, next_cursors, errors}`. A session has `handle`, `cwd`, `name`, `preview`,
+  `state`, `owned` and `observations` (`history`, `loaded`, `origin`).
+- `read`: `{handle, messages, next_cursor}`. A message has `turn_id`, `role`, `phase`, `text`,
+  `timestamp`, and `from` where the sender is known.
+- `new`, `send`, `wait` and `stop`: `{handle, receipt, turn, approvals}`. `receipt.receipt_id` is
+  the ID `--receipt` takes. `turn` is null unless the command waited for the turn; then
+  `turn.status` and `turn.final_text` hold the outcome and the reply.
+- A failed command: `{error}` with `code` and `message`, and `error.receipt` (with `handle` and
+  `receipt_id`) when the message was recorded.

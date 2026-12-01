@@ -38,18 +38,26 @@ service, Grok leader) without starting them.
 A turn can take minutes, and new or send with wait=true holds the call until it ends. For \
 parallel work across sessions, or when a turn may outlast the client's tool-call time limit, \
 call new or send with wait=false to get the handle and receipt once accepted, then call wait \
-with receipt. If the client moves a long call to the background, wait for it to return rather \
-than starting a second wait for the same receipt; call wait again after E_TIMEOUT or \
-E_TRANSPORT.
+with receipt. Where the client moves a long call to the background, set timeout_s to cover the \
+whole turn and let the call return rather than starting a second wait for the same receipt; \
+where the client cancels long calls, keep timeout_s under its limit. Call wait again after \
+E_TIMEOUT or E_TRANSPORT.
+
+Nothing notifies you when a turn ends: before ending your own turn, have a wait running or \
+returned for every receipt whose result you still need. A turn that starts background work \
+(opencode background subagents, claude background tasks) ends with its own reply; the results \
+come later as a separate turn, which read shows and wait with its turn_id then returns.
 
 While a turn is running, plain send queues after the current reply on codex, opencode and grok \
 (when held by a live leader), and steer=true delivers into the running turn at its next step \
-(or starts a turn when idle); other agents refuse send while a turn runs. To end work that \
-should not continue, call stop, then send the corrected request to the same session, which \
-keeps its history and file edits. Cancelling a new or send call on the client side does not \
-stop its turn, and a pending wait=true call has not returned a receipt yet: locate the session \
-with ls if needed, call read for your prompt's turn_id once its turn has started (queued \
-messages are not listed yet), and pass turn to stop.
+(or starts a turn when idle); other agents refuse send while a turn runs. A queued message is \
+read only when the current reply ends, which can be the end of a long task, so steer progress, a \
+blocker or an answer the running work needs. To end work that should not continue, call stop, \
+then send the corrected request to the same session, which keeps its history and file edits. \
+Cancelling a new or send call on the client side does not stop its turn, and a pending wait=true \
+call has not returned a receipt yet: locate the session with ls if needed, call read for your \
+prompt's turn_id once its turn has started (queued messages are not listed yet), and pass turn \
+to stop.
 
 send also continues sessions created outside agent-talk. A session open in another client accepts \
 messages when shared (a Codex TUI on the daemon, any OpenCode client, or a Grok TUI on the \
@@ -128,7 +136,7 @@ struct NewParams {
     full_access: Option<bool>,
     /// Wait for the first turn to end and include `turn` in the result (default false; otherwise pass `receipt.receipt_id` to `wait`).
     wait: Option<bool>,
-    /// Seconds to wait when `wait=true` (default 600). Use a shorter limit than the client's tool timeout. On Grok outside a leader and on Devin, this timeout cancels the turn; use `wait=false` plus `wait` for long turns.
+    /// Seconds to wait when `wait=true` (default 600). On Grok outside a leader and on Devin, this timeout cancels the turn; use `wait=false` plus `wait` for long turns.
     timeout_s: Option<u64>,
 }
 
@@ -164,7 +172,7 @@ struct SendParams {
     full_access: Option<bool>,
     /// Wait for the turn to end and include `turn` in the result (default false; otherwise pass `receipt.receipt_id` to `wait`).
     wait: Option<bool>,
-    /// Seconds to wait when `wait=true` (default 600). Use a shorter limit than the client's tool timeout. On Grok outside a leader and on Devin, this timeout cancels the turn; use `wait=false` plus `wait` for long turns on sessions `agent-talk` started.
+    /// Seconds to wait when `wait=true` (default 600). On Grok outside a leader and on Devin, this timeout cancels the turn; use `wait=false` plus `wait` for long turns on sessions `agent-talk` started.
     timeout_s: Option<u64>,
 }
 
@@ -190,7 +198,7 @@ struct WaitParams {
     turn: Option<String>,
     /// `receipt_id` from `new`, `send`, or a timeout/transport error. Mutually exclusive with `turn`.
     receipt: Option<String>,
-    /// Seconds to wait (default 600). Use a shorter limit than the client's tool timeout.
+    /// Seconds to wait (default 600).
     timeout_s: Option<u64>,
 }
 
@@ -485,7 +493,7 @@ impl Server {
         title = "Stop turn",
         output_schema = schema_for_type::<Outcome>(),
         annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false),
-        description = "Interrupt a running turn that a message from new or send started. Once stop succeeds, the session keeps its history and file edits and accepts a follow-up send at once. Pass handle and exactly one of receipt or turn. Returns the ended turn like wait (interrupted, or its earlier outcome if already finished). Refused with E_PRECONDITION for active turns started in the user's client (even if steered into) and for messages still queued. After E_TIMEOUT (30s), call wait with the same selector."
+        description = "Interrupt a running turn that a message from new or send started. Once stop succeeds, the session keeps its history and file edits and accepts a follow-up send at once (on Claude, only after background work the turn started has exited; E_LOCKED until then). Pass handle and exactly one of receipt or turn. Returns the ended turn like wait (interrupted, or its earlier outcome if already finished). Refused with E_PRECONDITION for active turns started in the user's client (even if steered into) and for messages still queued. After E_TIMEOUT (30s), call wait with the same selector."
     )]
     async fn stop(&self, Parameters(p): Parameters<StopParams>) -> CallToolResult {
         let target = match turn_ref(p.turn, p.receipt) {
