@@ -4,6 +4,13 @@ agent-talk runs one `agy -p` process per `new` or `send` and reads history and l
 agy's files. Verified on agy 1.5.5; the database layout was read on 1.2.16. agy updates itself
 in the background, so behaviour can change under an installation.
 
+## Terms of service
+
+The [Antigravity terms](https://antigravity.google/terms) (§6) and
+[FAQ](https://antigravity.google/docs/faq), revised 2026-11-30, permit running the unmodified
+harness through its supported interfaces, including calling it as a tool or subagent from
+another harness and headless `agy -p` — what agent-talk does.
+
 ## Interface
 
 `agy -p "" --input-format stream-json --output-format stream-json`, with `--conversation <id>`
