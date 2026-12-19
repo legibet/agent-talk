@@ -3,7 +3,7 @@
 //! the records are narrow and unknown fields and step types are tolerated.
 
 use crate::agents::decode::{or_default, read_entries};
-use crate::agents::history::first_line;
+use crate::agents::history::{first_line, tool_detail};
 use crate::agents::strip_provenance;
 use crate::model::{Caller, Error, Message, Phase, Result, Role};
 use serde::{Deserialize, Deserializer};
@@ -196,11 +196,7 @@ fn system_text(content: &str) -> &str {
 
 /// `[tool_use name] detail` for one call of a planner response.
 fn tool_summary(call: &ToolCall) -> String {
-    let detail = ["CommandLine", "toolSummary"]
-        .into_iter()
-        .find_map(|k| call.args[k].as_str())
-        .map(|d| format!(" {}", first_line(d, 120)))
-        .unwrap_or_default();
+    let detail = tool_detail(&call.args, &["CommandLine", "toolSummary"]);
     format!("[tool_use {}]{detail}", call.name)
 }
 

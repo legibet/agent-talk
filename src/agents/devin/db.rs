@@ -13,7 +13,7 @@
 //! them leaves it `unknown`, since the chain does not tell a dead
 //! process from two prompts answered together.
 
-use crate::agents::history::first_line;
+use crate::agents::history::tool_detail;
 use crate::model::{self, Message, Phase, Result, Role, TurnStatus};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde_json::{Value, json};
@@ -345,23 +345,26 @@ fn tool_text(call: &Value, result: Option<&Value>) -> String {
         }
     };
     // Arguments are an object; a JSON string is read as one too.
+    let parsed;
     let args = match &call["arguments"] {
-        Value::String(s) => serde_json::from_str(s).unwrap_or(Value::Null),
-        v => v.clone(),
+        Value::String(s) => {
+            parsed = serde_json::from_str(s).unwrap_or(Value::Null);
+            &parsed
+        }
+        v => v,
     };
-    let detail = [
-        "command",
-        "file_path",
-        "path",
-        "url",
-        "pattern",
-        "query",
-        "skill",
-    ]
-    .iter()
-    .find_map(|k| args[k].as_str())
-    .map(|d| format!(" {}", first_line(d, 120)))
-    .unwrap_or_default();
+    let detail = tool_detail(
+        args,
+        &[
+            "command",
+            "file_path",
+            "path",
+            "url",
+            "pattern",
+            "query",
+            "skill",
+        ],
+    );
     format!("[{name}] {status}{detail}")
 }
 

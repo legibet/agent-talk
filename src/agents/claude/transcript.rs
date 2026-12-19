@@ -3,7 +3,7 @@
 //! the records are narrow and unknown fields, line types and block types are tolerated.
 
 use crate::agents::decode::{self, or_default};
-use crate::agents::history::first_line;
+use crate::agents::history::{first_line, tool_detail};
 use crate::agents::strip_provenance;
 use crate::model::{self, Caller, Error, Message, Phase, Result, Role, TurnStatus};
 use serde::Deserialize;
@@ -576,18 +576,17 @@ fn to_message(line: &Line, turn_id: &str, item_id: &str) -> Option<Message> {
 }
 
 pub fn tool_summary(name: &str, input: &Value) -> String {
-    let detail = [
-        "command",
-        "file_path",
-        "path",
-        "pattern",
-        "url",
-        "description",
-    ]
-    .iter()
-    .find_map(|k| input[k].as_str())
-    .map(|d| format!(" {}", first_line(d, 120)))
-    .unwrap_or_default();
+    let detail = tool_detail(
+        input,
+        &[
+            "command",
+            "file_path",
+            "path",
+            "pattern",
+            "url",
+            "description",
+        ],
+    );
     format!("[tool_use {name}]{detail}")
 }
 

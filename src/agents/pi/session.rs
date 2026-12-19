@@ -6,7 +6,7 @@
 //! shape never ends a turn.
 
 use crate::agents::decode::{self, or_default};
-use crate::agents::history::first_line;
+use crate::agents::history::{first_line, tool_detail};
 use crate::agents::strip_provenance;
 use crate::model::{self, Caller, Error, ErrorCode, Message, Phase, Result, Role, TurnStatus};
 use serde::Deserialize;
@@ -405,11 +405,10 @@ fn to_message(line: &Line, turn_id: &str, item_id: &str) -> Option<Message> {
 }
 
 pub fn tool_summary(name: &str, arguments: &Value) -> String {
-    let detail = ["command", "path", "file_path", "pattern", "url", "query"]
-        .iter()
-        .find_map(|k| arguments[k].as_str())
-        .map(|d| format!(" {}", first_line(d, 120)))
-        .unwrap_or_default();
+    let detail = tool_detail(
+        arguments,
+        &["command", "path", "file_path", "pattern", "url", "query"],
+    );
     format!("[tool_call {name}]{detail}")
 }
 

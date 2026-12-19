@@ -14,7 +14,7 @@
 //! by their prompt id where they carry one and by position otherwise, and the last
 //! `turn_completed` of a prompt id is its end.
 
-use crate::agents::history::first_line;
+use crate::agents::history;
 use crate::model::{self, Error, Message, Phase, Result, Role, TurnStatus};
 use serde_json::Value;
 use std::borrow::Cow;
@@ -46,19 +46,17 @@ pub fn tool_name(call: &Value) -> Option<&str> {
 
 /// ` <first line of the tool call's main argument>`, or nothing.
 pub fn tool_detail(call: &Value) -> String {
-    let input = &call["rawInput"];
-    [
-        "command",
-        "file_path",
-        "path",
-        "url",
-        "query",
-        "description",
-    ]
-    .iter()
-    .find_map(|k| input[k].as_str())
-    .map(|d| format!(" {}", first_line(d, 120)))
-    .unwrap_or_default()
+    history::tool_detail(
+        &call["rawInput"],
+        &[
+            "command",
+            "file_path",
+            "path",
+            "url",
+            "query",
+            "description",
+        ],
+    )
 }
 
 pub struct Line {

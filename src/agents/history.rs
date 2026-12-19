@@ -213,11 +213,19 @@ pub fn first_line(s: &str, n: usize) -> String {
         .find(|l| !l.trim().is_empty())
         .unwrap_or("")
         .trim();
-    if line.chars().count() > n {
-        format!("{}…", line.chars().take(n).collect::<String>())
-    } else {
-        line.to_string()
+    match line.char_indices().nth(n) {
+        Some((end, _)) => format!("{}…", &line[..end]),
+        None => line.to_owned(),
     }
+}
+
+/// A short suffix for a tool or approval summary. Each adapter names the arguments
+/// worth showing, in order of preference.
+pub fn tool_detail(input: &Value, keys: &[&str]) -> String {
+    keys.iter()
+        .find_map(|k| input[k].as_str())
+        .map(|s| format!(" {}", first_line(s, 120)))
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
