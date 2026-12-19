@@ -93,7 +93,8 @@ turn was established when it was not an end event on agent-talk's own connection
 
 A turn ends with its own reply. Work it leaves running in the background (an OpenCode background
 subagent, a Claude background task) reports later, in a turn of its own that `read` shows; `wait`
-on the first turn does not cover it.
+on the first turn does not cover it. A canceled Antigravity reply can leave partial text in
+an interrupted turn's `final_text`. It appears as commentary in `read --all`.
 
 ## Stopping
 

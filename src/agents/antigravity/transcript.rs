@@ -5,7 +5,7 @@
 use crate::agents::decode::{or_default, read_entries};
 use crate::agents::history::{first_line, tool_detail};
 use crate::agents::strip_provenance;
-use crate::model::{Caller, Error, Message, Phase, Result, Role};
+use crate::model::{Caller, Error, Message, Phase, Result, Role, TurnStatus};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 use std::collections::{HashSet, VecDeque};
@@ -92,9 +92,14 @@ impl Step {
         self.kind == "PLANNER_RESPONSE"
     }
 
+    fn is_canceled_response(&self) -> bool {
+        self.is_planner() && self.status == "CANCELED"
+    }
+
     /// A planner response with text and no tool call: a reply that can end a turn.
     fn is_reply(&self) -> bool {
         self.is_planner()
+            && self.status != "CANCELED"
             && matches!(&self.tool_calls, ToolCalls::Known(c) if c.is_empty())
             && !self.text().is_empty()
     }
@@ -202,7 +207,7 @@ fn tool_summary(call: &ToolCall) -> String {
 
 /// Normalized messages with their line position, oldest first. A turn is the run of lines
 /// from one USER_INPUT to the next, its id that step's index; its last reply is `final`,
-/// earlier planner text `commentary`, tool calls and tool steps `other`. A SYSTEM_MESSAGE
+/// earlier or canceled planner text `commentary`, tool calls and tool steps `other`. A SYSTEM_MESSAGE
 /// is a user message from `runtime`; the caller fills in `from` of the other user messages.
 pub fn messages(lines: &[Entry]) -> Vec<(usize, Message)> {
     let mut finals = HashSet::new();
@@ -210,6 +215,8 @@ pub fn messages(lines: &[Entry]) -> Vec<(usize, Message)> {
     for (i, l) in lines.iter().enumerate() {
         match &l.step {
             Some(s) if s.is_user() => finals.extend(last_reply.take()),
+            // A canceled response keeps earlier commentary from becoming the final reply.
+            Some(s) if s.is_canceled_response() => last_reply = None,
             Some(s) if s.is_reply() => last_reply = Some(i),
             _ => {}
         }
@@ -317,19 +324,24 @@ pub fn turn_span(lines: &[Entry], start: usize) -> (usize, bool) {
     }
 }
 
-/// Whether the span's last model step is a reply without tool calls.
-pub fn ends_with_reply(span: &[Entry]) -> bool {
-    span.iter()
+/// What the span records before checking liveness: a cancellation, a reply, or no ending.
+pub fn turn_outcome(span: &[Entry]) -> (TurnStatus, Option<&str>) {
+    let mut model_steps = span
+        .iter()
+        .rev()
         .filter_map(|l| l.step.as_ref())
-        .rfind(|s| s.is_planner() || s.is_tool())
-        .is_some_and(Step::is_reply)
-}
-
-pub fn span_reply(span: &[Entry]) -> Option<String> {
-    span.iter()
-        .filter_map(|l| l.step.as_ref())
-        .rfind(|s| s.is_reply())
-        .map(|s| s.text().to_string())
+        .filter(|s| s.is_planner() || s.is_tool());
+    match model_steps.next() {
+        Some(s) if s.is_canceled_response() => (
+            TurnStatus::Interrupted,
+            Some(s.text()).filter(|text| !text.is_empty()),
+        ),
+        Some(s) if s.is_reply() => (TurnStatus::Completed, Some(s.text())),
+        _ => (
+            TurnStatus::Unknown,
+            model_steps.find(|s| s.is_reply()).map(Step::text),
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -470,19 +482,23 @@ mod tests {
         assert_eq!(user_input(&chat, "1"), None);
         // Turn 0 is bounded by the next USER_INPUT and ends with a reply.
         assert_eq!(turn_span(&chat, 0), (2, true));
-        assert!(ends_with_reply(&chat[0..2]));
+        assert_eq!(
+            turn_outcome(&chat[0..2]),
+            (TurnStatus::Completed, Some("OK"))
+        );
         // The last turn is open; its reply follows a system message.
         assert_eq!(turn_span(&chat, 2), (5, false));
-        assert!(ends_with_reply(&chat[2..5]));
         assert_eq!(
-            span_reply(&chat[2..5]).as_deref(),
-            Some("You asked me to remember **banana**.")
+            turn_outcome(&chat[2..5]),
+            (
+                TurnStatus::Completed,
+                Some("You asked me to remember **banana**.")
+            )
         );
         // An open turn whose last step is a tool step has no reply yet.
         let tools = parse_entries(TOOL_OPEN);
         assert_eq!(turn_span(&tools, 0), (3, false));
-        assert!(!ends_with_reply(&tools));
-        assert_eq!(span_reply(&tools), None);
+        assert_eq!(turn_outcome(&tools), (TurnStatus::Unknown, None));
     }
 
     /// A denied tool step shows the first line of its error (agy 1.5.21; path shortened).
@@ -514,21 +530,31 @@ mod tests {
             r#""tool_calls":["x"],"#,
             r#""tool_calls":null,"#,
         ] {
-            assert!(!ends_with_reply(&parse_entries(&with(calls))), "{calls}");
+            assert_eq!(
+                turn_outcome(&parse_entries(&with(calls))),
+                (TurnStatus::Unknown, None),
+                "{calls}"
+            );
         }
         let user = CHAT.lines().next().unwrap();
         let mixed = with(r#""tool_calls":[{"name":"run_command","args":{}},42],"#);
         let entries = parse_entries(&format!("{user}\n{mixed}"));
-        assert!(!ends_with_reply(&entries));
+        assert_eq!(turn_outcome(&entries), (TurnStatus::Unknown, None));
         let tools = messages(&entries)
             .into_iter()
             .find(|(_, m)| m.item_id.ends_with(":tools"))
             .map(|(_, m)| m.text);
         assert_eq!(tools.as_deref(), Some("[tool_use run_command]"));
-        assert!(ends_with_reply(&parse_entries(reply)));
-        assert!(ends_with_reply(&parse_entries(
-            &reply.replace(r#""content""#, r#""tool_calls":[],"content""#)
-        )));
+        assert_eq!(
+            turn_outcome(&parse_entries(reply)),
+            (TurnStatus::Completed, Some("OK"))
+        );
+        assert_eq!(
+            turn_outcome(&parse_entries(
+                &reply.replace(r#""content""#, r#""tool_calls":[],"content""#)
+            )),
+            (TurnStatus::Completed, Some("OK"))
+        );
     }
 
     /// The preview is the first prompt without its wrapper; history is any line at all.

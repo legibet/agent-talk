@@ -22,9 +22,7 @@ mod run;
 mod transcript;
 
 use self::run::{Run, agent_error, args, decode, wait_init};
-use self::transcript::{
-    ends_with_reply, load, messages, preview, span_reply, turn_span, user_input,
-};
+use self::transcript::{load, messages, preview, turn_outcome, turn_span, user_input};
 use crate::agents::child::{Runs, agent_cmd, cli_version, lock, pid_alive, tail};
 use crate::agents::history::{Cut, ReadPage, ReadQuery};
 use crate::agents::lifecycle::{
@@ -53,7 +51,7 @@ use tokio::time::Instant;
 const SECOND_WRITER: &str = "agy has no lock between writers: a second process on the same conversation overwrites its steps by index and silently drops messages";
 
 /// What the transcript cannot show, attached to every turn derived from it.
-const TRANSCRIPT_LOSSES: &str = "steps that never ran or were interrupted are absent, a tool step written as RUNNING is never updated, long tool output is cut, steps a TUI rewind removed stay, and two writers or a rewind leave duplicate step indices";
+const TRANSCRIPT_LOSSES: &str = "steps that never ran and some interrupted steps are absent, a tool step written as RUNNING is never updated, long tool output is cut, steps a TUI rewind removed stay, and two writers or a rewind leave duplicate step indices";
 
 pub struct Antigravity<'a> {
     store: &'a Store,
@@ -425,22 +423,17 @@ impl<'a> Antigravity<'a> {
                 self.summary(id)?.map(|s| s.status).unwrap_or_default(),
             )
         };
+        let (transcript_status, text) = turn_outcome(span);
         let turn = model::Turn {
             handle: handle(id),
             turn_id: turn_id.to_string(),
-            status: TurnStatus::Unknown,
+            status: transcript_status,
             error: None,
-            final_text: span_reply(span),
+            final_text: text.map(str::to_owned),
             duration_ms: None,
             basis: None,
         };
-        Ok(foreign_end(
-            turn,
-            closed,
-            ends_with_reply(span),
-            held,
-            &status,
-        ))
+        Ok(foreign_end(turn, closed, held, &status))
     }
 }
 
@@ -454,51 +447,34 @@ enum Foreign {
 /// The rule for a turn agent-talk did not run
 /// (docs/agents/antigravity.md#sending-and-turn-end), setting `turn`'s status and basis. A
 /// later USER_INPUT ends it (`closed`). Otherwise it is open while some process holds the
-/// presence lock. Once none does, the turn is taken as over, which is best effort, since an
-/// `agy acp` process holds no lock (docs/agents/antigravity.md#limitations): completed when
-/// it ends with a reply (`replied`) and the summary `status` is not RUNNING, else unknown.
-fn foreign_end(
-    mut turn: model::Turn,
-    closed: bool,
-    replied: bool,
-    held: bool,
-    status: &str,
-) -> Foreign {
-    let (status, basis) = if closed {
-        let status = if replied {
-            TurnStatus::Completed
-        } else {
-            TurnStatus::Unknown
-        };
-        (
-            status,
-            "transcript-derived: a later USER_INPUT exists".into(),
-        )
-    } else if held {
+/// presence lock. A canceled response records an interruption. A reply completes the turn
+/// if it is bounded or the summary does not say RUNNING. This is best effort since
+/// `agy acp` holds no lock (docs/agents/antigravity.md#limitations).
+fn foreign_end(mut turn: model::Turn, closed: bool, held: bool, status: &str) -> Foreign {
+    if !closed && held {
         return Foreign::Open(format!(
-            "transcript-derived: waiting for a later USER_INPUT, or for the presence lock to be released after a final reply (held by some agy process; summary status {status:?})"
+            "transcript-derived: waiting for a later USER_INPUT or for the presence lock to be released (held by some agy process; summary status {status:?})"
         ));
-    } else if replied && status != RUNNING {
-        (
-            TurnStatus::Completed,
-            format!(
-                "transcript-derived, best effort: the turn ends with a reply without tool calls, no process holds the presence lock and the summary status is {status:?}"
-            ),
+    }
+    let basis = if turn.status == TurnStatus::Interrupted {
+        "transcript-derived: the turn ends with a CANCELED response".into()
+    } else if closed {
+        "transcript-derived: a later USER_INPUT exists".into()
+    } else if turn.status == TurnStatus::Completed && status != RUNNING {
+        format!(
+            "transcript-derived, best effort: the turn ends with a reply without tool calls, no process holds the presence lock and the summary status is {status:?}"
         )
     } else {
-        (
-            TurnStatus::Unknown,
-            format!(
-                "transcript-derived: no process holds the presence lock, the summary status is {status:?} (a killed run may leave RUNNING) and the transcript {} (a denied tool ends the turn without a reply)",
-                if replied {
-                    "ends with a reply"
-                } else {
-                    "does not end with a reply"
-                }
-            ),
+        let ending = if turn.status == TurnStatus::Completed {
+            "ends with a reply"
+        } else {
+            "does not end with a reply"
+        };
+        turn.status = TurnStatus::Unknown;
+        format!(
+            "transcript-derived: no process holds the presence lock, the summary status is {status:?} (a killed run may leave RUNNING) and the transcript {ending} (a denied tool ends the turn without a reply)"
         )
     };
-    turn.status = status;
     turn.basis = Some(format!(
         "{basis}; the transcript is lossy: {TRANSCRIPT_LOSSES}"
     ));
@@ -896,32 +872,116 @@ mod tests {
     /// The decision table of a turn agent-talk did not run.
     #[test]
     fn foreign_turn_rule() {
+        use TurnStatus::{Completed, Interrupted, Unknown};
+
         const IDLE: &str = "CASCADE_RUN_STATUS_IDLE";
-        let end = |closed, replied, held, status| {
+        let end = |closed, transcript_status, held, status| {
             let turn = model::Turn {
                 handle: "antigravity:x".into(),
                 turn_id: "0".into(),
-                status: TurnStatus::Unknown,
+                status: transcript_status,
                 error: None,
                 final_text: None,
                 duration_ms: None,
                 basis: None,
             };
-            match foreign_end(turn, closed, replied, held, status) {
+            match foreign_end(turn, closed, held, status) {
                 Foreign::Ended(t) => Some(t.status),
                 Foreign::Open(_) => None,
             }
         };
         // A later USER_INPUT ends the turn, whoever holds the lock.
-        assert_eq!(end(true, true, true, RUNNING), Some(TurnStatus::Completed));
-        assert_eq!(end(true, false, false, ""), Some(TurnStatus::Unknown));
+        assert_eq!(end(true, Completed, true, RUNNING), Some(Completed));
+        assert_eq!(end(true, Interrupted, true, RUNNING), Some(Interrupted));
+        assert_eq!(end(true, Unknown, false, ""), Some(Unknown));
         // Open while some process holds the presence lock.
-        assert_eq!(end(false, true, true, IDLE), None);
+        assert_eq!(end(false, Completed, true, IDLE), None);
+        assert_eq!(end(false, Interrupted, true, IDLE), None);
         // The lock is free: a reply completes it unless the summary says RUNNING.
-        assert_eq!(end(false, true, false, IDLE), Some(TurnStatus::Completed));
-        assert_eq!(end(false, true, false, ""), Some(TurnStatus::Completed));
-        assert_eq!(end(false, true, false, RUNNING), Some(TurnStatus::Unknown));
-        assert_eq!(end(false, false, false, IDLE), Some(TurnStatus::Unknown));
+        assert_eq!(end(false, Completed, false, IDLE), Some(Completed));
+        assert_eq!(end(false, Completed, false, ""), Some(Completed));
+        assert_eq!(end(false, Completed, false, RUNNING), Some(Unknown));
+        assert_eq!(end(false, Interrupted, false, RUNNING), Some(Interrupted));
+        assert_eq!(end(false, Unknown, false, IDLE), Some(Unknown));
+    }
+
+    #[tokio::test]
+    async fn canceled_foreign_reply_stays_with_its_turn() {
+        use crate::model::Phase;
+        use std::fs;
+        use std::io::Write;
+
+        let store = Store::memory();
+        let mut agy = Antigravity::new(&store);
+        let id = uuid::Uuid::new_v4().to_string();
+        agy.dir = std::env::temp_dir().join(format!("agy-{id}"));
+        let db = agy.dir.join("conversations").join(format!("{id}.db"));
+        fs::create_dir_all(db.parent().unwrap()).unwrap();
+        File::create(db).unwrap();
+        let transcript = agy.transcript_path(&id);
+        fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        // agy 1.6.1 records a streamed reply that SIGINT cut off as CANCELED.
+        fs::write(
+            &transcript,
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"Count to 4000"}
+{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"Starting now"}
+{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"CANCELED","content":"1\n2\n3"}
+"#,
+        )
+        .unwrap();
+        let wait = async |step: &str| {
+            agy.wait(
+                &id,
+                &TurnRef::Turn(step.to_owned()),
+                Instant::now() + Duration::from_secs(3),
+            )
+            .await
+            .unwrap()
+            .turn
+            .unwrap()
+        };
+        let interrupted = wait("0").await;
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&transcript)
+            .unwrap()
+            .write_all(
+                br#"{"step_index":3,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"Say OK"}
+{"step_index":4,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"OK"}
+"#,
+            )
+            .unwrap();
+        let earlier = wait("0").await;
+        let next = wait("3").await;
+        let query = ReadQuery {
+            limit: 10,
+            cursor: None,
+            all: false,
+        };
+        let chat = agy.read(&id, &query).await.unwrap().messages.items;
+        let all = agy
+            .read(&id, &ReadQuery { all: true, ..query })
+            .await
+            .unwrap()
+            .messages
+            .items;
+        fs::remove_dir_all(&agy.dir).unwrap();
+
+        for turn in [interrupted, earlier] {
+            assert_eq!(turn.status, TurnStatus::Interrupted);
+            assert_eq!(turn.final_text.as_deref(), Some("1\n2\n3"));
+        }
+        assert_eq!(next.status, TurnStatus::Completed);
+        assert_eq!(next.final_text.as_deref(), Some("OK"));
+        assert_eq!(
+            chat.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(),
+            ["Count to 4000", "Say OK", "OK"]
+        );
+        let partial = all.iter().find(|m| m.text == "1\n2\n3").unwrap();
+        assert_eq!(
+            (partial.turn_id.as_str(), partial.phase),
+            ("0", Phase::Commentary)
+        );
     }
 
     #[test]

@@ -1,8 +1,9 @@
 # Antigravity CLI
 
 agent-talk runs one `agy -p` process per `new` or `send` and reads history and liveness from
-agy's files. Verified on agy 1.5.21; the database layout was read on 1.2.16. agy updates itself
-in the background, so behaviour can change under an installation.
+agy's files. Headless model selection, history, presence locks and SIGINT were rechecked on
+agy 1.6.1. The standalone TUI cases were last checked on 1.5.21. agy updates itself in the
+background, so behaviour can change under an installation.
 
 ## Terms of service
 
@@ -20,9 +21,12 @@ turn to its `result` event and exits; stdout is the run log
 ([architecture.md](../architecture.md#local-state)). Events: `init {conversation_id}`,
 `step_update`, `result`.
 
-Every agy process, TUI or `-p`, embeds its own language server, reachable only with a
-per-process token its own tool shells receive. So there is no shared daemon and no way to join a
-conversation another process holds.
+`agy -p` embeds its own language server, reachable only with a per-process token its tool
+shells receive. Since 1.6.0, interactive sessions can also attach to a
+[shared local server](https://antigravity.google/blog/agent-view-in-antigravity-cli/) and leave
+turns running after detaching. `-p --server` is refused (`--server is only supported for
+interactive local sessions`), so agent-talk cannot join an interactive session through print
+mode.
 
 `agy models` prints one `<alias>-<effort>\t<name> (<Effort>)` line per combination; `models`
 folds them into the alias, since `--model` takes the alias and `--effort` the level. A line whose
@@ -38,7 +42,8 @@ The store is `~/.gemini/antigravity-cli/`:
   `read`, previews and turns agent-talk did not run use. agy writes it together with
   `transcript.jsonl`, which has the same lines but cuts replies, prompts and tool output at about
   4 KB. The full file is lossy too:
-  - steps that never ran are absent, and so is a reply that an interrupt cut off;
+  - steps that never ran are absent. In 1.5.21 a reply SIGINT cut off was also absent; in
+    1.6.1 both transcripts record it as a `CANCELED` `PLANNER_RESPONSE` with partial text;
   - a tool step written `RUNNING` is never updated;
   - a long tool output is cut at about 10 KB without a mark (the whole output is in
     `brain/<id>/.system_generated/steps/<idx>/output.txt`);
@@ -52,12 +57,11 @@ The store is `~/.gemini/antigravity-cli/`:
   first line of its error. User text is wrapped in `<USER_REQUEST>` plus metadata blocks, which
   agent-talk strips.
 - `conversation_summaries.db`: title, workspaces (the first is the cwd), run status and
-  modification time; `ls` reads it. agy deletes its WAL files when its last process exits, after
-  which a read-only open fails, so agent-talk falls back to `immutable=1`, exact while no writer
-  is open.
+  modification time; `ls` reads it. When the WAL and shared-memory files are absent, a read-only
+  open can fail. agent-talk falls back to `immutable=1`, exact while no writer is open.
 
-TUI and `-p` conversations are indistinguishable (`origin: antigravity`). The CLI has no rename
-command, so `new --name` is refused (`E_UNSUPPORTED`).
+agent-talk reports both TUI and `-p` conversations as `origin: antigravity`. The CLI has no
+rename command, so `new --name` is refused (`E_UNSUPPORTED`).
 
 `--conversation <unknown id>` fails before `init` with `conversation "<id>" not found`. `send`
 checks first that the conversation's db or summary row exists (`E_PRECONDITION`), because it
@@ -112,12 +116,15 @@ was reset, and a free lock with `RUNNING` is a killed run or a turn in an `agy a
   saw an unsuccessful exit status, else `unknown`.
 - `wait --receipt` recovers acceptance, the `result` and the denials from the run log; without
   the log, a receipt that names no turn stays `unknown` (no text matching).
-- A turn agent-talk did not run ends at the next user input, or at a final response without tool
-  calls once the lock is free and the status is not `RUNNING`; short of that it is `running` or
-  `unknown` with a `basis`. agy writes `IDLE` 5 to 30 ms after it frees the lock, so
-  `wait` observes a turn that looks `unknown` once more before it reports that. A TUI keeps the
-  lock after its turn, so the turn stays `running` for `wait` until the TUI moves to another
-  conversation or exits.
+- For a turn agent-talk did not run, `wait` looks at the steps up to the next user input.
+  A final response without tool calls means `completed` once the next input appears or the
+  lock is free and the status is not `RUNNING`. A turn ending in a `CANCELED` response is
+  `interrupted` once the next input appears or the lock is free. `wait` returns any partial
+  reply in `final_text`; `read --all` shows it as commentary. If the next input appears or
+  the lock is free without enough evidence of the outcome, `wait` returns `unknown`. agy can
+  write `IDLE` after it frees the lock, so `wait` checks an `unknown` outcome again before
+  returning it. A TUI keeps the lock after its turn, so without a later input `wait` reports
+  it as `running` until the TUI moves to another conversation or exits.
 - A line written during a turn becomes the next turn, so `agy -p` has no steer (`agy acp` has
   one; [Limitations](#limitations) says why agent-talk does not use it). A send while a turn runs
   meets the lock and is refused, with or without `--steer`.
@@ -173,14 +180,18 @@ and inherit the variables of whoever launched agy, so it ranks before `CLAUDE_CO
   from its first turn until the process cancels a turn or exits; and `wait` on a turn that
   process runs reports `unknown`, or `completed` at a reply that is not its last once another
   agy start has reset the status.
+- The presence-lock lifetime for conversations held by the shared local server has not been
+  verified, including after an interactive client detaches. agent-talk detects foreign writers
+  through the on-disk presence lock.
 - A TUI that switched conversations can overwrite steps an agent-talk `send` appended once it
   resumes its cached copy; nothing on disk reveals that copy.
 - After a TUI overwrote steps agent-talk appended, `read` shows the TUI's prompt at such a step
   index with the sender of agent-talk's message.
 - After a TUI rewind, `read` still shows the steps it deleted, followed by the new steps under
   the same indices.
-- A foreign turn that Esc cut off leaves no reply and no interruption mark in the transcript, so
-  it reads as `unknown`, like a turn a denial ended.
+- A foreign turn without a recorded response or interruption marker has an `unknown` outcome.
+  This was observed when Esc interrupted a TUI turn on 1.5.21; Esc in the 1.6.1 TUI has not
+  been rechecked.
 - The `immutable=1` fallback can read a stale page when a writer starts at that moment.
 - Unverified: what Auto mode does headless when its review would ask (agent-talk expects the
   same denial); whether an earlier content-safety `ERROR_MESSAGE` step makes a later `-p`
