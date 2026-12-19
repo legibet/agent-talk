@@ -18,8 +18,8 @@ Codex, where `sleep` runs under any sandbox.
 Every tier but `offline` makes real model calls, so name the tiers you need: the one for the
 adapter you changed, `offline` always, `all` before a release. CI runs `offline` on a runner with
 no agent installed, so its checks need none. Default models are gpt-6-luna, sonnet,
-deepseek/deepseek-flash, grok-4.7, gemini-4-neon, deepseek/deepseek-flash and `swe-2-1-medium` (at
-effort medium); override them with `LIVE_CODEX_MODEL`, `LIVE_CLAUDE_MODEL`,
+deepseek/deepseek-flash, grok-4.7, gemini-4-neon, deepseek/deepseek-flash and `swe-2-1-medium`;
+override them with `LIVE_CODEX_MODEL`, `LIVE_CLAUDE_MODEL`,
 `LIVE_OPENCODE_MODEL`, `LIVE_GROK_MODEL`, `LIVE_ANTIGRAVITY_MODEL`, `LIVE_PI_MODEL`,
 `LIVE_DEVIN_MODEL`. pi's `settings` also runs deepseek/deepseek-v4-pro as the model a user
 switched to (`LIVE_PI_OTHER_MODEL`). Codex's `foreign-writer` starts its own thread with an unload delay of 5 s
@@ -41,9 +41,10 @@ and run `devin list --format json --process-model in-process` once to initialize
 before the harness checks `agent-talk status`. The tests use their own sessions in
 `target/live-work`, except for the `normal`-mode session created by `devin -p` in the run's
 temporary directory. Every Devin command passes `--process-model in-process`.
-`LIVE_DEVIN_MODEL` must be a model id that `agent-talk models devin` lists and that accepts
-the efforts `medium` and `high`, which `settings` sets; the listing does not show efforts.
-The permission checks need a command the user's `permissions.allow` does not allow (`touch`).
+`LIVE_DEVIN_MODEL` must be an id listed by `agent-talk models devin`. The `settings` check
+verifies model and full access, then reports INCONCLUSIVE if the model offers no alternate
+effort. Other checks do not depend on changing effort. The permission checks need a command
+the user's `permissions.allow` does not allow (`touch`).
 
 The script runs every agent without the calling session's variables and without `HERDR_*`, so
 that the agents' hooks do not report the harness's sessions to herdr. Its own files, Grok's

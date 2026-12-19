@@ -377,7 +377,6 @@ AGENTS = {
         slow_timeout="5",
         held_by_child=False,
         recovered=("interrupted", "completed"),
-        new_args=("--effort", "medium"),
     ),
 }
 
@@ -1400,25 +1399,37 @@ def devin_tier():
     a = AGENTS["devin"]
     shared(a)
 
-    def loaded_settings(sid: str) -> dict:
-        """The session's config options as a load reports them: `model` names the family option
-        the model was set to, `thought_level` the effort, `mode` the permission mode."""
+    def loaded_options(sid: str) -> dict:
         with DevinAcp(DIR) as d:
-            r = d.request("session/load", {"sessionId": sid, "cwd": str(DIR), "mcpServers": []})["result"]
-        return {o["id"]: o.get("currentValue") for o in r["configOptions"]}
+            r = d.request("session/load", {"sessionId": sid, "cwd": str(DIR), "mcpServers": []})
+        expect("result" in r, "load the session's config options")
+        return {o["id"]: o for o in r["result"]["configOptions"]}
 
     def settings():
-        # Effort is set after the model, which resets it; full access is the stored bypass
-        # mode, which later loads keep.
-        s = loaded_settings(native(need("devin")))
-        expect((s.get("model"), s.get("thought_level")) == (a.model, "medium"), f"new --effort medium: {s}")
-        out = new(a, "reply with the single word one", "--wait")
-        h = st["devin_bypass"] = out["handle"]
-        out = cli("send", h, "reply with the single word two", "--effort", "high", "--full-access", "--wait")
+        # Start at a different effort from the model's default, then switch back. Full
+        # access is checked even on models with no selectable effort.
+        options = loaded_options(native(need("devin")))
+        expect(options.get("model", {}).get("currentValue") == a.model, "load reports the requested model")
+        effort = options.get("thought_level", {})
+        default = effort.get("currentValue")
+        alternate = next((o["value"] for o in effort.get("options", []) if o["value"] != default), None)
+        new_effort = ("--effort", alternate) if alternate is not None else ()
+        out = new(a, "reply with the single word one", *new_effort, "--wait")
+        h = out["handle"]
+        if alternate is not None:
+            before = loaded_options(native(h)).get("thought_level", {}).get("currentValue")
+            expect(before == alternate, f"new --effort {alternate}: got {before!r}")
+        send_effort = ("--effort", default) if alternate is not None else ()
+        out = cli("send", h, "reply with the single word two", *send_effort, "--full-access", "--wait")
         expect(out["turn"]["status"] == "completed" and "two" in final(out), "completed ~ two")
-        s = loaded_settings(native(h))
-        expect((s.get("model"), s.get("thought_level")) == (a.model, "high"), f"send --effort high: {s}")
+        options = loaded_options(native(h))
+        expect(options.get("model", {}).get("currentValue") == a.model, "send kept the requested model")
         expect(devin_row(native(h)).get("agent_mode") == "bypass", "send --full-access: the stored mode is bypass")
+        st["devin_bypass"] = h
+        if alternate is None:
+            raise Inconclusive(f"{a.model} offers no alternate effort; model and full-access settings passed")
+        after = options.get("thought_level", {}).get("currentValue")
+        expect(after == default, f"send --effort {default}: got {after!r}")
 
     def tools():
         # A tool call reads as one `other` message; --raw returns the chain's records.
@@ -1482,8 +1493,8 @@ def devin_tier():
         with DevinAcp(DIR) as d:
             sid = d.request("session/new", {"cwd": str(DIR), "mcpServers": []})["result"]["sessionId"]
             track("devin", sid)
-            d.request("session/set_config_option", {"sessionId": sid, "configId": "model", "value": a.model})
-            d.request("session/set_config_option", {"sessionId": sid, "configId": "thought_level", "value": "medium"})
+            selected = d.request("session/set_config_option", {"sessionId": sid, "configId": "model", "value": a.model})
+            expect("result" in selected, "devin acp accepted the requested model")
             prompt = [{"type": "text", "text": "reply with the single word ok"}]
             expect("result" in d.request("session/prompt", {"sessionId": sid, "prompt": prompt}), "devin acp prompt")
         probe = DIR / "live-devin-foreign.txt"
