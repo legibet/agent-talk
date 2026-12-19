@@ -93,7 +93,7 @@ fn add_agents(rows: &mut HashMap<String, Row>, agents: Vec<AgentEntry>, cwd: Opt
         let started = ms_key(a.started_at.unwrap_or(0));
         if let Some(row) = rows.get_mut(&id) {
             if started > row.recency {
-                row.recency.clone_from(&started);
+                row.recency = started;
             }
             // A session is listed twice when a background run of it ended and a live
             // process holds it (2.1.311); the live entry wins whatever the order.
@@ -493,8 +493,9 @@ impl<'a> Claude<'a> {
     /// The turn `turn_id` of a run of session `id` that ended: its `result` event; without
     /// one, what the transcript, the other record of the turn, shows of it
     /// (docs/behaviour.md#reading-and-waiting), else how the process exited (`status` is
-    /// `None` when this command did not see the exit). A run that never took the message
-    /// rejects the receipt (docs/architecture.md#adapters).
+    /// `None` when this command did not see the exit). A run that never took the message,
+    /// by its events and by the transcript, rejects the receipt
+    /// (docs/architecture.md#adapters).
     async fn finished(
         &self,
         id: &str,
@@ -503,11 +504,6 @@ impl<'a> Claude<'a> {
         run: &Run,
         status: Option<ExitStatus>,
     ) -> Result<model::Turn> {
-        if !run.started() {
-            let e = self.runs.startup_error(receipt_id, status);
-            let e = Error::from_agent(ErrorCode::Precondition, e);
-            return Err(reject_unstarted(self.store, receipt_id, e));
-        }
         if let Some(r) = &run.result {
             return Ok(r.turn(handle(id), turn_id.into()));
         }
@@ -531,6 +527,25 @@ impl<'a> Claude<'a> {
         // is complete.
         let live = self.live(id).await;
         let entries = load(&self.require_transcript(id)?)?;
+        if !run.started() {
+            // The events did not show the input taken. Its line in the transcript is the
+            // delivery itself, whatever the events said.
+            let delivered = self
+                .transcript(id)
+                .and_then(|path| load(&path).ok())
+                .is_some_and(|entries| {
+                    entries
+                        .iter()
+                        .any(|e| e.uuid() == Some(turn_id) && e.is_prompt())
+                });
+            if !delivered {
+                let e = self.runs.startup_error(receipt_id, status);
+                let e = Error::from_agent(ErrorCode::Precondition, e);
+                return Err(reject_unstarted(self.store, receipt_id, e));
+            }
+            self.store
+                .accept(receipt_id, None, Some(turn_id), Some(turn_id))?;
+        }
         let branch = live_branch(&entries);
         // Only the live branch is read: a prompt superseded by a resume from an earlier
         // point has no answer of its own there.

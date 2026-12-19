@@ -89,16 +89,17 @@ keeps X in memory and overwrites on `/resume`. So agent-talk takes its own sessi
 refuses `E_LOCKED` while its own child still runs a turn (known from its pid records), and
 `E_FOREIGN_LIVE` while the presence lock is held otherwise.
 
-The summary status is `RUNNING` during a turn and `IDLE` after, but it proves neither. A killed run
-leaves `RUNNING`. Every agy process, a TUI included, resets all rows to `IDLE` when it starts, also
-the row of a turn another process is running, which turns `RUNNING` again only at that turn's next
-step. A run waiting on a backgrounded command is `IDLE`, and an `agy acp` process leaves its
-conversation `RUNNING` while it is idle after a turn. Liveness is therefore the presence lock.
-In `ls` a conversation is `running` while an agent-talk child runs its turn or the lock is held
-with status `RUNNING`, and `idle` when the lock is free and the status is not `RUNNING`.
-Otherwise it is `unknown`: a held lock without `RUNNING` is an idle TUI or a turn whose status
-was reset, and a free lock with `RUNNING` is a killed run, a turn in an `agy acp` process or a
-turn detached into the shared local server ([Limitations](#limitations)).
+The summary status is `RUNNING` during a turn and `IDLE` after, but it proves neither. A killed
+run leaves `RUNNING` until an agy process next opens the conversation, which resets the row to
+`IDLE` about half a second after it took the presence lock; for that moment `ls` shows the idle
+holder as `running`. A run waiting on a backgrounded command is `IDLE`, and an `agy acp` process
+leaves its conversation `RUNNING` while it is idle after a turn. Liveness is therefore the
+presence lock. In `ls` a conversation is `running` while an agent-talk child runs its turn or
+the lock is held with status `RUNNING`, and `idle` when the lock is free and the status is not
+`RUNNING`. Otherwise it is `unknown`: a held lock without `RUNNING` is an idle TUI or a turn
+whose status another agy process reset ([Limitations](#limitations)), and a free lock with
+`RUNNING` is a killed run, a turn in an `agy acp` process or a turn detached into the shared
+local server ([Limitations](#limitations)).
 
 ## Sending and turn end
 
@@ -207,8 +208,10 @@ and inherit the variables of whoever launched agy, so it ranks before `CLAUDE_CO
 - A foreign turn without a recorded response or interruption marker has an `unknown` outcome.
   This was observed when Esc interrupted a TUI turn on 1.5.21; Esc in the 1.6.1 TUI has not
   been rechecked.
-- Unverified: what Auto mode does headless when its review would ask (agent-talk expects the
-  same denial); whether an earlier content-safety `ERROR_MESSAGE` step makes a later `-p`
-  `result` `ERROR`, which would report a turn that replied as `failed` (an earlier
-  model-retry `ERROR_MESSAGE` does not); `result` statuses other than `SUCCESS` and
+- Unverified: whether an agy process still resets the status of conversations it does not open,
+  and of a turn another process is running, as every agy start did on 1.5.21 (a reset turn
+  turned `RUNNING` again at its next step); what Auto mode does headless when its review would
+  ask (agent-talk expects the same denial); whether an earlier content-safety `ERROR_MESSAGE`
+  step makes a later `-p` `result` `ERROR`, which would report a turn that replied as `failed`
+  (an earlier model-retry `ERROR_MESSAGE` does not); `result` statuses other than `SUCCESS` and
   `ERROR` (anything else is `failed`).

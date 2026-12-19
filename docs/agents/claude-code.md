@@ -62,8 +62,9 @@ accepted.
 ## Sending and turn end
 
 - The receipt is accepted at the `system/init` that lists agent-talk's input line in
-  `user_message_uuids`, or at a `result` without any `system/init`; a process that exits before
-  either is rejected with its stderr. That `init` is not always the first: resuming a session
+  `user_message_uuids`, or at a `result` without any `system/init`. A process that exits before
+  either is rejected with its stderr, unless the transcript has the input line all the same.
+  That `init` is not always the first: resuming a session
   whose transcript lists a background command as still running opens with a turn of the
   runtime's own, the notice that the command did not finish, whose `init` lists no input and
   whose `result` has a null `user_message_uuid`.

@@ -474,8 +474,9 @@ fn foreign_end(mut turn: model::Turn, closed: bool, held: bool, status: &str) ->
 /// A conversation's `ls` state and `loaded` (docs/agents/antigravity.md#writers-and-liveness):
 /// from agent-talk's own child when one runs it, else from the presence lock (`None` when it
 /// could not be checked) and whether the summary status is RUNNING. The status alone proves
-/// neither: a killed run can leave RUNNING with the lock released, and another agy process
-/// starting resets a running turn's status until its next step.
+/// neither: a killed run leaves RUNNING with the lock released, until the next process that
+/// opens the conversation resets it shortly after taking the lock, and another agy process may
+/// reset a running turn's status until its next step.
 fn session_state(own_run: bool, held: Option<bool>, running: bool) -> (SessionState, Loaded) {
     let state = match (own_run, held, running) {
         (true, ..) | (false, Some(true), true) => SessionState::Running,

@@ -1216,8 +1216,10 @@ def antigravity_tier():
         wait_for(lambda: agy_lock_held(conv), 30, "the foreign agy process took the presence lock")
         out = cli("send", h, "x", expect_exit=2)
         expect(code(out) == "E_FOREIGN_LIVE", "E_FOREIGN_LIVE")
-        row = ls_row("antigravity", h)
-        expect(row["observations"]["loaded"] == "yes" and row["state"] == "unknown", "ls: loaded, unknown")
+        # `killed` left the status RUNNING, which agy resets about half a second after it took
+        # the lock; until then ls reads the held lock as a running turn.
+        wait_for(lambda: ls_row("antigravity", h)["state"] == "unknown", 5, "ls: unknown", 0.2)
+        expect(ls_row("antigravity", h)["observations"]["loaded"] == "yes", "ls: loaded")
         line = {"event": "user", "message": {"content": "reply with the single word foreign"}}
         proc.stdin.write(json.dumps(line) + "\n")
         proc.stdin.flush()
