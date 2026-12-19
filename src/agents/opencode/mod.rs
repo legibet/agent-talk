@@ -6,12 +6,12 @@
 //! chooses (`session.prompt.id`). Where a turn ends is decided from history (`history::Span`,
 //! docs/agents/opencode.md#sending-and-turn-end). Live, `session.execution.{succeeded,
 //! failed,interrupted}` says only that some execution ended, so history is re-read at each
-//! one: the SSE stream replays nothing and one execution can serve several user messages.
+//! one and when the service delivers another message after ours.
 
 mod history;
 mod transport;
 
-use self::history::{execution_start, find_span, messages, turn_before};
+use self::history::{find_span, messages, turn_before, turn_start};
 use self::transport::{Event, Events, ModelRef, Service, SessionInfo};
 use crate::agents::history::{ReadPage, ReadQuery, RemoteHistory};
 use crate::agents::lifecycle::{
@@ -280,7 +280,7 @@ impl<'a> OpenCode<'a> {
     }
 
     /// Follow the event stream until the turn ends. History is consulted at the start
-    /// (the gap before the subscription) and after every execution end for this session.
+    /// (the gap before the subscription), on later deliveries and at execution end.
     /// Pending permission requests are read before the target is looked up and answered
     /// only if the target is still unfinished afterwards: for a finished or unknown
     /// target they belong to someone else's turn.
@@ -318,22 +318,27 @@ impl<'a> OpenCode<'a> {
             match ev {
                 Event::PermissionAsked { data } if data["sessionID"] == session_id => {
                     self.on_permission(svc, w, data).await?;
+                    continue;
                 }
                 Event::PermissionReplied { data } if data.session_id == session_id => {
                     let id = json!(data.request_id);
                     resolve(self.store, &mut w.approvals, |a| a.request_id == id);
+                    continue;
                 }
-                Event::InboxDelivered { data }
-                    if data.session_id == session_id && data.inbox_id == w.msg_id =>
-                {
-                    w.delivery = Delivery::Delivered;
-                }
-                Event::ExecutionEnded { data } if data.session_id == session_id => {
-                    if let Lookup::Done(t) = self.lookup(svc, w).await? {
-                        return Ok(t);
+                Event::InboxDelivered { data } if data.session_id == session_id => {
+                    if data.inbox_id == w.msg_id {
+                        w.delivery = Delivery::Delivered;
+                        continue;
+                    }
+                    if w.delivery != Delivery::Delivered {
+                        continue;
                     }
                 }
-                _ => {}
+                Event::ExecutionEnded { data } if data.session_id == session_id => {}
+                _ => continue,
+            }
+            if let Lookup::Done(t) = self.lookup(svc, w).await? {
+                return Ok(t);
             }
         }
     }
@@ -645,8 +650,8 @@ impl Agent for OpenCode<'_> {
         )
     }
 
-    /// The service interrupts a session, not a turn, so the named turn is first found
-    /// running in an execution an agent-talk message started
+    /// Before interrupting the session, check that the named message belongs to the
+    /// running turn and that agent-talk started it
     /// (docs/agents/opencode.md#sending-and-turn-end).
     async fn stop(&self, session_id: &str, target: &TurnRef) -> Result<()> {
         let handle = handle(session_id);
@@ -677,11 +682,15 @@ impl Agent for OpenCode<'_> {
                 ));
             }
         }
-        let started_here = match execution_start(&svc, session_id, &msg_id).await? {
+        let started_here = match turn_start(&svc, session_id, &msg_id).await? {
             Some(first) => self.store.sender_of(&first)?.is_some(),
             None => false,
         };
         if !started_here {
+            // The turn may have ended between the two history reads.
+            if let Lookup::Done(_) = self.lookup(&svc, &mut w).await? {
+                return Ok(());
+            }
             return Err(not_started_here(&handle, &msg_id));
         }
         svc.interrupt(session_id).await

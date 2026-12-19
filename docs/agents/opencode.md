@@ -81,25 +81,27 @@ indicator, and a session waiting on a permission request still counts as running
   execution up to its `idle`. The cut step can hold the whole answer and the resumed step only a
   short note on it, so the last text of a step that the restart notice directly follows also
   counts as a reply.
-- A turn ends at the first `idle` after its user message (status = its outcome), at an aborted
-  assistant row followed directly by a user row, or at an aborted row still last when the
-  session is no longer active on a second read (`interrupted`). Anything else after an aborted
-  row (its `idle`, a restart notice, more assistant rows) belongs to the same turn. History is
-  re-read at each execution end of the session, since one execution can serve several messages.
+- One execution can contain several replies. A user message after an assistant step with
+  `finish: stop` starts a new turn. Model, agent and location switches, system rows and
+  compaction can appear between the reply and the prompt. The previous turn is already
+  `completed`, even if the next one fails or is interrupted. This also applies to a steer
+  delivered after the reply. A steer delivered during tool work shares the pending reply.
+  `wait` checks history on subsequent deliveries as well as on execution end so that the
+  first caller need not wait for the second reply.
+- Otherwise the turn ends at the first `idle` (status = its outcome), or as `interrupted` at
+  an aborted assistant step followed directly by a user message or still last once the
+  session is inactive on a second read. A restart notice or further steps after an abort
+  can continue the same turn.
 - **Stop** is `POST /api/session/{id}/interrupt`, which takes no message id: it interrupts
   whatever execution the session runs (`{"interrupted": true}`, or `false` on an idle session),
   kills its tool process and writes the aborted assistant row and an `idle` with
-  `outcome: interrupted` (2.4.2). So `stop` first establishes from history that the message was
-  delivered, that its execution has not ended, and that the execution's first input is an
-  agent-talk message. An execution the user's prompt started, or one that begins at a
-  `synthetic` row, is refused, and only a user message's id names a turn to stop. Every message
-  delivered into the execution ends with it, and messages still in the inbox stay there until
-  the next execution.
-- Every message delivered into one execution ends at the same `idle`, so one reply can cover
-  several messages. The turn's reply is the `final` messages after the last input delivered
-  into the execution (a user message or a `synthetic` row other than the restart notice),
-  joined in order (normally one; two after a restart), else the last assistant text after
-  that input.
+  `outcome: interrupted` (2.4.2). So `stop` checks that the named user message is still
+  part of the running turn and the first input of that turn came from agent-talk.
+  Stopping an earlier, answered message returns its reply and leaves the next turn running.
+  Messages still in the inbox stay there until the next execution.
+- The reply consists of the `final` messages after the turn's last input (a user message
+  or a `synthetic` row other than a restart notice), joined in order, or the last assistant
+  text after that input if there is no final message.
 - The service writes a background job's result as a `synthetic` row (see Limitations). One that
   opens an execution, after an `idle`, is a turn of its own whose id is the row's id: `read`
   shows it and its reply under that id, and `wait --turn` on it returns that reply. `stop`
@@ -180,13 +182,12 @@ serves every session of a location, so its environment does not name the caller.
   later as a `synthetic` row (`<background-result kind="subagent" …>`), usually in an execution
   and a turn of its own (see Sending and turn end); background shells report the same way.
   `wait` on the first turn does not cover them; `read` shows them.
-- `stop` checks the execution and then interrupts the session, in two requests. An execution that
-  ends in between, with another starting at once from the inbox, would take the interrupt
-  instead; the service offers no interrupt that names an execution.
-- `stop` refuses when, since the last execution end that history shows, an aborted step is
-  followed by a user message or a `synthetic` row: the step may have ended an execution without
-  an `idle`, so history does not show whose execution runs now. A turn that goes on after a
-  service restart behind such a step is refused for the same reason.
+- `stop` checks the running turn and then interrupts the session in separate requests. If
+  the next turn starts in between, it can take the interrupt instead. The service offers
+  no interrupt that names a turn.
+- An aborted step immediately before a user message ends the previous turn. If other rows
+  intervene, or a `synthetic` row follows the abort, history may leave it unclear who started
+  the current turn. `stop` refuses in that case, including after a service restart.
 - A clean end of the event stream during `wait` re-reads history once before `E_TRANSPORT`.
 - History alone cannot tell a message-less reject from a graceful shutdown, a crash mid-step from
   a running step, a `shutdown` interrupt before the first step from steer batching, or a queued

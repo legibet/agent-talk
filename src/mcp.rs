@@ -50,7 +50,8 @@ come later as a separate turn, which read shows and wait with its turn_id then r
 
 While a turn is running, plain send queues after the current reply on codex, opencode and grok \
 (when held by a live leader), and steer=true delivers into the running turn at its next step \
-(or starts a turn when idle); other agents refuse send while a turn runs. A queued message is \
+(or starts a turn when idle); other agents refuse send while a turn runs. An opencode steer \
+can arrive after the reply and start a separate turn. Wait on its receipt too. A queued message is \
 read only when the current reply ends, which can be the end of a long task, so steer progress, a \
 blocker or an answer the running work needs. To end work that should not continue, call stop, \
 then send the corrected request to the same session, which keeps its history and file edits. \
@@ -162,7 +163,7 @@ struct SendParams {
     handle: String,
     /// The message.
     text: String,
-    /// Deliver into the running turn at its next step instead of queuing after the current reply (`codex`, `opencode`, and `grok` in a live leader; starts a normal turn when idle). Defaults to false.
+    /// Deliver at the next step (`codex`, `opencode`, and `grok` in a live leader). Starts a turn when idle. Defaults to false.
     steer: Option<bool>,
     /// Switch the session to this model ID (from `models`). Sessions started by `agent-talk` only.
     model: Option<String>,
@@ -424,7 +425,7 @@ impl Server {
         title = "Send message",
         output_schema = schema_for_type::<Outcome>(),
         annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false),
-        description = "Continue an existing session by sending a message. Sessions started by agent-talk keep their prior settings unless model, effort or full_access=true is set (settings changes are refused on user-started sessions and with steer=true). Returns receipt, plus turn (reply in turn.final_text) and approvals when wait=true. On OpenCode, one reply can cover several queued messages; use read to see each message."
+        description = "Continue an existing session by sending a message. Sessions started by agent-talk keep their prior settings unless model, effort or full_access=true is set (settings changes are refused on user-started sessions and with steer=true). Returns receipt, plus turn (reply in turn.final_text) and approvals when wait=true. On OpenCode, a steer can share the current reply or get a separate one."
     )]
     async fn send(
         &self,

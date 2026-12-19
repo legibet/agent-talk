@@ -200,9 +200,8 @@ enum Cmd {
         handle: String,
         /// The message.
         text: String,
-        /// Deliver the message into the running turn instead of queuing it after the current
-        /// reply (codex, opencode, grok session in a live leader). When idle, starts a new turn
-        /// like a plain send.
+        /// Deliver at the next step (codex, opencode, grok session in a live leader).
+        /// Starts a new turn when idle or when OpenCode has already finished its reply.
         #[arg(long)]
         steer: bool,
         #[command(flatten)]

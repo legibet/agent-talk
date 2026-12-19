@@ -903,15 +903,20 @@ def opencode_tier():
     shared(a)
 
     def steer():
-        # Steer joins the running execution: the steered message and the one it joined end
-        # with the same reply.
+        # A steer may reach the model before it replies, or after the first reply
+        # finished. In either case wait must return the answer read shows for each.
         h = need("opencode")
-        r1 = cli("send", h, COUNT)["receipt"]["receipt_id"]
+        first = cli("send", h, COUNT)["receipt"]
         wait_for(lambda: ls_row("opencode", h)["state"] == "running", 20, "the session running")
         out = cli("send", h, "stop counting and reply with the single word steered", "--steer", "--wait")
         expect(out["turn"]["status"] == "completed", "the steered message completed")
-        joined = cli("wait", h, "--receipt", r1, "--timeout", "120")
-        expect(joined["turn"]["final_text"] == out["turn"]["final_text"], "both end with the same reply")
+        original = cli("wait", h, "--receipt", first["receipt_id"], "--timeout", "120")
+        msgs = cli("read", h, "--limit", "4")["messages"]
+        replies = {m["turn_id"]: m["text"] for m in msgs if m["phase"] == "final"}
+        second_reply = replies[out["turn"]["turn_id"]]
+        expect(out["turn"]["final_text"] == second_reply, "the steered message gets its own reply")
+        expected = replies.get(first["turn_id"], second_reply)
+        expect(original["turn"]["final_text"] == expected, "the original gets its own reply or the shared reply")
 
     def settings():
         # The session itself changes: the variant for this and later prompts, the rules to

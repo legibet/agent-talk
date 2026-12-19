@@ -83,8 +83,7 @@ fn or_unknown(v: &Value) -> &str {
 /// Everything in history from a user message to the end of its turn.
 pub struct Span {
     user: Value,
-    /// Rows after the user message, oldest first: up to the `idle` (excluded), or up to the
-    /// interrupted step (included).
+    /// Rows after the user message, oldest first, through the row that ended the turn.
     after: Vec<Value>,
     end: Option<End>,
 }
@@ -92,42 +91,47 @@ pub struct Span {
 /// How the turn ended in history (docs/agents/opencode.md#sending-and-turn-end).
 enum End {
     /// The `idle` row an execution end writes.
-    Idle(Value),
+    Idle,
+    /// The service delivered another prompt after the reply, before going idle.
+    Answered,
     /// An interrupt with reason `shutdown` (message-less permission reject, service going
     /// down) writes no `idle`; the aborted step is the turn's last row, followed by
     /// another execution's input or by nothing while the session is inactive.
     Aborted,
 }
 
+/// Setting changes can appear between a finished reply and the next prompt. An
+/// aborted step needs an immediate successor to distinguish shutdown from a restart
+/// (docs/agents/opencode.md#sending-and-turn-end).
+fn turn_end<'a>(row: &Value, mut after: impl Iterator<Item = &'a Value>) -> Option<End> {
+    if row["type"] == "idle" {
+        return Some(End::Idle);
+    }
+    if aborted(row) {
+        return (after.next()?["type"] == "user").then_some(End::Aborted);
+    }
+    if row["type"] != "assistant" || row["finish"] != "stop" {
+        return None;
+    }
+    let next = after.find(|r| {
+        !matches!(
+            r["type"].as_str(),
+            Some(
+                "model-switched" | "agent-switched" | "location-switched" | "system" | "compaction"
+            )
+        )
+    })?;
+    (next["type"] == "user").then_some(End::Answered)
+}
+
 impl Span {
     /// `after`: what follows the user message in history, oldest first.
     fn new(user: Value, mut after: Vec<Value>) -> Span {
-        let end_at = after.iter().enumerate().find_map(|(i, r)| {
-            if r["type"] == "idle" {
-                return Some(i);
-            }
-            if !aborted(r) {
-                return None;
-            }
-            // A user message right after the aborted step is another execution's input;
-            // anything else continues this one: its own `idle` (user interrupt), a restart
-            // notice, or further steps after the location closed during a permission prompt
-            // (`needsContinuation` in OpenCode's `step.ts`, read in source on 2.0.22).
-            // Nothing after it yet: undecided.
-            (after.get(i + 1)?["type"] == "user").then_some(i)
+        let end = (0..after.len()).find_map(|i| {
+            let end = turn_end(&after[i], after[i + 1..].iter())?;
+            after.truncate(i + 1);
+            Some(end)
         });
-        let end = match end_at {
-            Some(i) if after[i]["type"] == "idle" => {
-                let idle = after.remove(i);
-                after.truncate(i);
-                Some(End::Idle(idle))
-            }
-            Some(i) => {
-                after.truncate(i + 1);
-                Some(End::Aborted)
-            }
-            None => None,
-        };
         Span { user, after, end }
     }
 
@@ -145,32 +149,34 @@ impl Span {
 
     /// The turn, once it ended.
     pub fn turn(&self, session_id: &str) -> Option<model::Turn> {
+        let last = self.after.last()?;
         let (status, ended_at, basis) = match self.end.as_ref()? {
-            End::Idle(idle) => (
-                match idle["outcome"].as_str() {
+            End::Idle => (
+                match last["outcome"].as_str() {
                     Some("succeeded") => TurnStatus::Completed,
                     Some("failed") => TurnStatus::Failed,
                     Some("interrupted") => TurnStatus::Interrupted,
                     _ => TurnStatus::Unknown,
                 },
-                idle["time"]["created"].as_i64(),
-                "history: the first idle row after the message; one execution may answer several messages",
+                last["time"]["created"].as_i64(),
+                "history: the idle row after the message",
+            ),
+            End::Answered => (
+                TurnStatus::Completed,
+                last["time"]["completed"].as_i64(),
+                "history: the reply ended before the next prompt was delivered",
             ),
             End::Aborted => (
                 TurnStatus::Interrupted,
-                self.after
-                    .last()
-                    .and_then(|r| r["time"]["completed"].as_i64()),
+                last["time"]["completed"].as_i64(),
                 "history: an interrupted step with no idle row after it",
             ),
         };
-        // What answers the last input of the execution, which every message joined into it
-        // shares: the messages `read` marks final, in order (one in a plain turn, two when a
-        // restart cut the reply off and the resumed turn added to it), else the last text
-        // (interrupted, failed).
+        // Joined inputs share the reply to the last one. A restart can split the reply
+        // across two steps; a failed or interrupted turn may have only partial text.
         let last_input = self.after.iter().rposition(input);
         let batch = &self.after[last_input.map_or(0, |i| i + 1)..];
-        let assistants: Vec<&Value> = batch.iter().filter(|r| r["type"] == "assistant").collect();
+        let assistants = batch.iter().filter(|r| r["type"] == "assistant");
         let replies: Vec<&str> = batch
             .iter()
             .enumerate()
@@ -178,7 +184,7 @@ impl Span {
             .collect();
         let final_text = if replies.is_empty() {
             assistants
-                .iter()
+                .clone()
                 .rev()
                 .find_map(|r| texts(r).last())
                 .map(String::from)
@@ -187,12 +193,8 @@ impl Span {
         };
         // A failed execution puts its error on the idle row, and can end without an
         // assistant row (docs/agents/opencode.md#sending-and-turn-end).
-        let failure = match &self.end {
-            Some(End::Idle(idle)) => error(idle),
-            _ => None,
-        };
-        let error = failure
-            .or_else(|| assistants.iter().rev().find_map(|r| error(r)))
+        let error = error(last)
+            .or_else(|| assistants.rev().find_map(error))
             .cloned();
         Some(model::Turn {
             handle: handle(session_id),
@@ -232,21 +234,18 @@ pub async fn find_span(svc: &Service, session_id: &str, msg_id: &str) -> Result<
     Ok(None)
 }
 
-/// The id of the user message that started the execution answering the user message
+/// The id of the user message that started the turn containing the user message
 /// `msg_id`, for `stop` (docs/agents/opencode.md#sending-and-turn-end). `None` when
 /// something else started it, or when its start lies beyond `SPAN_PAGES`.
-pub async fn execution_start(
-    svc: &Service,
-    session_id: &str,
-    msg_id: &str,
-) -> Result<Option<String>> {
+pub async fn turn_start(svc: &Service, session_id: &str, msg_id: &str) -> Result<Option<String>> {
     let mut rows: Vec<Value> = Vec::new(); // newest first
     let mut cursor: Option<String> = None;
     for _ in 0..SPAN_PAGES {
         let (page, next) = svc.history(session_id, cursor.as_deref()).await?;
+        let whole = page.is_empty() || next.is_none();
         rows.extend(page);
-        if let Some(execution) = execution(&rows, msg_id, next.is_none()) {
-            return Ok(starter(execution)?.map(String::from));
+        if let Some(turn) = current_turn(&rows, whole) {
+            return Ok(starter(turn, msg_id)?.map(String::from));
         }
         match next {
             Some(c) => cursor = Some(c),
@@ -256,43 +255,35 @@ pub async fn execution_start(
     Ok(None)
 }
 
-/// In `rows` (newest first, `whole` when they are all of history), the rows since the
-/// execution before the one answering the user message `msg_id` ended: at an `idle` row, or
-/// at an aborted step directly followed by a user message. `None` when the message is not
-/// there (only a user message names a turn) or the rows do not reach back that far.
-fn execution<'a>(rows: &'a [Value], msg_id: &str, whole: bool) -> Option<&'a [Value]> {
-    let at = rows
-        .iter()
-        .position(|r| id(r) == msg_id && r["type"] == "user")?;
-    let before = (at + 1..rows.len()).find(|&i| {
-        rows[i]["type"] == "idle" || (aborted(&rows[i]) && rows[i - 1]["type"] == "user")
-    });
+/// The running turn, newest first. A page may end between a reply and the next prompt.
+/// Keep reading until we see the boundary or reach the start of history.
+fn current_turn(rows: &[Value], whole: bool) -> Option<&[Value]> {
+    let before = (0..rows.len()).find(|&i| turn_end(&rows[i], rows[..i].iter().rev()).is_some());
     match before {
         Some(i) => Some(&rows[..i]),
         None => whole.then_some(rows),
     }
 }
 
-/// The id of the user message that started the execution whose rows these are (newest
-/// first): its oldest input or step, `None` when that is a service-written `synthetic` row
-/// or a step continuing after a restart, which are nobody's message. Refused when an
-/// aborted step among the rows has an input after it: an interrupt with reason `shutdown`
-/// ends an execution at such a step without an `idle`, so the rows may hold two executions
+/// For stop, the named message must still be in this turn, and its first input must be
+/// a user message. A shutdown can leave an ambiguous aborted step without an idle row
 /// (docs/agents/opencode.md#limitations).
-fn starter(execution: &[Value]) -> Result<Option<&str>> {
+fn starter<'a>(turn: &'a [Value], msg_id: &str) -> Result<Option<&'a str>> {
+    if !turn.iter().any(|r| id(r) == msg_id && r["type"] == "user") {
+        return Ok(None);
+    }
     let kind = |r: &Value, kinds: &[&str]| r["type"].as_str().is_some_and(|k| kinds.contains(&k));
-    let cut_short = execution.iter().rposition(aborted).is_some_and(|step| {
-        execution[..step]
-            .iter()
-            .any(|r| kind(r, &["user", "synthetic"]))
-    });
+    let cut_short = turn
+        .iter()
+        .rposition(aborted)
+        .is_some_and(|step| turn[..step].iter().any(|r| kind(r, &["user", "synthetic"])));
     if cut_short {
         return Err(Error::new(
             ErrorCode::Precondition,
             "an interrupted step in this session is followed by another message, so history does not show whether one turn or two ran since; stop does not interrupt what may be another turn",
         ));
     }
-    let start = execution
+    let start = turn
         .iter()
         .rfind(|r| kind(r, &["user", "synthetic", "assistant"]));
     Ok(start.filter(|r| r["type"] == "user").map(id))
@@ -520,25 +511,23 @@ mod tests {
         assert_eq!(span.turn("ses_x").unwrap().status, TurnStatus::Interrupted);
     }
 
-    /// `stop` interrupts an execution only when an agent-talk message started it
-    /// (docs/agents/opencode.md#sending-and-turn-end): the message a turn belongs to may
-    /// have joined an execution somebody else started.
+    /// A queued prompt starts its own turn. A steer can join somebody else's.
     #[test]
-    fn execution_start_is_its_oldest_input() {
+    fn turn_start_is_its_oldest_input() {
         /// The starter's id; `-` when it is nobody's message, `?` when the rows do not
         /// reach it.
         fn start<'a>(rows: &'a [Value], msg: &str, whole: bool) -> &'a str {
-            match execution(rows, msg, whole) {
-                Some(rows) => starter(rows).unwrap().unwrap_or("-"),
+            match current_turn(rows, whole) {
+                Some(rows) => starter(rows, msg).unwrap().unwrap_or("-"),
                 None => "?",
             }
         }
         let row = |id: &str, kind: &str| json!({"id": id, "type": kind});
         let aborted = json!({"id":"msg_x","type":"assistant","error":{"type":"aborted"}});
-        // Newest first: `own` started an execution, `steer` and `queued` joined it.
+        // Newest first: the steer joined the first turn, the queued message got its own.
         let rows = [
             row("queued", "user"),
-            row("reply", "assistant"),
+            json!({"type":"assistant","finish":"stop"}),
             row("steer", "user"),
             row("step", "assistant"),
             row("switched", "model-switched"),
@@ -546,14 +535,14 @@ mod tests {
             row("idle", "idle"),
             row("older", "user"),
         ];
-        for joined in ["queued", "steer", "own"] {
-            assert_eq!(start(&rows, joined, false), "own");
-        }
-        assert_eq!(start(&rows, "older", false), "?");
-        assert_eq!(start(&rows, "older", true), "older");
-        // Only a user message names a turn.
-        assert_eq!(start(&rows, "absent", true), "?");
-        assert_eq!(start(&rows, "idle", true), "?");
+        assert_eq!(start(&rows, "queued", false), "queued");
+        assert_eq!(start(&rows[2..], "steer", false), "own");
+        assert_eq!(start(&rows[2..], "own", false), "own");
+        assert_eq!(start(&rows, "own", false), "-");
+        assert_eq!(start(&rows[2..6], "steer", false), "?");
+        assert_eq!(start(&rows[2..6], "steer", true), "own");
+        assert_eq!(start(&rows, "absent", true), "-");
+        assert_eq!(start(&rows, "idle", true), "-");
 
         // An execution that a service-written row started is nobody's message.
         let rows = [
@@ -577,7 +566,7 @@ mod tests {
                 row("own", "user"),
             ];
             for msg in ["next", "own"] {
-                assert!(starter(execution(&rows, msg, true).unwrap()).is_err());
+                assert!(starter(current_turn(&rows, true).unwrap(), msg).is_err());
             }
         }
         // An aborted step with no input after it is the running execution's own.
@@ -652,12 +641,12 @@ mod tests {
         );
     }
 
-    /// Messages joined into one execution share its reply: the reply to the last input.
+    /// A steer delivered after a tool step joins the outstanding prompt.
     #[test]
     fn joined_messages_share_the_last_reply() {
         let rows = [
             json!({"id":"msg_u1","type":"user","text":"count"}),
-            json!({"id":"msg_a1","type":"assistant","finish":"stop","content":[{"type":"text","text":"1 2 3"}]}),
+            json!({"id":"msg_a1","type":"assistant","finish":"tool-calls","content":[{"type":"text","text":"1 2 3"}]}),
             json!({"id":"msg_u2","type":"user","text":"steered"}),
             json!({"id":"msg_a2","type":"assistant","finish":"stop","content":[{"type":"text","text":"steered"}]}),
             json!({"id":"msg_i","type":"idle","outcome":"succeeded"}),
@@ -680,6 +669,53 @@ mod tests {
             assert_eq!(t.status, TurnStatus::Failed);
             assert_eq!(t.final_text, None);
         }
+    }
+
+    /// OpenCode delivers a queued message after the first reply, before the shared idle.
+    #[test]
+    fn a_later_prompt_cannot_replace_a_finished_reply() {
+        let user = json!({"type":"user","id":"first","time":{"created":10}});
+        let reply = json!({"type":"assistant","finish":"stop","time":{"completed":40},
+            "content":[{"type":"text","text":"first answer"}]});
+        let queued = json!({"type":"user","id":"second"});
+        let mut after = vec![reply, queued.clone()];
+        let first = |rows: &[Value]| Span::new(user.clone(), rows.to_vec()).turn("s").unwrap();
+        let t = first(&after);
+        assert_eq!(t.status, TurnStatus::Completed);
+        assert_eq!(t.duration_ms, Some(30));
+        assert_eq!(t.final_text.as_deref(), Some("first answer"));
+
+        after.push(json!({"type":"idle","outcome":"failed","error":{"type":"provider.no-route"}}));
+        assert_eq!(first(&after).status, TurnStatus::Completed);
+        assert!(first(&after).error.is_none());
+        let second = Span::new(queued, after[2..].to_vec()).turn("s").unwrap();
+        assert_eq!(second.status, TurnStatus::Failed);
+        assert!(second.final_text.is_none());
+    }
+
+    /// A settings change can reach history while the previous reply is streaming.
+    #[test]
+    fn settings_between_a_reply_and_a_prompt_keep_their_turns_separate() {
+        let first = json!({"type":"user","id":"first"});
+        let reply =
+            json!({"type":"assistant","finish":"stop","content":[{"type":"text","text":"one"}]});
+        let second = json!({"type":"user","id":"second"});
+        let mut rows = vec![
+            reply,
+            json!({"type":"model-switched"}),
+            json!({"type":"system"}),
+        ];
+        assert!(Span::new(first.clone(), rows.clone()).turn("s").is_none());
+        rows.push(second);
+        let t = Span::new(first.clone(), rows.clone()).turn("s").unwrap();
+        assert_eq!(t.final_text.as_deref(), Some("one"));
+
+        rows.reverse();
+        assert!(current_turn(&rows[..3], false).is_none());
+        rows.push(first);
+        let turn = current_turn(&rows, false).unwrap();
+        assert_eq!(starter(turn, "second").unwrap(), Some("second"));
+        assert_eq!(starter(turn, "first").unwrap(), None);
     }
 
     /// A background result opens an execution of its own after the turn that started the

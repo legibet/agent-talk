@@ -56,7 +56,8 @@ While a turn is running in the session:
   and `--wait` returns when that turn ends (Codex, OpenCode, Grok session in a live leader). Use it
   for progress, a blocker or an answer the running work needs: a queued message is read only when
   the current reply ends, which can be the end of a long task. On an idle session, `--steer` starts
-  a turn like a plain send.
+  a turn like a plain send. On OpenCode, a steer can arrive after the reply and start its
+  own turn. Wait on its receipt too if you need the result.
 - `stop` interrupts work that should not continue, keeping history and file edits so a corrected
   `send` can follow (see [Stop a turn](#stop-a-turn)).
 
@@ -103,8 +104,7 @@ later as a separate turn, which `read` shows and `wait --turn` then returns.
 Exit code 0 can still accompany a failed turn. The turn status reports `completed`, `failed`,
 `interrupted` or `unknown`; a reply from an unfinished or failed turn may be partial. Each `approval
 declined`, `approval denied` or `approval cancelled` line identifies an action that did not run.
-When such an action stopped the agent, the turn can report `completed` with no reply. On OpenCode,
-one reply can cover several queued messages; `read` shows the conversation containing them.
+When such an action stopped the agent, the turn can report `completed` with no reply.
 
 Exit code 3 means a timeout or an interrupt (Ctrl-C, or SIGTERM when a background job is stopped)
 left the outcome unknown; exit code 4 reports a transport failure, which can occur before or after
@@ -129,8 +129,9 @@ only after background work the turn started has exited; `E_LOCKED` until then); 
 its history and file edits. `stop` is refused with `E_PRECONDITION` for active turns started
 in the user's client (even when steered into) and for messages still queued behind another turn. On
 Codex, `stop` can take a few seconds to verify who started a new turn. Background terminals keep
-running. If `stop` has not finished within 30 seconds, it exits with code 3; follow up with
-`wait` using the same `--receipt` or `--turn`.
+running. On OpenCode the interrupt applies to the whole session: a new turn starting during
+the check can take the interrupt. If `stop` has not finished within 30 seconds, it exits with
+code 3; follow up with `wait` using the same `--receipt` or `--turn`.
 
 A `--wait` command that is still running has not printed a receipt yet, and ending the command
 leaves its turn running on most agents. Name the turn by its ID instead: `agent-talk read <handle> --json`

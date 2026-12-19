@@ -46,7 +46,8 @@ anything reaches the agent.
   default because a new task or question should not change the work in progress. Steer is for
   information that work needs while it runs, such as progress, a blocker or an answer the agent is
   waiting for. A queued message waits for the end of the current reply, which can be many minutes
-  away during a long task.
+  away during a long task. On OpenCode a steer can arrive after the reply, in which case it
+  starts a new turn. Wait on each receipt whose reply you need.
 - A session another live process holds is written only when that process shares the session with
   agent-talk (a Codex TUI in the daemon, any OpenCode client, a Grok TUI in the leader).
   Otherwise the send is refused with `E_FOREIGN_LIVE`, or with `E_LOCKED` when the holder is an
@@ -109,7 +110,8 @@ corrected request to the same session, which keeps its history and what the turn
   For a receipt that has left the queue or already has a turn ID, `stop` waits for that
   message within its normal deadline.
 - The result is the turn as `wait` reports it, normally `interrupted`. A turn that had already
-  ended is returned as it ended, so repeating `stop` is harmless. Both exit 0.
+  ended is returned as it ended. Both exit 0. On OpenCode, a new turn starting between
+  the ownership check and the session interrupt can take the interrupt instead.
 - A message still queued behind another turn is refused with `E_PRECONDITION` and stays queued:
   it has no turn to end, and agent-talk removes nothing from an agent's queue.
 - The interrupt is the agent's own: its interrupt request, ACP's `session/cancel`, or the signal
