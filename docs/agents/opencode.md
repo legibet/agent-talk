@@ -2,7 +2,8 @@
 
 agent-talk is an HTTP client of the user's background service (`opencode serve --service`),
 shared by every OpenCode client, and follows turns over its SSE event stream. Verified on
-OpenCode 2.4.3.
+OpenCode 2.4.3. Sending, event filtering, permission rejection and execution outcomes were
+also checked on services 0.0.0-dev-1499 and 0.0.0-dev-1500.
 
 ## Interface
 
@@ -25,9 +26,12 @@ OpenCode 2.4.3.
   `plugin.updated` event at that moment, but not for a location loaded earlier, so a poll is
   simpler than subscribing and reading the list as well. A location takes 0.13 to 2.4 s to load;
   after 10 s agent-talk gives up with `E_TRANSPORT` before creating or sending anything.
-- Events come over one global stream (`GET /api/event`) without replay, and executions run on
-  without subscribers. So agent-talk subscribes before submitting, filters by session id, and
-  then reads history and the pending permission requests.
+- Events come over one global stream (`GET /api/event`) without replay. Slow subscribers can
+  lose the connection, so agent-talk repeats the `types` query parameter to receive only
+  `permission.asked`, `permission.replied`, `session.inbox.delivered` and the three execution
+  outcomes (`session.execution.succeeded`, `.failed`, `.interrupted`). It subscribes before
+  submitting, filters by session id locally and checks history and pending permissions.
+  Executions continue without subscribers.
 
 ## Sessions and history
 
@@ -104,8 +108,8 @@ indicator, and a session waiting on a permission request still counts as running
 
 ## Approvals
 
-`permission.asked` goes to every subscriber and is not replayed, so agent-talk also lists pending
-requests. An unanswered request blocks with no timeout. `reject` with a `message` hands the text
+The service does not replay `permission.asked`, so agent-talk also lists pending requests.
+An unanswered request blocks with no timeout. `reject` with a `message` hands the text
 to the model and the execution continues; a message-less `reject` interrupts it (`shutdown`), so
 agent-talk always sends a message. The TUI's Reject on a top-level session sends none, so a user
 who rejects there ends the turn `interrupted`. A `reject` also rejects the other pending requests

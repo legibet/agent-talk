@@ -548,6 +548,14 @@ impl Service {
         let resp = self
             .send_checked(
                 self.request(reqwest::Method::GET, "/api/event")
+                    .query(&[
+                        ("types", "permission.asked"),
+                        ("types", "permission.replied"),
+                        ("types", "session.inbox.delivered"),
+                        ("types", "session.execution.succeeded"),
+                        ("types", "session.execution.failed"),
+                        ("types", "session.execution.interrupted"),
+                    ])
                     .timeout(Duration::from_secs(60 * 60 * 24)),
             )
             .await?;
