@@ -35,14 +35,15 @@ Grok, whose session `grok -p` creates in the tier's `GROK_HOME`), never an appro
 app with auto-approve on, or a TUI in auto-accept mode showing the session. Grok leader cases are
 not covered: they need a leader, which the harness never starts.
 
-The Devin tier runs in the user's Devin store. Its own sessions live in `target/live-work`: the
-foreign holder is a `devin acp` child the harness opens on one of them. The `normal`-mode session
-is the one `devin -p` creates in a directory under the run's temporary directory, so concurrent
-runs never pick each other's. Every `devin` command the harness runs passes
-`--process-model in-process`, as agent-talk does, so no run starts a Devin daemon. `LIVE_DEVIN_MODEL` must be a
-model id that `agent-talk models devin` lists and that accepts the efforts `medium` and `high`,
-which `settings` sets; the listing does not show efforts. Its permission check needs a command the user's `permissions.allow` does not allow (`touch`), and is INCONCLUSIVE
-otherwise.
+The Devin tier uses the default store or `$DEVIN_SESSIONS_DIR/cli/` when the override is set.
+To use a fresh isolated store, set `DEVIN_SESSIONS_DIR` to an absolute temporary directory
+and run `devin list --format json --process-model in-process` once to initialize its database
+before the harness checks `agent-talk status`. The tests use their own sessions in
+`target/live-work`, except for the `normal`-mode session created by `devin -p` in the run's
+temporary directory. Every Devin command passes `--process-model in-process`.
+`LIVE_DEVIN_MODEL` must be a model id that `agent-talk models devin` lists and that accepts
+the efforts `medium` and `high`, which `settings` sets; the listing does not show efforts.
+The permission checks need a command the user's `permissions.allow` does not allow (`touch`).
 
 The script runs every agent without the calling session's variables and without `HERDR_*`, so
 that the agents' hooks do not report the harness's sessions to herdr. Its own files, Grok's

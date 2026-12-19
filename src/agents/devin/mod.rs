@@ -49,8 +49,7 @@ const HOLDER_POLL: Duration = Duration::from_secs(5);
 
 pub struct Devin<'a> {
     store: &'a Store,
-    /// `sessions.db`: `$DEVIN_SESSIONS_DIR/sessions.db` (docs), default
-    /// `~/.local/share/devin/cli/sessions.db`.
+    /// Devin's read-only history database (docs/agents/devin.md#sessions-and-history).
     db_path: PathBuf,
 }
 
@@ -179,15 +178,15 @@ async fn cancel(w: &mut Watch<'_>, conn: &mut Conn, id: &str) -> Result<Result<V
 
 impl<'a> Devin<'a> {
     pub fn new(store: &'a Store) -> Self {
-        let dir = match std::env::var_os("DEVIN_SESSIONS_DIR") {
+        let root = match std::env::var_os("DEVIN_SESSIONS_DIR") {
             Some(d) => PathBuf::from(d),
             None => std::env::home_dir()
                 .unwrap_or_default()
-                .join(".local/share/devin/cli"),
+                .join(".local/share/devin"),
         };
         Devin {
             store,
-            db_path: dir.join("sessions.db"),
+            db_path: root.join("cli/sessions.db"),
         }
     }
 

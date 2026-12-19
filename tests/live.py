@@ -591,6 +591,7 @@ def offline():
 
     for name, fn in (("unreachable", unreachable), ("refusals", refusals), ("hop-limit", hop_limit), ("mcp", mcp)):
         check("offline", name, fn)
+    check("offline", "devin-store-override", devin_store_override)
 
 
 # ---------------------------------------------------------------- codex
@@ -1323,7 +1324,24 @@ def pi_tier():
 
 # ---------------------------------------------------------------- devin
 
-DEVIN_DIR = Path(os.environ.get("DEVIN_SESSIONS_DIR") or Path.home() / ".local/share/devin/cli")
+DEVIN_DIR = Path(os.environ.get("DEVIN_SESSIONS_DIR", Path.home() / ".local/share/devin")) / "cli"
+
+
+def devin_store_override():
+    """Read history from the layout Devin creates under DEVIN_SESSIONS_DIR."""
+    root = T / "devin-override"
+    store = root / "cli"
+    store.mkdir(parents=True)
+    with contextlib.closing(sqlite3.connect(store / "sessions.db")) as db, db:
+        db.executescript("""
+            CREATE TABLE sessions (id TEXT, working_directory TEXT, agent_mode TEXT, main_chain_id TEXT);
+            CREATE TABLE message_nodes (session_id TEXT, node_id TEXT, parent_node_id TEXT, chat_message TEXT);
+            INSERT INTO sessions VALUES ('test-session', '/', 'accept-edits', 'one');
+            INSERT INTO message_nodes VALUES ('test-session', 'one', NULL,
+                '{"role":"user","message_id":"first","content":"hello","metadata":{"is_user_input":true}}');
+            """)
+    out = cli("read", "devin:test-session", env={"HOME": str(T), "DEVIN_SESSIONS_DIR": str(root)})
+    expect([m["text"] for m in out["messages"]] == ["hello"], "read: history from the nested store")
 
 
 def devin_row(sid: str) -> dict:

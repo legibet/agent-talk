@@ -1,8 +1,8 @@
 # Devin CLI
 
 agent-talk drives local Devin sessions over ACP, one `devin acp` child per command, and reads
-history from Devin's SQLite session store. Verified on Devin CLI 3000.15.14. Devin updates
-itself in the background (`auto_update`), so behaviour can change under an installation.
+history from Devin's SQLite session store. In-process ACP was rechecked on Devin CLI 3000.17.16.
+Devin can update itself in the background (`auto_update`).
 
 ## Interface
 
@@ -13,19 +13,18 @@ login; no `authenticate` call is needed.
 
 Devin can also run local sessions in a background `devin daemon` that every client shares; a
 command's process model comes from `--process-model`, the `process_model` setting, and
-otherwise from the user's Devin account. agent-talk pins `in-process`: it never starts a daemon,
-which is a shared process for the user to start and stop, and every fact below was observed
-in-process; the daemon model is unverified.
+otherwise from the user's Devin account. agent-talk pins `in-process` and leaves starting and
+stopping the shared daemon to the user.
 
-`devin -p` is not used: it prints the final text only, names no session, rejects every
-permission request itself, and rewrites the session's `working_directory` to the caller's
-directory.
+`devin -p` is not used: it prints assistant text without a session id, rejects every
+permission request itself, and rewrites a resumed session's `working_directory` to the
+caller's directory.
 
 ## Sessions and history
 
-- One store for TUI, `-p` and ACP sessions: `sessions.db` (SQLite, WAL) in
-  `~/.local/share/devin/cli/`, or `$DEVIN_SESSIONS_DIR` (read in Devin's docs, not observed),
-  opened read-only and never written. Session ids are two-word names.
+- One store for TUI, `-p` and ACP sessions: `sessions.db` (SQLite, WAL), opened read-only and
+  never written by agent-talk. The directory is `$DEVIN_SESSIONS_DIR/cli/` when the override
+  is set, otherwise `~/.local/share/devin/cli/`. Session ids are two-word names.
 - The conversation is the `parent_node_id` chain of `message_nodes` from
   `sessions.main_chain_id`, read in one statement so that it is one snapshot. Devin copies the
   system prefix into a new root when it changes, so one logical message can appear in several
@@ -64,6 +63,9 @@ moves to another session (`/clear`, `/resume`), idle or not, and a second opener
 child it recorded for the session, else `E_FOREIGN_LIVE`, keeping the agent's error. Since Devin
 enforces this lock, agent-talk takes none of its own. Nor does it probe the lock file: a probe takes
 Devin's lock for an instant, and a Devin process opening the session at that moment would fail.
+
+The same lock protects a daemon-held session from an in-process client: on Devin 3000.17.20,
+`session/list` reported the daemon PID and `session/load` returned `session_locked` naming it.
 
 `session/list` reports the holder in `_meta`: `cognition.ai/isLocked` and
 `cognition.ai/lockHolderPid`, which is `null` once the holder exited while the lock file keeps
@@ -160,9 +162,9 @@ every later load keeps, including the user's TUI.
   so `send` applies only the values it is given. A refused value fails the send before anything is
   recorded; a value applied before it stays with the session.
 - `models` lists the model options of a `session/new` in a temporary directory, with no prompt
-  (no session row, one lock file): only those options name the ids `model` accepts, which
-  `devin models list` does not. Efforts are empty, since `thought_level` lists them only for a
-  session's current model.
+  (no session row, one lock file). Use this list for `--model`: `devin models list` can show
+  models that ACP does not accept. Efforts are empty in the listing. `thought_level` describes
+  the session's current model when ACP exposes that option; some models omit it.
 
 ## Caller identity
 
@@ -179,10 +181,8 @@ there.
 - Sessions agent-talk starts run in `accept-edits`, not the user's default mode, and a session
   agent-talk did not start in a mode ACP does not offer (`normal`, `autonomous`) is refused for
   `send`.
-- Unverified: for a session the user's Devin daemon holds, whether `session/load` in
-  agent-talk's in-process child fails `session_locked` naming the daemon, and whether
-  `session/list` reports the daemon as its holder. If not, `send` on such a session may fail
-  with an error other than `E_FOREIGN_LIVE`, and `ls` may report it `idle`.
+- agent-talk does not join daemon-held sessions. Sending through the daemon and handling
+  turns and approvals across daemon clients are unverified.
 - A turn killed with its process before a tool call leaves no marker, so a later reader cannot
   tell it from a running one without the lock, nor from one that ended without a final reply,
   nor a prompt joined mid-turn from one whose process died.
