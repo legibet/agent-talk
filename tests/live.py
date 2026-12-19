@@ -947,13 +947,17 @@ def opencode_tier():
         session = {
             "location": {"directory": str(DIR)},
             "model": {"providerID": provider, "id": model},
-            "permissions": [{"action": "edit", "resource": "*", "effect": "ask"}],
+            "permissions": [
+                {"action": "edit", "resource": "*", "effect": "ask"},
+                {"action": "shell", "resource": "*", "effect": "deny"},
+            ],
         }
         sid = opencode_api("POST", "/api/session", session)["data"]["id"]
         track("opencode", sid)
-        h, target = f"opencode:{sid}", DIR / "oc-foreign.txt"
-        target.unlink(missing_ok=True)
-        out = cli("send", h, f"create {target} with your write tool", "--wait", "--timeout", "30", expect_exit=(0, 3))
+        h = f"opencode:{sid}"
+        target = st["opencode_write"] = DIR / f"oc-foreign-{sid}.txt"
+        prompt = f"Create {target} with your write tool. If denied, stop and report the denial."
+        out = cli("send", h, prompt, "--wait", "--timeout", "30", expect_exit=(0, 3))
         if any(a["outcome"] == "resolved" for a in out.get("approvals") or []):
             # The desktop app with auto-approve on, or an auto-accept TUI, answers `once`.
             raise Inconclusive("another client answered the approval request (desktop app or TUI auto-approve)")
@@ -1651,6 +1655,9 @@ def cleanup():
             print(f"cleanup: deleted opencode session {sid}")
         except Exception as e:  # report and go on with the rest
             print(f"cleanup: could not delete opencode session {sid}: {e}")
+    # Another client can auto-approve the write before the harness rejects it.
+    if target := st.get("opencode_write"):
+        target.unlink(missing_ok=True)
     for agent, find in (("claude", claude_transcript), ("pi", pi_session_file)):
         for sid, _ in created.get(agent, []):
             if path := find(sid):
