@@ -1,7 +1,8 @@
 # Claude Code
 
 One `claude -p` process per `new` or `send` runs the turn; history, other processes' turns and
-listings come from Claude's transcripts and `claude agents`. Verified on Claude Code 2.1.333.
+listings come from Claude's transcripts and `claude agents`. Verified on Claude Code 2.1.333;
+rechecked turn results, background Bash, writer detection and TUI turn endings on 2.1.353.
 Claude Code updates itself, so behaviour can change under an installation.
 
 ## Interface
@@ -76,15 +77,17 @@ accepted.
   after the turn's `result`, up to `CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS` (10 minutes by
   default). When the work ends, the process
   runs a turn of its own on the work's notification, with a fresh `system/init` and a `result`
-  whose `user_message_uuid` is null; `read` shows it as a runtime turn. agent-talk stops
+  whose `user_message_uuid` is null; `read --all` shows the notification as
+  `other` from the runtime and the reply as `final`. agent-talk stops
   observing at the turn's own `result`, so `send --wait`, `wait --receipt` and `read` report the
   same turn. The process still holds the session until it exits, so a `send` is refused with
   `E_LOCKED`. `stop` on the ended turn returns it at once and leaves the process running.
 - Other turns are read from the transcript, best effort. The TUI ends a turn with
-  `system/turn_duration`, or a `[Request interrupted by user]` line after Esc; `-p` writes no
-  marker. So a turn ends at a marker, a later prompt on the live branch, or once no live process
-  holds the session (`completed` only when the last assistant line stopped on `end_turn`). A
-  turn whose last assistant line is one Claude wrote for a refused API request
+  `system/turn_duration`, or an interrupt line after Esc. Cancelling a permission prompt
+  writes `[Request interrupted by user for tool use]`, which can lack `interruptedMessageId`.
+  `-p` writes no duration marker. A turn ends at a marker, a later prompt on the live branch,
+  or once no live process holds the session. Without a marker, only a last assistant line with
+  `end_turn` gives `completed`. A turn whose last assistant line records a refused API request
   (`isApiErrorMessage`) is `failed`, though the TUI closes it with `turn_duration` too.
   Liveness is checked before the read, so a read after every writer is gone is complete.
 - `stop` sends SIGINT to the `claude -p` process, which 2.1.333 handles as the TUI handles Esc:

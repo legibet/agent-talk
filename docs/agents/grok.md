@@ -2,8 +2,8 @@
 
 agent-talk speaks ACP (line-delimited JSON-RPC over stdio) to one `grok agent ... stdio` child per
 command: a proxy into the user's shared leader when one runs, otherwise an in-process agent
-(direct mode). Verified on Grok CLI 1.0.97. Grok updates itself, so behaviour can change under an
-installation.
+(direct mode). Rechecked the ACP shell route on Grok CLI 1.0.116 (d45bc0d81417), with the
+TUI observations from 1.0.97. Grok updates itself, so behaviour can change under an installation.
 
 ## Interface
 
@@ -55,7 +55,10 @@ answering process, so they mean something only through a leader. The list leaves
 session that a leader client loaded, also while the leader runs a turn in it.
 `_x.ai/session/info {sessionId}` through the leader covers every session the leader holds: it
 returns the session's state (`sessionId`, `heldPrompts`, and `runningPromptId` while a turn runs;
-the key is absent when idle) while the leader holds it and `{}` otherwise, without loading it.
+the key is absent when idle) while the leader holds it and `{}` otherwise. It does not load
+a dormant session. On 1.0.112 and 1.0.116, querying a resident session attaches the querying
+client even without `session/load`: it receives live events, including permission requests,
+and keeps an idle session resident until it disconnects.
 Only `{}` lets `send` take the direct route; any other answer that is not the session's state is
 `E_TRANSPORT`, since a leader-only session has no `active_sessions.json` row and a direct child
 would load it beside the leader.
@@ -87,8 +90,10 @@ leader lists it `idle`, else `unknown`.
 - Steer is `_x.ai/interject` when the leader holds the session and its `_x.ai/session/info` names
   a running prompt (`runningPromptId`), which includes a turn that waits on a permission request.
   The interjection joins a waiting turn as well. If the request is then rejected, the turn ends
-  cancelled, and the model reads the steered text in the next turn (1.0.77). Every other steer is
-  sent as a `session/prompt`, like a message without `--steer`, and on an idle session the prompt
+  cancelled, and the model reads the steered text in the next turn (1.0.77). If a client instead
+  cancels the waiting turn with `session/cancel`, Grok can leave the accepted interjection out of
+  the conversation log (1.0.116). When no running leader prompt is visible, agent-talk sends the
+  steer as a `session/prompt`, like a message without `--steer`, and on an idle session the prompt
   starts a turn at once. An interject on an idle session would also start a turn, but as a
   fallback turn without agent-talk's prompt id. Interject takes an `interjectionId`, which
   agent-talk sets to the message's client id; the leader echoes it in
@@ -166,10 +171,11 @@ client with one id, and the first answer wins. An unanswered request was still p
 - A model change keeps the effort; a model without efforts drops it, and the next model starts at
   its default. The response lists `reasoning_effort` only while the model has efforts, so after a
   model change agent-talk stores the effort Grok reports, or none.
-- Grok stores the value in `summary.json` at once, and every later load, by any process or
-  client, runs with it, so later sends pass neither again; through a leader a change applies to
-  the next prompt of every attached client. A refused value fails with `E_PRECONDITION` before
-  anything is recorded; on `new` the empty session stays on disk and the error names it.
+- Grok applies the value to the live session when it responds and writes it to `summary.json`
+  separately. On 1.0.116, an immediate disk read after an effort change still saw the old value.
+  Later sends load the saved values without setting them again; through a leader a change applies
+  to the next prompt of every attached client. A refused value fails with `E_PRECONDITION`
+  before anything is recorded; on `new` the empty session stays on disk and the error names it.
 - **Full access** sends `_meta.yoloMode: true` on `session/new` and on a direct-mode
   `session/load`. It holds for that process only and is never stored, so every direct-mode send
   passes it again. On a session the leader holds it turns full access on for the whole session,
@@ -208,6 +214,7 @@ session); `tools/call` `_meta` carries no session
 - The user line that opens a turn carries no prompt id, so until the turn writes an agent line,
   `read` shows it under a temporary id (`line-<n>`). `stop` refuses that id and asks the caller to
   read again for the permanent one. The receipt names the turn from the start.
-- Unverified: leader behaviour with a grok.com subscription login (it may open a relay); whether
-  `/new` in a leader TUI keeps the old session resident; the effect of `GROK_DISABLE_AUTOUPDATER` on
-  a stdio agent.
+- Unverified: session storage, liveness and ACP routing when Grok uses its daemon route
+  (Grok Build 2.0); leader behaviour with a grok.com subscription login (it may open a relay);
+  whether `/new` in a leader TUI keeps the old session resident; the effect of
+  `GROK_DISABLE_AUTOUPDATER` on a stdio agent.

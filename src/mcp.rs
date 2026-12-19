@@ -40,8 +40,8 @@ parallel work across sessions, or when a turn may outlast the client's tool-call
 call new or send with wait=false to get the handle and receipt once accepted, then call wait \
 with receipt. Where the client moves a long call to the background, set timeout_s to cover the \
 whole turn and let the call return rather than starting a second wait for the same receipt; \
-where the client cancels long calls, keep timeout_s under its limit. Call wait again after \
-E_TIMEOUT or E_TRANSPORT.
+where the client cancels long calls, keep timeout_s under its limit. Retry wait with the same receipt \
+after E_TIMEOUT, E_TRANSPORT or a client timeout.
 
 Nothing notifies you when a turn ends: before ending your own turn, have a wait running or \
 returned for every receipt whose result you still need. A turn that starts background work \

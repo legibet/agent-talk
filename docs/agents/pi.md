@@ -2,7 +2,8 @@
 
 agent-talk runs one `pi --mode json` process per `new` or `send` and reads pi's session files for
 history, listings and the turns it is not running. pi has no shared process to join and no marker
-of a live one. Verified on pi 1.7.0.
+of a live one. Verified on pi 1.7.0; JSON runs, settings, stop and concurrent TUI writes
+were rechecked on 1.10.0.
 
 ## Interface
 

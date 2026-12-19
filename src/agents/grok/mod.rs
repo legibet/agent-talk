@@ -124,8 +124,8 @@ async fn configure(
 }
 
 /// `_x.ai/session/info` through the leader: the session's state while the leader holds it,
-/// `None` when it does not. It needs no load and, unlike `_x.ai/sessions/list`, covers every
-/// session the leader holds (docs/agents/grok.md#writers-and-liveness).
+/// `None` when it does not. This attaches the connection to a resident session without
+/// loading a dormant one (docs/agents/grok.md#writers-and-liveness).
 async fn held(conn: &Conn, id: &str) -> Result<Option<Value>> {
     let v = conn
         .request("_x.ai/session/info", json!({"sessionId": id}))
@@ -983,9 +983,8 @@ impl Agent for Grok<'_> {
             }
             let yolo = direct && req.settings.is_some_and(|s| s.full_access);
             self.session_load(&mut conn, id, &cwd, yolo).await?;
-            // Model and effort are set on the session, which Grok stores at once for
-            // every later load and, in a leader, every attached client. A refusal fails the
-            // send before anything is recorded, as in `start`.
+            // The response confirms the live settings before Grok writes them to disk
+            // (docs/agents/grok.md#settings).
             configure(&conn, self.store, &h, id, req.change).await?;
             let receipt_id = uuid::Uuid::new_v4().to_string();
             let prompt_id = uuid::Uuid::new_v4().to_string();
