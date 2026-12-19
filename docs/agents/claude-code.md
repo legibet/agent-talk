@@ -24,6 +24,14 @@ names, plus `haiku`, which `--model` accepts: the one model list agent-talk carr
   first `cwd`; when that is gone it refuses (`E_PRECONDITION`) rather than run elsewhere.
   `ls --cwd` computes Claude's folder name (the cut of long paths read in Claude's binary).
 - The input `uuid` becomes the prompt line's `uuid`, so the turn id is known before the run.
+- `fork` is `new`'s command with `--resume <source> --fork-session` beside `--session-id <new
+  id>`, run in the source's directory. Claude copies the message chain into a transcript of its
+  own, under the same `uuid`s, so copied turns keep their ids. It never writes to the source,
+  also while a TUI or another `claude -p` holds it, so no liveness check is made. A turn the
+  source is still running is copied as last saved and closed with a synthetic interrupted tool
+  result. The fork has the source's model, as any resume has, and its name unless given one;
+  effort and permission mode are per process and are `new`'s. agent-talk looks the source's
+  transcript up first: Claude answers an unknown source with a `result` and no `init`.
 - Turns group by `promptId`. User lines of tool results only, compaction summaries, sub-agent
   lines, local-command bookkeeping (the output line of a `!` command included; its input line is
   the prompt) and interrupt markers start no turn. A meta line starts one only when it carries a

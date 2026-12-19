@@ -39,6 +39,20 @@ also checked on services 0.0.0-dev-1499 and 0.0.0-dev-1500.
   and permission rules ([Approvals](#approvals)), then sends the first prompt as a queue send. An
   effort without a model applies to the user's default model. An unknown model or variant is
   accepted, and the turn then fails.
+- `fork` is `POST /api/session/{id}/fork` with an empty body: a new session in the source's
+  location holding the whole history, with the source's model, variant and permission rules and
+  the title `<source's title> (fork #1)`. The rules are the source's, so agent-talk replaces them
+  at once with its own ([Approvals](#approvals)), in the `PATCH` that also sets a given name, and
+  sets the model only for a given `--model` or `--effort`. Everything else that can fail (the
+  source's location and model, the rules) is read before the fork is made. The fork runs nothing
+  until its rules are replaced; when that is refused the error names the fork, which stays
+  unused. The service puts a notice into the fork's inbox that tells the model it works in a
+  copy. The notice is a steer item, so the first prompt is sent as a steer and shares a model
+  step with it; queued behind it, the model would answer the notice first. `read --all` shows
+  the notice as a runtime message, and `stop` does not take it for what started the turn.
+  Copied messages get new ids: the source's turn ids do not exist in the fork, and its copied
+  prompts show no sender. A source whose execution runs is copied without the unfinished reply.
+  A session without messages cannot be forked (400 `empty_session`).
 - There is no turn id; execution events carry only the session id. The client may choose the
   user message id and attach `metadata`, both stored verbatim, so agent-talk's message id (in the
   service's ascending format, so that clients sorting by id keep the order) is the turn id and

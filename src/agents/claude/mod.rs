@@ -26,7 +26,7 @@ use crate::agents::lifecycle::{
     wait_receipt,
 };
 use crate::agents::{
-    Agent, AgentStatus, Check, ListFilter, Operation, Outgoing, SendRequest, Settings,
+    Agent, AgentStatus, Base, Check, ListFilter, Operation, Outgoing, SendRequest, Settings,
     StartRequest, TurnRef, Wait, keyset_page, ms_key,
 };
 use crate::model::{
@@ -265,6 +265,26 @@ impl<'a> Claude<'a> {
             .flatten()
             .map(|d| d.path().join(&file))
             .find(|p| p.is_file())
+    }
+
+    /// The directory session `h` runs in, whose transcript is `path`: where agent-talk
+    /// started it, else what the transcript records. Resuming from another directory runs the
+    /// turn there, so one is never picked silently
+    /// (docs/agents/claude-code.md#sessions-and-history).
+    fn session_cwd(&self, h: &str, path: &Path) -> Result<String> {
+        match self.store.owned_cwd(h)?.or_else(|| head(path).cwd) {
+            Some(c) if Path::new(&c).is_dir() => Ok(c),
+            Some(c) => Err(Error::new(
+                ErrorCode::Precondition,
+                format!(
+                    "the session's directory {c} no longer exists; claude -p --resume would run it elsewhere"
+                ),
+            )),
+            None => Err(Error::new(
+                ErrorCode::Precondition,
+                "the transcript records no working directory for this session",
+            )),
+        }
     }
 
     fn require_transcript(&self, id: &str) -> Result<PathBuf> {
@@ -507,6 +527,25 @@ impl<'a> Claude<'a> {
         if let Some(r) = &run.result {
             return Ok(r.turn(handle(id), turn_id.into()));
         }
+        if !run.started() {
+            // The events did not show the input taken. Its line in the transcript is the
+            // delivery itself, whatever the events said.
+            let delivered = self
+                .transcript(id)
+                .and_then(|path| load(&path).ok())
+                .is_some_and(|entries| {
+                    entries
+                        .iter()
+                        .any(|e| e.uuid() == Some(turn_id) && e.is_prompt())
+                });
+            if !delivered {
+                let e = self.runs.startup_error(receipt_id, status);
+                let e = Error::from_agent(ErrorCode::Precondition, e);
+                return Err(reject_unstarted(self.store, receipt_id, e));
+            }
+            self.store
+                .accept(receipt_id, None, Some(turn_id), Some(turn_id))?;
+        }
         if let Ok(Ok(turn)) = self.turn_in_transcript(id, turn_id).await
             && turn.status != TurnStatus::Unknown
         {
@@ -527,25 +566,6 @@ impl<'a> Claude<'a> {
         // is complete.
         let live = self.live(id).await;
         let entries = load(&self.require_transcript(id)?)?;
-        if !run.started() {
-            // The events did not show the input taken. Its line in the transcript is the
-            // delivery itself, whatever the events said.
-            let delivered = self
-                .transcript(id)
-                .and_then(|path| load(&path).ok())
-                .is_some_and(|entries| {
-                    entries
-                        .iter()
-                        .any(|e| e.uuid() == Some(turn_id) && e.is_prompt())
-                });
-            if !delivered {
-                let e = self.runs.startup_error(receipt_id, status);
-                let e = Error::from_agent(ErrorCode::Precondition, e);
-                return Err(reject_unstarted(self.store, receipt_id, e));
-            }
-            self.store
-                .accept(receipt_id, None, Some(turn_id), Some(turn_id))?;
-        }
         let branch = live_branch(&entries);
         // Only the live branch is read: a prompt superseded by a resume from an earlier
         // point has no answer of its own there.
@@ -646,6 +666,7 @@ impl Agent for Claude<'_> {
                     ),
                 ),
                 Operation::new("name", &cli),
+                Operation::new("fork", &cli),
             ],
         }
     }
@@ -680,18 +701,32 @@ impl Agent for Claude<'_> {
         let deadline = wait.deadline();
         let id = uuid::Uuid::new_v4().to_string();
         let h = handle(&id);
+        let (cwd, session) = match req.base {
+            Base::Dir(cwd) => (cwd.to_string(), vec!["--session-id", &id]),
+            // A resume of the source that writes a transcript of its own and leaves the
+            // source's alone, whoever holds it (docs/agents/claude-code.md#sessions-and-history).
+            // The source is looked up here: claude answers an unknown one with a `result` and
+            // no init.
+            Base::Fork(source) => {
+                check_id(source)?;
+                let path = self.require_transcript(source)?;
+                let cwd = self.session_cwd(&handle(source), &path)?;
+                let session = vec!["--resume", source, "--fork-session", "--session-id", &id];
+                (cwd, session)
+            }
+        };
         let _lock = lock(&h, SECOND_WRITER)?;
-        self.store.insert_owned(&h, req.cwd, req.settings)?;
+        self.store.insert_owned(&h, &cwd, req.settings)?;
         let watch = self.intent(&id, &req.message)?;
         let cmd = process::command(&TurnArgs {
-            session: ["--session-id", &id],
+            session: &session,
             name: req.name,
             model: req.settings.model.as_deref(),
             effort: req.settings.effort.as_deref(),
             full_access: req.settings.full_access,
             policy: ApprovalPolicy::Deny,
         });
-        self.execute(req.cwd, cmd, watch, req.message.delivered, deadline)
+        self.execute(&cwd, cmd, watch, req.message.delivered, deadline)
             .await
     }
 
@@ -704,25 +739,7 @@ impl Agent for Claude<'_> {
         // its transcript is found.
         self.refuse_live(id).await?;
         let path = self.require_transcript(id)?;
-        // Resuming from another directory runs the turn there, so the directory is never
-        // picked silently (docs/agents/claude-code.md#sessions-and-history).
-        let cwd = match self.store.owned_cwd(&h)?.or_else(|| head(&path).cwd) {
-            Some(c) if Path::new(&c).is_dir() => c,
-            Some(c) => {
-                return Err(Error::new(
-                    ErrorCode::Precondition,
-                    format!(
-                        "the session's directory {c} no longer exists; claude -p --resume would run it elsewhere"
-                    ),
-                ));
-            }
-            None => {
-                return Err(Error::new(
-                    ErrorCode::Precondition,
-                    "the transcript records no working directory for this session",
-                ));
-            }
-        };
+        let cwd = self.session_cwd(&h, &path)?;
         let watch = self.intent(id, &req.message)?;
         // Claude restores the model from the transcript, so only a send given one passes it;
         // effort and permission mode are per process and come from the session's settings
@@ -731,7 +748,7 @@ impl Agent for Claude<'_> {
         let unset = Settings::default();
         let settings = req.settings.unwrap_or(&unset);
         let cmd = process::command(&TurnArgs {
-            session: ["--resume", id],
+            session: &["--resume", id],
             name: None,
             model: req.change.model.as_deref(),
             effort: settings.effort.as_deref(),

@@ -4,7 +4,7 @@
 use crate::agents::history::ReadQuery;
 use crate::agents::lifecycle::bounded;
 use crate::agents::{
-    Adapter, Agent, AgentStatus, ListFilter, Outgoing, SendRequest, Settings, StartRequest,
+    Adapter, Agent, AgentStatus, Base, ListFilter, Outgoing, SendRequest, Settings, StartRequest,
     TurnRef, Wait, delivered,
 };
 use crate::model::{
@@ -55,6 +55,17 @@ pub struct LsArgs {
 pub struct NewArgs {
     pub agent: String,
     pub cwd: PathBuf,
+    pub first: FirstArgs,
+}
+
+pub struct ForkArgs {
+    /// The session whose history the new one starts with.
+    pub handle: String,
+    pub first: FirstArgs,
+}
+
+/// What `new` and `fork` give the session they start.
+pub struct FirstArgs {
     pub prompt: String,
     /// Title the agent stores for the new session.
     pub name: Option<String>,
@@ -198,9 +209,26 @@ pub async fn ls(store: &Store, a: LsArgs) -> Result<Sessions> {
 pub async fn new(store: &Store, a: NewArgs) -> Result<Outcome> {
     let agent = Adapter::named(store, &a.agent)?;
     let cwd = absolute(&a.cwd)?;
+    start(store, &agent, Base::Dir(&cwd), a.first).await
+}
+
+/// Start a session of the same agent from a copy of a session's history
+/// (docs/behaviour.md#forking).
+pub async fn fork(store: &Store, a: ForkArgs) -> Result<Outcome> {
+    let (name, id) = split_handle(&a.handle)?;
+    let agent = Adapter::named(store, name)?;
+    start(store, &agent, Base::Fork(id), a.first).await
+}
+
+async fn start(
+    store: &Store,
+    agent: &Adapter<'_>,
+    base: Base<'_>,
+    a: FirstArgs,
+) -> Result<Outcome> {
     let delivered = delivered(&a.from, &a.prompt);
     let req = StartRequest {
-        cwd: &cwd,
+        base,
         message: Outgoing {
             text: &a.prompt,
             delivered: &delivered,

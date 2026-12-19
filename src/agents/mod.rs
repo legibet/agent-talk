@@ -323,8 +323,18 @@ pub struct Outgoing<'a> {
     pub depth: u32,
 }
 
+/// What a new session starts from.
+#[derive(Clone, Copy)]
+pub enum Base<'a> {
+    /// Nothing, in this working directory (`new`).
+    Dir(&'a str),
+    /// A copy of the history of this session, named by its native id, in that session's
+    /// working directory (`fork`, docs/behaviour.md#forking).
+    Fork(&'a str),
+}
+
 pub struct StartRequest<'a> {
-    pub cwd: &'a str,
+    pub base: Base<'a>,
     /// The first prompt.
     pub message: Outgoing<'a>,
     /// Title the agent stores for the session (Codex `thread/name/set`, Claude `--name`,

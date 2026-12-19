@@ -24,6 +24,16 @@ been sent yet.
   nothing, and the thread is recorded as owned only once naming succeeded: a thread with no turn
   is listed nowhere. Naming also writes the thread's rollout, so a named thread has no window of
   unreadable history (below).
+- `fork` is `thread/fork {threadId, excludeTurns: true}` in place of `thread/start`, and `new`'s
+  path from there: the response has the same shape and leaves the connection subscribed to the
+  new thread. The fork's rollout refers to the source's instead of copying it, so the turns keep
+  their turn ids, item ids and `clientId`s, and the fork stays readable when the source is
+  archived. Codex hands a fork the source's name, cwd and approval policy, so `approvalPolicy:
+  never` is passed as on `new`. It does not hand on the model or the effort, which are the
+  configuration's defaults unless given, and of the sandbox only `read-only`, which
+  `--full-access` replaces. The source is not written to and may be unloaded or held by a TUI. A
+  turn in progress in it is copied as `interrupted`, with the items saved so far. A thread
+  without a rollout (neither named nor run) and an archived one are refused (`E_PRECONDITION`).
 - History (`thread/turns/list`) needs no resume. For some tens of milliseconds after the first
   `turn/start` of a thread without a name it can be unreadable: `thread/turns/list` fails with
   `-32601 "list_turns is not supported yet"` while the thread has no state-DB row, and the
@@ -166,6 +176,10 @@ Under approval policy `never`, Codex fails MCP tool calls unless the server entr
 
 ## Limitations
 
+- A fork of a full-access source took the narrower sandbox of a `config.sandbox_mode` passed
+  with `thread/fork` (0.179.0), so the source's full access is not handed on. The same under a
+  daemon whose own configuration is narrower was not tried: the configuration here is full
+  access.
 - `wait --turn` on a steered turn attaches the newest receipt on that turn (steered messages
   share the turn id).
 - `ls` shows a thread the daemon has not loaded as `unknown`: it may be stopped, or held by

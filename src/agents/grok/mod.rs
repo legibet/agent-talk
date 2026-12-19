@@ -25,8 +25,8 @@ use crate::agents::lifecycle::{
     request_stop, settle, stop_requested, submit_failed, wait_receipt,
 };
 use crate::agents::{
-    Agent, AgentStatus, Check, ListFilter, Operation, SendRequest, Settings, StartRequest, TurnRef,
-    Wait, keyset_page, strip_provenance,
+    Agent, AgentStatus, Base, Check, ListFilter, Operation, SendRequest, Settings, StartRequest,
+    TurnRef, Wait, keyset_page, strip_provenance,
 };
 use crate::model::{
     self, Error, ErrorCode, Loaded, Model, Observations, Outcome, Page, Progress, Receipt,
@@ -69,8 +69,8 @@ fn check_id(id: &str) -> Result<()> {
     })
 }
 
-/// `params` with `_meta.yoloMode: true` when the session gets full access: on `session/new`
-/// and on a direct-mode `session/load`, for this process's session only
+/// `params` with `_meta.yoloMode: true` when the session gets full access: on `session/new`,
+/// on the load of a fork, and on a direct-mode `session/load`, for this process's session only
 /// (docs/agents/grok.md#settings).
 fn with_yolo(mut params: Value, full_access: bool) -> Value {
     if full_access {
@@ -852,6 +852,7 @@ impl Agent for Grok<'_> {
                 Operation::new("stop", &Ok(())),
                 Operation::new("steer", &cli.clone().and(leader)),
                 Operation::new("name", &cli),
+                Operation::new("fork", &cli),
             ],
         }
     }
@@ -885,27 +886,69 @@ impl Agent for Grok<'_> {
 
     async fn start(&self, req: &StartRequest<'_>, wait: Wait) -> Result<Outcome> {
         let leader = self.leader()?;
-        let mut conn = self.connect(Path::new(req.cwd), leader.is_some()).await?;
+        // A fork runs where its source does; `summary.json`'s cwd, verbatim, is also what
+        // locates the source for Grok (docs/agents/grok.md#sessions-and-history).
+        let (cwd, source) = match req.base {
+            Base::Dir(cwd) => (cwd.to_string(), None),
+            Base::Fork(source) => {
+                check_id(source)?;
+                let dir = sessions::require(&self.home, source)?;
+                (Self::session_cwd(&dir)?, Some(source))
+            }
+        };
+        let mut conn = self.connect(Path::new(&cwd), leader.is_some()).await?;
         let res = async {
-            let params = with_yolo(
-                json!({"cwd": req.cwd, "mcpServers": []}),
-                req.settings.full_access,
-            );
-            let created = conn.request("session/new", params).await?;
-            let id = created["sessionId"].as_str().ok_or_else(|| {
-                Error::new(
-                    ErrorCode::Transport,
-                    format!("session/new returned no sessionId: {created}"),
-                )
-            })?;
+            let yolo = req.settings.full_access;
+            let id_in = |reply: &Value, key: &str| {
+                reply[key].as_str().map(String::from).ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::Transport,
+                        format!("Grok returned no {key} for the new session: {reply}"),
+                    )
+                })
+            };
+            let id = match source {
+                None => {
+                    let params = with_yolo(json!({"cwd": cwd, "mcpServers": []}), yolo);
+                    id_in(&conn.request("session/new", params).await?, "sessionId")?
+                }
+                // Grok copies the source's files as they are on disk, whoever holds it.
+                Some(source) => {
+                    let params =
+                        json!({"sourceSessionId": source, "sourceCwd": cwd, "newCwd": cwd});
+                    let forked = conn.request("_x.ai/session/fork", params).await?;
+                    id_in(&forked, "newSessionId")?
+                }
+            };
+            let id = id.as_str();
             let h = handle(id);
-            // Recorded first, so that `configure` stores what Grok took.
-            self.store.insert_owned(&h, req.cwd, req.settings)?;
-            // Set on the session, not as `grok agent -m` or `--reasoning-effort`: an
-            // unknown `-m` silently runs the default model, and a leader proxy ignores
-            // `--reasoning-effort` (docs/agents/grok.md#settings). A refusal leaves the new
-            // session empty; agent-talk deletes nothing, so the error names it.
+            // In direct mode this child is the session's writer from here on.
+            let route = match leader {
+                Some(leader) => Route::Leader {
+                    leader,
+                    running: false,
+                },
+                None => Route::Direct {
+                    _lock: lock(&h, SECOND_WRITER)?,
+                },
+            };
+            // Model and effort are set on the session, not as `grok agent -m` or
+            // `--reasoning-effort`: an unknown `-m` silently runs the default model, and a
+            // leader proxy ignores `--reasoning-effort` (docs/agents/grok.md#settings). A
+            // refusal leaves the new session unused; agent-talk deletes nothing, so the error
+            // names it.
             let configured = async {
+                if source.is_some() {
+                    // Grok leaves a fork unloaded.
+                    self.session_load(&mut conn, id, &cwd, yolo).await?;
+                }
+                // Recorded with what the session took so far; `configure` adds each setting
+                // as Grok takes it.
+                let taken = Settings {
+                    full_access: yolo,
+                    ..Settings::default()
+                };
+                self.store.insert_owned(&h, &cwd, &taken)?;
                 configure(&conn, self.store, &h, id, req.settings).await?;
                 if let Some(name) = req.name {
                     let params = json!({"sessionId": id, "title": name});
@@ -921,19 +964,10 @@ impl Agent for Grok<'_> {
             configured.await.map_err(|mut err: Error| {
                 let _ = write!(
                     err.message,
-                    "; the new session {id} has no messages and is not used (`grok sessions delete {id}` removes it)"
+                    "; the new session {id} got no message and is not used (`grok sessions delete {id}` removes it)"
                 );
                 err
             })?;
-            let route = match leader {
-                Some(leader) => Route::Leader {
-                    leader,
-                    running: false,
-                },
-                None => Route::Direct {
-                    _lock: lock(&h, SECOND_WRITER)?,
-                },
-            };
             let receipt_id = uuid::Uuid::new_v4().to_string();
             // The promptId: becomes turn_completed.prompt_id, i.e. the turn id.
             let prompt_id = uuid::Uuid::new_v4().to_string();

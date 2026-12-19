@@ -57,6 +57,34 @@ anything reaches the agent.
   remedy is the same: send once the holder has released the session. `status` reports `steer` as
   unavailable on the agents where no running turn can be joined.
 
+## Forking
+
+`fork <handle> <prompt>` starts a session of the same agent that begins with a copy of the
+source's history, and sends it the prompt. It serves a side task or a second attempt that needs
+what the source already knows, without adding to the source's conversation. From that first
+message on, the fork is a session agent-talk started: owned, unattended, with a receipt and a
+turn as on `new`. It is a command of its own because the agent and the directory `new` asks for
+both follow from the source.
+
+- The source is only read. It may be a session agent-talk did not start, and one that another
+  process holds or runs a turn in: no agent's fork writes to its source, so neither the lock nor
+  the liveness checks of `send` apply. A turn still running in the source is copied only as far
+  as the agent had saved it and does not go on in the fork, so a complete history needs an idle
+  source.
+- The fork runs in the source's working directory. Another directory is not offered: the history
+  it starts with refers to that directory's files.
+- `--model`, `--effort`, `--full-access` and `--name` are the fork's own, as on `new`. Its access
+  is `new`'s too: the agent's configuration, or full access when given; the source's full access
+  is not handed on. A model, effort or name not given is what the agent hands a fork: the
+  source's model on every agent but Codex and, with that model, the source's effort on OpenCode,
+  Grok and pi; the source's name (with `(fork #1)` appended on OpenCode).
+- Codex, Claude, Grok and pi copy turns under their ids, so one turn id can name a turn in the
+  source and in the fork; `wait` and `stop` take the handle with it, and a receipt stays with the
+  session its message went to. OpenCode gives the copied messages new ids.
+- Antigravity and Devin have no such fork ([antigravity.md](agents/antigravity.md#limitations),
+  [devin.md](agents/devin.md#limitations)): `fork` is refused with `E_UNSUPPORTED`, and `status`
+  reports it unavailable.
+
 ## Receipts
 
 `new` and `send` write the intent, submit, and mark the receipt `accepted` with the agent's ids;
@@ -156,7 +184,7 @@ unvalidated in the agent's own syntax, because the agent owns the set of valid v
 refuse a bad value only when the turn runs). They are explicit options with help text rather than
 a generic option map, so the CLI documents itself.
 
-`new` sets them. `send` changes them from its message on, but only on a session agent-talk
+`new` and `fork` set them. `send` changes them from its message on, but only on a session agent-talk
 started and never with `--steer`, which may join a running turn; otherwise it is refused with
 `E_PRECONDITION`. Changing settings is limited to owned sessions because on every agent but
 Antigravity a model given for one turn stays with the session, so there is no per-turn override
@@ -221,9 +249,9 @@ variable Devin inherited.
 
 `agent-talk mcp [--caller H]` is an ordinary stdio MCP server that the user registers once,
 globally. agent-talk never writes agent configuration or injects itself into a session, even
-where an agent's API allows per-session servers. It serves `models`, `ls`, `new`, `send`, `read`,
-`wait` and `stop` with the JSON the CLI prints under `--json`; refusals are tool errors, not
-protocol errors. `new` requires `cwd`, and a `cwd` must be absolute, because the server's working
+where an agent's API allows per-session servers. It serves `models`, `ls`, `new`, `fork`, `send`,
+`read`, `wait` and `stop` with the JSON the CLI prints under `--json`; refusals are tool errors,
+not protocol errors. `new` requires `cwd`, and a `cwd` must be absolute, because the server's working
 directory is not the caller's.
 The server leaves out `ls --all` and `read --raw`.
 

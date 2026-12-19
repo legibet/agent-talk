@@ -455,13 +455,24 @@ impl Service {
         .await
     }
 
-    pub async fn set_permissions(&self, session_id: &str, rules: &Value) -> Result<()> {
+    /// `session.fork`: a new session holding a copy of the whole history of `source`;
+    /// returns its id.
+    pub async fn fork_session(&self, source: &str) -> Result<String> {
+        let path = format!("/api/session/{source}/fork");
+        let forked: Data<Id> = self
+            .call(self.request(reqwest::Method::POST, &path).json(&json!({})))
+            .await?;
+        Ok(forked.data.id)
+    }
+
+    /// `session.update` with `changes`: the session's `permissions`, its `title`.
+    pub async fn update_session(&self, session_id: &str, changes: &Value) -> Result<()> {
         self.send(
             self.request(
                 reqwest::Method::PATCH,
                 &format!("/api/session/{session_id}"),
             )
-            .json(&json!({ "permissions": rules })),
+            .json(changes),
         )
         .await
     }

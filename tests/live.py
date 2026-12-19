@@ -151,13 +151,13 @@ def cli(*args, env=None, expect_exit=0, during=None) -> dict:
         out=out,
         stderr=stderr[-500:],
     )
-    if args[0] in ("new", "send"):
+    if args[0] in ("new", "fork", "send"):
         for r in (out.get("receipt"), err(out).get("receipt")):
             if not r:
                 continue
             agent, sid = r["handle"].split(":", 1)
             receipts.setdefault(agent, []).append(r["receipt_id"])
-            if args[0] == "new" and (sid, env) not in created.get(agent, []):
+            if args[0] != "send" and (sid, env) not in created.get(agent, []):
                 track(agent, sid, env)
     allowed = expect_exit if isinstance(expect_exit, tuple) else (expect_exit,)
     if p.returncode not in allowed:
@@ -330,6 +330,7 @@ class Agent:
     held_by_child: bool = True  # the turn runs in an agent-talk child: E_LOCKED meanwhile
     recovered: tuple = ("completed",)  # how a turn whose command timed out ends
     names: bool = True  # new --name is supported
+    forks: bool = True  # fork is supported
     new_args: tuple = ()
     env: dict = field(default_factory=dict)
 
@@ -364,6 +365,7 @@ AGENTS = {
         "999",
         slow_timeout="1",
         names=False,
+        forks=False,
         new_args=("--effort", "low"),
     ),
     "pi": Agent("pi", PI_MODEL, "PI_SESSION_ID", "nothere", new_args=("--effort", "low")),
@@ -377,6 +379,7 @@ AGENTS = {
         slow_timeout="5",
         held_by_child=False,
         recovered=("interrupted", "completed"),
+        forks=False,
     ),
 }
 
@@ -505,8 +508,32 @@ def stop_turn(a: Agent):
         expect((again["status"], again["turn_id"]) == ("interrupted", t["turn_id"]), "a second stop: the same turn")
 
 
+def fork(a: Agent):
+    """fork: a session of agent-talk's own in the source's directory that knows the source's
+    history, takes a turn of its own and a send after it; the source's history stays as it was."""
+    h = need(a.name)
+
+    def history():
+        return [m["item_id"] for m in cli("read", h, "--all", "--limit", "1000", env=a.env)["messages"]]
+
+    before = history()
+    ask = "which single word did my first message ask you to reply with? reply with that word only"
+    out = cli("fork", h, "--model", a.model, *a.new_args, ask, "--wait", env=a.env)
+    f = out["handle"]
+    expect(f != h and f.startswith(f"{a.name}:"), f"a new handle of the same agent, got {f}")
+    expect(out["turn"]["status"] == "completed" and "pong" in final(out), "completed ~ pong: the source's history")
+    row = ls_row(a.name, f, env=a.env)
+    expect(row is not None, "ls --cwd lists the fork in the source's directory")
+    expect(row["owned"] and row["observations"]["origin"] == "agent-talk", "ls: owned, origin agent-talk")
+    out = cli("send", f, "reply with the single word plum", "--wait", env=a.env)
+    expect(out["turn"]["status"] == "completed" and "plum" in final(out), "a send to the fork: completed ~ plum")
+    expect(history() == before, "the source's history is unchanged")
+
+
 def shared(a: Agent):
-    checks = (("start", start), ("converse", converse), ("recover", recover), ("detach", detach), ("stop", stop_turn))
+    checks = [("start", start), ("converse", converse), ("recover", recover), ("detach", detach), ("stop", stop_turn)]
+    if a.forks:
+        checks.append(("fork", fork))
     for name, fn in checks:
         check(a.name, name, lambda fn=fn: fn(a))
 
@@ -545,6 +572,8 @@ def offline():
             (("ls", "--cursor", "x"), "E_PRECONDITION"),
             (("send", "codex:x", "hi", "--from", "bogus"), "E_PRECONDITION"),
             (("send", f"claude:{uuid.uuid4()}", "x", "--effort", "low"), "E_PRECONDITION"),
+            (("fork", "antigravity:x", "hi"), "E_UNSUPPORTED"),
+            (("fork", "devin:x", "hi"), "E_UNSUPPORTED"),
         ):
             out = cli(*args, env=home, expect_exit=2)
             expect(code(out) == want, f"{' '.join(args)}: {want}")
@@ -566,7 +595,8 @@ def offline():
             with Mcp(home, protocol=protocol) as m:
                 tools = m.request("tools/list", {})["result"]["tools"]
             names = {t["name"] for t in tools}
-            expect(names == {"models", "ls", "new", "send", "read", "wait", "stop"}, f"({protocol}) tools {names}")
+            want = {"models", "ls", "new", "fork", "send", "read", "wait", "stop"}
+            expect(names == want, f"({protocol}) tools {names}")
             bare = [t["name"] for t in tools if not (t.get("title") and t.get("annotations") and t.get("outputSchema"))]
             expect(not bare, f"({protocol}) title, annotations and outputSchema on every tool; missing on {bare}")
         # The sender comes from _meta (Codex, OpenCode) or the server's environment (Claude);

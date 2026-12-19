@@ -1,14 +1,14 @@
 ---
 name: agent-talk
-description: Message local sessions of Codex, Claude Code, OpenCode, Grok, Antigravity, pi and Devin through the agent-talk CLI. Use it to delegate a task or review, continue or steer an existing session, read what a session did, or stop a turn you started.
+description: Message local sessions of Codex, Claude Code, OpenCode, Grok, Antigravity, pi and Devin through the agent-talk CLI. Use it to delegate a task or review, continue, fork or steer an existing session, read what a session did, or stop a turn you started.
 ---
 
 # agent-talk
 
 agent-talk sends messages to other agents' sessions on this machine (`codex`, `claude`, `opencode`,
 `grok`, `antigravity`, `pi` and `devin`) and reads their replies. A session is identified by a
-handle, `<agent>:<id>`, returned by `new` or `ls`. Every command accepts `--json`; run `agent-talk
-<command> --help` for full options and defaults.
+handle, `<agent>:<id>`, returned by `new`, `fork` or `ls`. Every command accepts `--json`; run
+`agent-talk <command> --help` for full options and defaults.
 
 ## Start a session
 
@@ -78,6 +78,27 @@ Some active clients cannot be detected, so `send` to a session they hold is not 
 - Antigravity releases a session when the user switches away with `/new` while keeping it in
   memory; returning to it with `/resume` overwrites messages agent-talk added in the meantime.
   Non-TUI writers such as `agy acp`, `grok -p` and direct `grok agent` also hold no lock.
+
+## Fork a session
+
+```sh
+agent-talk fork <handle> "<prompt>" --wait
+```
+
+`fork` starts a new session from a copy of `<handle>`'s history and sends it `<prompt>`. Use it
+when a task needs the context a session has already built (a second approach to the same problem,
+a side question, several follow-ups in parallel) and that session's own conversation should stay
+as it is. The source is only read, so it can be the user's session or one that is running. A turn
+still running there is copied only as far as it got and does not go on in the fork: wait for it
+first when the fork needs its result.
+
+The fork is a session agent-talk started, in the source's directory and on the same files, with
+its own handle for `send`, `wait` and `stop`. It takes `--model`, `--effort`, `--full-access` and
+`--name` like `new`; the source's full access is not handed on. Without `--model` it keeps the
+source's model, except on Codex, where it runs on Codex's default. What the sections below say of
+`new` (waiting, timeouts, checking an unknown outcome) holds for `fork` too.
+
+Antigravity and Devin cannot fork (`E_UNSUPPORTED`).
 
 ## Wait for the result
 
@@ -158,8 +179,8 @@ of long background shell and Code Mode output. Add `--raw` for the full records.
   `state`, `owned` and `observations` (`history`, `loaded`, `origin`).
 - `read`: `{handle, messages, next_cursor}`. A message has `turn_id`, `role`, `phase`, `text`,
   `timestamp`, and `from` where the sender is known.
-- `new`, `send`, `wait` and `stop`: `{handle, receipt, turn, approvals}`. `receipt.receipt_id` is
-  the ID `--receipt` takes. `turn` is null unless the command waited for the turn; then
-  `turn.status` and `turn.final_text` hold the outcome and the reply.
+- `new`, `fork`, `send`, `wait` and `stop`: `{handle, receipt, turn, approvals}`.
+  `receipt.receipt_id` is the ID `--receipt` takes. `turn` is null unless the command waited for
+  the turn; then `turn.status` and `turn.final_text` hold the outcome and the reply.
 - A failed command: `{error}` with `code` and `message`, and `error.receipt` (with `handle` and
   `receipt_id`) when the message was recorded.

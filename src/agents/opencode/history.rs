@@ -50,6 +50,12 @@ fn restart_notice(row: &Value) -> bool {
     row["type"] == "synthetic" && row["metadata"]["notice"] == "restart"
 }
 
+/// The `synthetic` row the service puts into a fork, read with the fork's first prompt
+/// (docs/agents/opencode.md#sessions-and-history).
+fn fork_notice(row: &Value) -> bool {
+    row["type"] == "synthetic" && id(row).starts_with("msg_fork_notice_")
+}
+
 /// A row that hands the model input: a user message, or a `synthetic` row other than the
 /// restart notice, which continues the step it follows (a background result, a fork notice).
 fn input(row: &Value) -> bool {
@@ -266,7 +272,7 @@ fn current_turn(rows: &[Value], whole: bool) -> Option<&[Value]> {
 }
 
 /// For stop, the named message must still be in this turn, and its first input must be
-/// a user message. A shutdown can leave an ambiguous aborted step without an idle row
+/// a user message; a fork's notice, which starts nothing, does not count. A shutdown can leave an ambiguous aborted step without an idle row
 /// (docs/agents/opencode.md#limitations).
 fn starter<'a>(turn: &'a [Value], msg_id: &str) -> Result<Option<&'a str>> {
     if !turn.iter().any(|r| id(r) == msg_id && r["type"] == "user") {
@@ -285,7 +291,7 @@ fn starter<'a>(turn: &'a [Value], msg_id: &str) -> Result<Option<&'a str>> {
     }
     let start = turn
         .iter()
-        .rfind(|r| kind(r, &["user", "synthetic", "assistant"]));
+        .rfind(|r| kind(r, &["user", "synthetic", "assistant"]) && !fork_notice(r));
     Ok(start.filter(|r| r["type"] == "user").map(id))
 }
 
@@ -572,6 +578,13 @@ mod tests {
             row("idle", "idle"),
         ];
         assert_eq!(start(&rows, "steer", false), "-");
+        // A fork's notice waits for the first prompt, which starts the turn.
+        let rows = [
+            row("first", "user"),
+            row("msg_fork_notice_ses_x", "synthetic"),
+            row("idle", "idle"),
+        ];
+        assert_eq!(start(&rows, "first", false), "first");
 
         // A `shutdown` interrupt ends an execution without an `idle`: the aborted step
         // directly before a user message bounds the next one.

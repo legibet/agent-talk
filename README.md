@@ -1,9 +1,9 @@
 # agent-talk
 
-agent-talk lets an agent talk with another agent. It can start a session, continue an existing one,
-wait for a reply, read a conversation and stop a turn. It exposes plain CLI commands and MCP tools
-with no built-in orchestrator, supporting Codex, Claude Code, OpenCode, Grok CLI, Antigravity CLI,
-pi and Devin CLI.
+agent-talk lets an agent talk with another agent. It can start a session, continue or fork an
+existing one, wait for a reply, read a conversation and stop a turn. It exposes plain CLI
+commands and MCP tools with no built-in orchestrator, supporting Codex, Claude Code, OpenCode,
+Grok CLI, Antigravity CLI, pi and Devin CLI.
 
 agent-talk uses each agent's official interface and works directly on the agent's own sessions. It
 runs no daemon, installs no hooks and edits no agent configuration. Each command connects to the
@@ -47,6 +47,7 @@ itself. Run `agent-talk status` to check what is available on your machine.
 agent-talk ls --cwd .
 agent-talk new claude --wait "list the failing tests"
 agent-talk send codex:<thread id> --wait "what are you working on?"
+agent-talk fork claude:<session id> --wait "try the other approach from here"
 agent-talk read opencode:<session id> --limit 4
 agent-talk wait codex:<thread id> --receipt <receipt id>
 agent-talk stop codex:<thread id> --receipt <receipt id>
@@ -54,9 +55,9 @@ agent-talk models opencode deepseek
 agent-talk status
 ```
 
-Each session is identified by a `<agent>:<id>` handle printed by `ls` and `new`. Every command
-accepts `--json`, and `agent-talk <command> --help` lists all options, including `--steer`,
-`--model`, `--effort`, `--full-access` and `--timeout`.
+Each session is identified by a `<agent>:<id>` handle printed by `ls`, `new` and `fork`. Every
+command accepts `--json`, and `agent-talk <command> --help` lists all options, including
+`--steer`, `--model`, `--effort`, `--full-access` and `--timeout`.
 
 agent-talk never approves tool calls. Sessions it starts run unattended and decline remaining
 approval prompts. Approval prompts in sessions you started are left for you.
@@ -72,8 +73,8 @@ npx skills add legibet/agent-talk -g
 
 ## MCP
 
-`agent-talk mcp` serves `models`, `ls`, `new`, `send`, `read`, `wait` and `stop` over stdio,
-returning the same JSON as `--json`. Register it with your agent, for example:
+`agent-talk mcp` serves `models`, `ls`, `new`, `fork`, `send`, `read`, `wait` and `stop` over
+stdio, returning the same JSON as `--json`. Register it with your agent, for example:
 
 ```sh
 claude mcp add --scope user talk -- "$(command -v agent-talk)" mcp

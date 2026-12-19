@@ -172,6 +172,9 @@ and inherit the variables of whoever launched agy, so it ranks before `CLAUDE_CO
 
 ## Limitations
 
+- No `fork`: `agy -p` cannot copy a conversation. `agy acp` advertises `session/fork` (since
+  1.5.23), which was not tried: whether `agy -p --conversation` can continue a conversation
+  forked there is unverified (1.6.1).
 - agent-talk drives `agy -p` and not `agy acp`. Weighed again on 1.6.1, ACP would add nothing a
   caller can use and take away what `-p` gives:
   - An `agy acp` process takes no presence lock and ignores one that is held, so a conversation

@@ -175,6 +175,9 @@ there.
 
 ## Limitations
 
+- No `fork`: Devin copies a session only up to the prompt of one of its steps
+  (`_cognition.ai/revert/forkFromStep` gives the conversation before that step), so no call
+  copies a whole conversation (3000.15.14).
 - A Devin caller is `unknown`, or attributed to the agent whose session variable Devin inherited
   (a Devin started from a Claude shell carries `CLAUDE_CODE_SESSION_ID`), unless pinned with
   `--from` or `--caller`.

@@ -34,6 +34,15 @@ leader sessions.
   and no user line, and reads as a turn of its own.
 - `session/prompt` takes the client's `_meta.promptId`, which Grok persists as
   `turn_completed.prompt_id`: agent-talk's client message id is the turn id.
+- `fork` is `_x.ai/session/fork {sourceSessionId, sourceCwd, newCwd}`, on a direct child or
+  through the leader as `new` routes, then `session/load` of the new session, which Grok leaves
+  unloaded; `new`'s path follows. `sourceCwd` locates the source in the store and must be the
+  `cwd` of its `summary.json` verbatim; agent-talk passes that for both, so the fork runs where
+  the source does. Grok copies the files as they are on disk, whoever holds the source, and does
+  not write to it. `updates.jsonl` keeps its prompt ids, so copied turns keep their ids, and
+  `summary.json` keeps title, model and effort. A turn still running in the source is copied as
+  an open prompt without a reply. Grok tells the model in the fork's first prompt that the
+  session is a fork.
 - A steer message that joined a running turn is a user line with `interjection: true` inside that
   turn. Its text is wrapped in instructions to the model; `read` shows the original
   (`content._meta.displayText`).
@@ -177,11 +186,11 @@ client with one id, and the first answer wins. An unanswered request was still p
   to the next prompt of every attached client. A refused value fails with `E_PRECONDITION`
   before the message is recorded; on `new` the empty session stays on disk and the error names
   it.
-- **Full access** sends `_meta.yoloMode: true` on `session/new` and on a direct-mode
-  `session/load`. It holds for that process only and is never stored, so every direct-mode send
-  passes it again. On a session the leader holds it turns full access on for the whole session,
-  for every client's turns, until a later load passes `false` or the session is unloaded, so
-  `send --full-access` there is refused (`E_UNSUPPORTED`).
+- **Full access** sends `_meta.yoloMode: true` on `session/new`, on the load of a fork, and on
+  a direct-mode `session/load`. It holds for that process only and is never stored, so every
+  direct-mode send passes it again. On a session the leader holds it turns full access on for
+  the whole session, for every client's turns, until a later load passes `false` or the session
+  is unloaded, so `send --full-access` there is refused (`E_UNSUPPORTED`).
 
 ## Caller identity
 

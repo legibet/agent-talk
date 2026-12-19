@@ -18,8 +18,8 @@ use crate::agents::lifecycle::{
     submit_failed, wait_receipt,
 };
 use crate::agents::{
-    Agent, AgentStatus, Check, ListFilter, Operation, SendRequest, Settings, StartRequest, TurnRef,
-    Wait, strip_provenance,
+    Agent, AgentStatus, Base, Check, ListFilter, Operation, SendRequest, Settings, StartRequest,
+    TurnRef, Wait, strip_provenance,
 };
 use crate::model::{
     self, Approval, ApprovalOutcome, Error, ErrorCode, History, Loaded, Message, Model,
@@ -712,6 +712,7 @@ impl Agent for Codex<'_> {
                 // Steer is turn/start, which `new` uses too.
                 Operation::new("steer", &daemon),
                 Operation::new("name", &daemon),
+                Operation::new("fork", &daemon),
             ],
         }
     }
@@ -797,29 +798,49 @@ impl Agent for Codex<'_> {
         let mut conn = self.connect(deadline).await?;
         // Nobody answers approvals on a thread agent-talk started: what needs one fails
         // and the model is told (docs/agents/codex.md#approvals). A sandbox or model not
-        // given is the daemon's.
-        let mut params = json!({"cwd": req.cwd, "approvalPolicy": "never"});
+        // given is the daemon's. A fork would take its source's approval policy, and answers
+        // like `thread/start`, the connection subscribed to the new thread
+        // (docs/agents/codex.md#sessions-and-history).
+        let (method, mut params) = match req.base {
+            Base::Dir(cwd) => ("thread/start", json!({"cwd": cwd})),
+            Base::Fork(source) => (
+                "thread/fork",
+                json!({"threadId": source, "excludeTurns": true}),
+            ),
+        };
+        params["approvalPolicy"] = json!("never");
         if let Some(m) = &req.settings.model {
             params["model"] = json!(m);
         }
         if req.settings.full_access {
             params["sandbox"] = json!("danger-full-access");
         }
-        let started: ThreadStartResponse = conn.call("thread/start", params).await?;
+        let started: ThreadStartResponse = conn.call(method, params).await?;
         let thread_id = started.thread.id;
         let handle = handle(&thread_id);
+        let cwd = match req.base {
+            Base::Dir(cwd) => cwd,
+            Base::Fork(_) => started.thread.cwd.as_deref().unwrap_or_default(),
+        };
         if let Some(name) = req.name {
             // Before turn/start, so that a failed naming sends nothing
             // (docs/agents/codex.md#sessions-and-history).
-            conn.call::<Value>(
-                "thread/name/set",
-                json!({"threadId": thread_id, "name": name}),
-            )
-            .await?;
+            let params = json!({"threadId": thread_id, "name": name});
+            conn.call::<Value>("thread/name/set", params)
+                .await
+                .map_err(|mut e| {
+                    if matches!(req.base, Base::Fork(_)) {
+                        e.message = format!(
+                            "{}; the fork {handle} got no message and is not used",
+                            e.message
+                        );
+                    }
+                    e
+                })?;
         }
-        // Recorded once the thread will get its first turn: a thread whose naming failed
-        // has no rollout and is listed nowhere.
-        self.store.insert_owned(&handle, req.cwd, req.settings)?;
+        // Recorded once the thread will get its first turn: a new thread whose naming failed
+        // has no rollout and is listed nowhere, and a fork stays a copy that the error named.
+        self.store.insert_owned(&handle, cwd, req.settings)?;
         let mut w = Watch::new(&thread_id, ApprovalPolicy::Deny);
         let receipt_id = uuid::Uuid::new_v4().to_string();
         let client_msg_id = uuid::Uuid::new_v4().to_string();

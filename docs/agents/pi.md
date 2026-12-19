@@ -28,6 +28,15 @@ the process could not outlive the command that started it.
 - `--session <path>` opens the file in place and runs in the directory its header records.
   `--session <id>` is not used: an id found only in another project's directory makes pi ask on
   stdin whether to fork, and json mode would read the prompt as the answer.
+- `fork` is `new`'s command with `--fork <source file>` beside `--session-id <new id>`, run in
+  the directory the source's header records. The source is named by its file because pi matches
+  an id partially and across projects. pi reads that file only, whoever holds the session, and
+  writes a file with a new header and every entry of the source, all branches, under the same
+  entry ids, so copied turns keep their ids. Model, thinking level and name come with the
+  entries; `--model`, `--effort` and `--name` append new ones. A turn the source is still running
+  is copied as last written, without its result. pi writes the fork's file before it resolves
+  `--model`, so a fork refused for an unknown model leaves a session with the copied history and
+  no new message.
 - A custom session directory (`--session-dir`, `PI_CODING_AGENT_SESSION_DIR`, the `sessionDir`
   setting) is a flat layout agent-talk does not read. While the variable or the setting names one,
   every operation but `models` is refused (`E_UNSUPPORTED`), and `status` names the directory. A
@@ -66,8 +75,8 @@ open in a TUI cannot be told from an idle one, so a send to it is not refused
   milliseconds, without `agent_settled`; `wait` reads the turn from the file as `interrupted`.
   SIGINT is not used: it leaves the tool's process running and loses the partial reply.
 - **A process gone without `agent_settled`** that never took the message leaves the receipt
-  `rejected` with pi's stderr (an unknown `--model` exits so, before any file exists). One that
-  took it is read from the file; when the file does not end the turn, it is `failed` if the
+  `rejected` with pi's stderr (an unknown `--model` exits so, before any file exists but a
+  fork's). One that took it is read from the file; when the file does not end the turn, it is `failed` if the
   sending command saw an unsuccessful exit status, else `unknown`.
 - **From the file**, best effort, a turn ends at the first assistant entry on the live branch
   without tool calls, skipping one that a later `context_edit` hides (how pi's auto-retry leaves a

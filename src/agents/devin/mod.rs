@@ -26,8 +26,8 @@ use crate::agents::lifecycle::{
     stop_receipt, stop_requested, submit_failed, wait_receipt,
 };
 use crate::agents::{
-    Agent, AgentStatus, Check, ListFilter, Operation, SendRequest, Settings, StartRequest, TurnRef,
-    Wait, keyset_page, strip_provenance,
+    Agent, AgentStatus, Base, Check, ListFilter, Operation, SendRequest, Settings, StartRequest,
+    TurnRef, Wait, keyset_page, strip_provenance,
 };
 use crate::model::{
     self, Error, ErrorCode, Loaded, Model, Observations, Outcome, Page, Progress, ReceiptState,
@@ -46,6 +46,9 @@ const WIND_DOWN: Duration = Duration::from_secs(10);
 /// How often `wait` on a turn no agent-talk child runs asks `session/list` whether a
 /// process still holds the session (each ask starts a `devin acp`).
 const HOLDER_POLL: Duration = Duration::from_secs(5);
+/// docs/agents/devin.md#limitations
+const NO_FORK: &str =
+    "Devin copies a session only up to one of its earlier steps, not with its whole history";
 
 pub struct Devin<'a> {
     store: &'a Store,
@@ -528,6 +531,7 @@ impl Agent for Devin<'_> {
                     &Err("Devin joins a prompt into a running turn only on the connection that runs it, and its session lock keeps every other process out".into()),
                 ),
                 Operation::new("name", &cli),
+                Operation::new("fork", &Err(NO_FORK.into())),
             ],
         }
     }
@@ -557,10 +561,13 @@ impl Agent for Devin<'_> {
     }
 
     async fn start(&self, req: &StartRequest<'_>, wait: Wait) -> Result<Outcome> {
-        let mut conn = self.connect(Path::new(req.cwd)).await?;
+        let Base::Dir(cwd) = req.base else {
+            return Err(Error::new(ErrorCode::Unsupported, NO_FORK));
+        };
+        let mut conn = self.connect(Path::new(cwd)).await?;
         let res = async {
             let created = conn
-                .request("session/new", json!({"cwd": req.cwd, "mcpServers": []}))
+                .request("session/new", json!({"cwd": cwd, "mcpServers": []}))
                 .await?;
             let id = created["sessionId"].as_str().ok_or_else(|| {
                 Error::new(
@@ -570,7 +577,7 @@ impl Agent for Devin<'_> {
             })?;
             let h = handle(id);
             // Nothing else lists the session before its first prompt.
-            self.store.insert_owned(&h, req.cwd, req.settings)?;
+            self.store.insert_owned(&h, cwd, req.settings)?;
             // Set on the session, never as `devin acp --model`, which matches names loosely
             // and ignores an unknown one (docs/agents/devin.md#settings). The name is set
             // before the prompt, and Devin's own title does not replace it

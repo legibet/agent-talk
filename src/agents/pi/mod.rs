@@ -24,8 +24,8 @@ use crate::agents::lifecycle::{
     bounded, note_waiting, reject_unstarted, settle, stop_receipt, wait_receipt,
 };
 use crate::agents::{
-    Agent, AgentStatus, Check, ListFilter, Operation, Outgoing, SendRequest, StartRequest, TurnRef,
-    Wait, keyset_page, ms_key,
+    Agent, AgentStatus, Base, Check, ListFilter, Operation, Outgoing, SendRequest, StartRequest,
+    TurnRef, Wait, keyset_page, ms_key,
 };
 use crate::model::{
     Error, ErrorCode, History, Loaded, Model, Observations, Outcome, Page, Phase, Progress, Result,
@@ -369,6 +369,22 @@ fn file_turn(h: &str, entries: &[Entry], turn_id: &str) -> Result<Option<Turn>> 
     Ok(turn_end(entries, &branch, start).map(|end| transcript_turn(h.into(), entries, start, end)))
 }
 
+/// The directory the header of session file `path` records, which must still exist: pi runs
+/// a resumed session there and refuses when it is gone, and agent-talk runs a fork there.
+fn session_cwd(path: &Path) -> Result<String> {
+    match session::cwd(path) {
+        Some(c) if Path::new(&c).is_dir() => Ok(c),
+        Some(c) => Err(Error::new(
+            ErrorCode::Precondition,
+            format!("the session's directory {c} no longer exists; pi cannot run in it"),
+        )),
+        None => Err(Error::new(
+            ErrorCode::Precondition,
+            "the session file records no working directory",
+        )),
+    }
+}
+
 impl Agent for Pi<'_> {
     /// `pi --list-models`: the models of every provider with credentials, one padded table
     /// row each (`provider model context max-out thinking images`), as `provider/model`.
@@ -416,7 +432,8 @@ impl Agent for Pi<'_> {
                     "steer",
                     &Err("pi takes messages into a running turn only on that process's stdin, which agent-talk does not keep".into()),
                 ),
-                Operation::new("name", &cli.and(layout)),
+                Operation::new("name", &cli.clone().and(layout)),
+                Operation::new("fork", &cli.and(files)),
             ],
         }
     }
@@ -491,16 +508,30 @@ impl Agent for Pi<'_> {
         self.check_layout()?;
         let id = uuid::Uuid::new_v4().to_string();
         let h = handle(&id);
+        // A fork names its source by file: an id is searched across projects and may be
+        // partial. pi only reads that file, whoever holds the session, and runs the fork in
+        // the directory of the process (docs/agents/pi.md#sessions-and-history).
+        let source;
+        let (cwd, session) = match req.base {
+            Base::Dir(cwd) => (cwd.to_string(), vec!["--session-id", id.as_str()]),
+            Base::Fork(of) => {
+                check_id(of)?;
+                let file = self.require_file(of)?;
+                let cwd = session_cwd(&file)?;
+                source = file.display().to_string();
+                (cwd, vec!["--fork", source.as_str(), "--session-id", &id])
+            }
+        };
         let _lock = lock(&h, SECOND_WRITER)?;
         // pi has no permission prompts, so full access changes nothing; recorded as given.
-        self.store.insert_owned(&h, req.cwd, req.settings)?;
+        self.store.insert_owned(&h, &cwd, req.settings)?;
         let args = run::args(
-            ["--session-id", &id],
+            &session,
             req.settings.model.as_deref(),
             req.settings.effort.as_deref(),
             req.name,
         );
-        self.execute(id, None, req.cwd, &args, &req.message, deadline)
+        self.execute(id, None, &cwd, &args, &req.message, deadline)
             .await
     }
 
@@ -514,28 +545,12 @@ impl Agent for Pi<'_> {
         // its file exists.
         self.refuse_own_live(id)?;
         let path = self.require_file(id)?;
-        // pi runs a resumed session in the directory its header records and refuses when
-        // that directory is gone; the check here gives the clearer message.
-        let cwd = match session::cwd(&path) {
-            Some(c) if Path::new(&c).is_dir() => c,
-            Some(c) => {
-                return Err(Error::new(
-                    ErrorCode::Precondition,
-                    format!("the session's directory {c} no longer exists; pi cannot resume it"),
-                ));
-            }
-            None => {
-                return Err(Error::new(
-                    ErrorCode::Precondition,
-                    "the session file records no working directory",
-                ));
-            }
-        };
+        let cwd = session_cwd(&path)?;
         // pi records a resumed run's model and thinking level in the session file and restores
         // them on the next load, so only what this send was given is passed, and a change the
         // user made in their own client stays (docs/agents/pi.md#settings).
         let args = run::args(
-            ["--session", &path.display().to_string()],
+            &["--session", &path.display().to_string()],
             req.change.model.as_deref(),
             req.change.effort.as_deref(),
             None,

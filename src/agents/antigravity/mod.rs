@@ -29,8 +29,8 @@ use crate::agents::lifecycle::{
     bounded, note_waiting, record, reject_unstarted, settle, stop_receipt, wait_receipt,
 };
 use crate::agents::{
-    Agent, AgentStatus, Check, ListFilter, Operation, SendRequest, Settings, StartRequest, TurnRef,
-    Wait, keyset_page,
+    Agent, AgentStatus, Base, Check, ListFilter, Operation, SendRequest, Settings, StartRequest,
+    TurnRef, Wait, keyset_page,
 };
 use crate::model::{
     self, Approval, Error, ErrorCode, History, Loaded, Model, Observations, Outcome, Page,
@@ -121,6 +121,8 @@ struct Summary {
 /// The summary status during a turn; a killed run may leave it
 /// (docs/agents/antigravity.md#writers-and-liveness).
 const RUNNING: &str = "CASCADE_RUN_STATUS_RUNNING";
+/// docs/agents/antigravity.md#limitations
+const NO_FORK: &str = "agy -p, which agent-talk runs, cannot copy a conversation";
 
 /// How long after a turn's process freed the presence lock the status can still say RUNNING,
 /// with a margin (docs/agents/antigravity.md#sending-and-turn-end).
@@ -579,6 +581,7 @@ impl Agent for Antigravity<'_> {
                     "name",
                     &Err("Antigravity CLI can name a conversation only in its TUI".into()),
                 ),
+                Operation::new("fork", &Err(NO_FORK.into())),
             ],
         }
     }
@@ -630,6 +633,9 @@ impl Agent for Antigravity<'_> {
 
     async fn start(&self, req: &StartRequest<'_>, wait: Wait) -> Result<Outcome> {
         let deadline = wait.deadline();
+        let Base::Dir(cwd) = req.base else {
+            return Err(Error::new(ErrorCode::Unsupported, NO_FORK));
+        };
         if req.name.is_some() {
             return Err(Error::new(
                 ErrorCode::Unsupported,
@@ -641,7 +647,7 @@ impl Agent for Antigravity<'_> {
         // No intent yet, so a spawn failure has no receipt to settle.
         let mut child = self
             .runs
-            .spawn(agent_cmd("agy").args(&args), req.cwd, &receipt_id)?;
+            .spawn(agent_cmd("agy").args(&args), cwd, &receipt_id)?;
         // The conversation id exists only once agy reports it; the intent is written then,
         // before the message is.
         let id = match bounded(deadline, wait_init(&mut child, &self.runs, &receipt_id)).await {
@@ -662,7 +668,7 @@ impl Agent for Antigravity<'_> {
         check_id(&id)?;
         let h = handle(&id);
         let _lock = lock(&h, SECOND_WRITER)?;
-        self.store.insert_owned(&h, req.cwd, req.settings)?;
+        self.store.insert_owned(&h, cwd, req.settings)?;
         self.store.insert_intent(&NewIntent {
             receipt_id: &receipt_id,
             handle: &h,

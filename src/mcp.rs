@@ -1,4 +1,5 @@
-//! `agent-talk mcp`: the CLI's models, ls, new, send, read, wait and stop as MCP tools on stdio.
+//! `agent-talk mcp`: the CLI's models, ls, new, fork, send, read, wait and stop as MCP tools on
+//! stdio.
 //!
 //! Each tool builds the same arguments the CLI builds and calls the same operation in
 //! `ops`, so results are exactly what `--json` prints, and refusals are the CLI's error
@@ -8,8 +9,9 @@ use crate::agents::history::ReadQuery;
 use crate::agents::{Settings, TurnRef, Wait};
 use crate::model::{self, Caller, Error, ErrorCode, Outcome};
 use crate::ops::{
-    self, DEFAULT_TIMEOUT, LS_LIMIT, LsArgs, MODELS_LIMIT, Models, ModelsArgs, NewArgs, READ_LIMIT,
-    Read, ReadArgs, SendArgs, Sessions, StopArgs, WaitArgs, env_var, pinned_caller,
+    self, DEFAULT_TIMEOUT, FirstArgs, ForkArgs, LS_LIMIT, LsArgs, MODELS_LIMIT, Models, ModelsArgs,
+    NewArgs, READ_LIMIT, Read, ReadArgs, SendArgs, Sessions, StopArgs, WaitArgs, env_var,
+    pinned_caller,
 };
 use crate::store::Store;
 use rmcp::handler::server::tool::schema_for_type;
@@ -32,8 +34,9 @@ const INSTRUCTIONS: &str = "\
 Tools for sending messages to local agent sessions and reading their replies. The agents are \
 codex (Codex), claude (Claude Code), opencode (OpenCode), grok (Grok CLI), antigravity \
 (Antigravity CLI), pi and devin (Devin CLI). A session is identified by a handle, <agent>:<id>, \
-which new and ls return. agent-talk connects to running shared services (Codex daemon, OpenCode \
-service, Grok leader) without starting them.
+which new, fork and ls return. agent-talk connects to running shared services (Codex daemon, \
+OpenCode service, Grok leader) without starting them. fork starts a session from a copy of \
+another session's history; what is said of new below holds for it too.
 
 A turn can take minutes, and new or send with wait=true holds the call until it ends. For \
 parallel work across sessions, or when a turn may outlast the client's tool-call time limit, \
@@ -141,6 +144,27 @@ struct NewParams {
     timeout_s: Option<u64>,
 }
 
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ForkParams {
+    /// Handle (`<agent>:<id>`) of the session to copy, on `codex`, `claude`, `opencode`, `grok` or `pi`. It is only read, so it may be the user's session or one with a turn running; a running turn is copied as far as it was saved and does not go on in the fork.
+    handle: String,
+    /// The first message of the new session, which knows the copied history and nothing else.
+    prompt: String,
+    /// Model ID from `models` (defaults to the source's model; on `codex` to the agent's setting).
+    model: Option<String>,
+    /// Session title shown by `ls` (defaults to the title the agent gives a fork, usually the source's).
+    name: Option<String>,
+    /// Effort value for the model, from `models` where listed (defaults to the source's effort on `opencode`, `grok` and `pi`, to the agent's setting on `codex` and `claude`).
+    effort: Option<String>,
+    /// Allow file edits, commands and network access without approval prompts, as on `new`. Defaults to false: the source's full access is not handed on.
+    full_access: Option<bool>,
+    /// Wait for the first turn to end and include `turn` in the result (default false; otherwise pass `receipt.receipt_id` to `wait`).
+    wait: Option<bool>,
+    /// Seconds to wait when `wait=true` (default 600). On Grok outside a leader, this timeout cancels the turn; use `wait=false` plus `wait` for long turns.
+    timeout_s: Option<u64>,
+}
+
 /// What `new` and `send` wait for: with wait=true the end of the turn, until the timeout;
 /// otherwise the acceptance of the message, with a keeper for a turn that needs agent-talk
 /// until it ends (Grok, Devin): its outcome arrives on the receiver at acceptance,
@@ -197,7 +221,7 @@ struct WaitParams {
     handle: String,
     /// Turn ID from a returned turn or `read`. Mutually exclusive with `receipt`.
     turn: Option<String>,
-    /// `receipt_id` from `new`, `send`, or a timeout/transport error. Mutually exclusive with `turn`.
+    /// `receipt_id` from `new`, `fork`, `send`, or a timeout/transport error. Mutually exclusive with `turn`.
     receipt: Option<String>,
     /// Seconds to wait (default 600).
     timeout_s: Option<u64>,
@@ -210,7 +234,7 @@ struct StopParams {
     handle: String,
     /// Turn ID from a returned turn or `read` (on Grok, wait until `turn_id` is no longer `line-<n>`). Mutually exclusive with `receipt`.
     turn: Option<String>,
-    /// `receipt_id` from `new` or `send`. Mutually exclusive with `turn`.
+    /// `receipt_id` from `new`, `fork` or `send`. Mutually exclusive with `turn`.
     receipt: Option<String>,
 }
 
@@ -221,7 +245,7 @@ fn turn_ref(turn: Option<String>, receipt: Option<String>) -> Result<TurnRef, Ca
         (None, Some(r)) => Ok(TurnRef::Receipt(r)),
         _ => Err(tool_error(&Error::new(
             ErrorCode::Precondition,
-            "pass exactly one of receipt (the receipt_id from new or send) or turn (a turn_id from a returned turn or read)",
+            "pass exactly one of receipt (the receipt_id from new, fork or send) or turn (a turn_id from a returned turn or read)",
         ))),
     }
 }
@@ -373,7 +397,7 @@ impl Server {
         title = "List models",
         output_schema = schema_for_type::<Models>(),
         annotations(read_only_hint = true, open_world_hint = false),
-        description = "List model IDs and supported effort values for new and send, sorted by model ID. OpenCode and pi use provider/model IDs (use query to narrow large provider lists); Devin lists models with empty efforts. Pass next_cursor as cursor with the same query for the next page."
+        description = "List model IDs and supported effort values for new, fork and send, sorted by model ID. OpenCode and pi use provider/model IDs (use query to narrow large provider lists); Devin lists models with empty efforts. Pass next_cursor as cursor with the same query for the next page."
     )]
     async fn models(&self, Parameters(p): Parameters<ModelsParams>) -> CallToolResult {
         let args = ModelsArgs {
@@ -426,9 +450,7 @@ impl Server {
         };
         let (wait, kept) = wait_for(p.wait, p.timeout_s);
         let from = self.sender(&meta);
-        let args = NewArgs {
-            agent: p.agent,
-            cwd,
+        let first = FirstArgs {
             prompt: p.prompt,
             name: p.name,
             settings: Settings {
@@ -439,7 +461,44 @@ impl Server {
             wait,
             from: from.clone(),
         };
+        let args = NewArgs {
+            agent: p.agent,
+            cwd,
+            first,
+        };
         self.mutate(kept, from, async move |store| ops::new(store, args).await)
+            .await
+    }
+
+    #[tool(
+        title = "Fork session",
+        output_schema = schema_for_type::<Outcome>(),
+        annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false),
+        description = "Start a new session from a copy of another session's history and send its first message, to branch off a side task or try another approach with the context that session already has. The source is not changed and goes on independently; the new session runs in the same directory, on the same files, unattended like one new starts. Returns the new session's handle and receipt, plus turn (with the reply in turn.final_text) and approvals when wait=true. antigravity and devin have no fork: E_UNSUPPORTED."
+    )]
+    async fn fork(
+        &self,
+        meta: RequestMetaObject,
+        Parameters(p): Parameters<ForkParams>,
+    ) -> CallToolResult {
+        let (wait, kept) = wait_for(p.wait, p.timeout_s);
+        let from = self.sender(&meta);
+        let first = FirstArgs {
+            prompt: p.prompt,
+            name: p.name,
+            settings: Settings {
+                model: p.model,
+                effort: p.effort,
+                full_access: p.full_access.unwrap_or(false),
+            },
+            wait,
+            from: from.clone(),
+        };
+        let args = ForkArgs {
+            handle: p.handle,
+            first,
+        };
+        self.mutate(kept, from, async move |store| ops::fork(store, args).await)
             .await
     }
 
@@ -516,7 +575,7 @@ impl Server {
         title = "Stop turn",
         output_schema = schema_for_type::<Outcome>(),
         annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false),
-        description = "Interrupt a running turn that a message from new or send started. Once stop succeeds, the session keeps its history and file edits and accepts a follow-up send at once (on Claude, only after background work the turn started has exited; E_LOCKED until then). Pass handle and exactly one of receipt or turn. Returns the ended turn like wait (interrupted, or its earlier outcome if already finished). Refused with E_PRECONDITION for active turns started in the user's client (even if steered into) and for messages still queued. After E_TIMEOUT (30s), call wait with the same selector."
+        description = "Interrupt a running turn that a message from new, fork or send started. Once stop succeeds, the session keeps its history and file edits and accepts a follow-up send at once (on Claude, only after background work the turn started has exited; E_LOCKED until then). Pass handle and exactly one of receipt or turn. Returns the ended turn like wait (interrupted, or its earlier outcome if already finished). Refused with E_PRECONDITION for active turns started in the user's client (even if steered into) and for messages still queued. After E_TIMEOUT (30s), call wait with the same selector."
     )]
     async fn stop(&self, Parameters(p): Parameters<StopParams>) -> CallToolResult {
         let target = match turn_ref(p.turn, p.receipt) {

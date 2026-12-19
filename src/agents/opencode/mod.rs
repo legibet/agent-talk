@@ -19,8 +19,8 @@ use crate::agents::lifecycle::{
     submit_failed, wait_receipt,
 };
 use crate::agents::{
-    Agent, AgentStatus, Check, ListFilter, Operation, Outgoing, SendRequest, StartRequest, TurnRef,
-    Wait,
+    Agent, AgentStatus, Base, Check, ListFilter, Operation, Outgoing, SendRequest, StartRequest,
+    TurnRef, Wait,
 };
 use crate::model::{
     self, Approval, ApprovalOutcome, Error, ErrorCode, History, Loaded, Model, Observations,
@@ -449,10 +449,12 @@ impl Agent for OpenCode<'_> {
             agent: "opencode",
             version,
             shared: Some(shared),
-            operations: ["ls", "new", "send", "read", "wait", "stop", "steer", "name"]
-                .into_iter()
-                .map(|name| Operation::new(name, &service))
-                .collect(),
+            operations: [
+                "ls", "new", "send", "read", "wait", "stop", "steer", "name", "fork",
+            ]
+            .into_iter()
+            .map(|name| Operation::new(name, &service))
+            .collect(),
         }
     }
 
@@ -503,41 +505,80 @@ impl Agent for OpenCode<'_> {
     async fn start(&self, req: &StartRequest<'_>, wait: Wait) -> Result<Outcome> {
         let deadline = wait.deadline();
         let svc = self.connect().await?;
-        // The service answers a location's first requests before its plugins applied the
-        // configuration (docs/agents/opencode.md#interface).
-        svc.load_location(Some(req.cwd)).await?;
-        let mut body = json!({"location": {"directory": req.cwd}});
         let mut model = req
             .settings
             .model
             .as_deref()
             .map(ModelRef::parse)
             .transpose()?;
+        // A fork is in its source's location and has its source's model. Both are read
+        // before the fork is made, so that the only calls left to fail after it are the ones
+        // that give it its own rules (docs/agents/opencode.md#sessions-and-history).
+        let (cwd, source, source_model) = match req.base {
+            Base::Dir(cwd) => (cwd.to_string(), None, None),
+            Base::Fork(id) => {
+                let s = svc.session(id).await?;
+                (location(&s, id)?, Some(id), s.model)
+            }
+        };
+        // The service answers a location's first requests before its plugins applied the
+        // configuration (docs/agents/opencode.md#interface).
+        svc.load_location(Some(&cwd)).await?;
         if let Some(e) = &req.settings.effort {
-            // The effort is the model's variant, so it needs a model: the user's default.
-            let m = match model {
+            // The effort is the model's variant, so it needs a model: the source's for a
+            // fork, else the user's default.
+            let m = match model.or(source_model) {
                 Some(m) => m,
-                None => default_model(&svc, req.cwd).await?,
+                None => default_model(&svc, &cwd).await?,
             };
             model = Some(ModelRef {
                 variant: Some(e.clone()),
                 ..m
             });
         }
-        if let Some(m) = model {
-            body["model"] = json!(m);
-        }
-        if let Some(n) = req.name {
-            body["title"] = json!(n);
-        }
         // Session rules, so that the service itself never waits for an answer here
         // (docs/agents/opencode.md#approvals).
-        let rules = svc.default_agent_rules(req.cwd).await?;
-        body["permissions"] = session_rules(&rules, req.settings.full_access);
-        let session_id = svc.create_session(&body).await?;
+        let rules = svc.default_agent_rules(&cwd).await?;
+        let mut session = json!({"permissions": session_rules(&rules, req.settings.full_access)});
+        if let Some(n) = req.name {
+            session["title"] = json!(n);
+        }
+        let session_id = match source {
+            None => {
+                session["location"] = json!({"directory": cwd});
+                if let Some(m) = model {
+                    session["model"] = json!(m);
+                }
+                svc.create_session(&session).await?
+            }
+            Some(source) => {
+                let fork = svc.fork_session(source).await?;
+                // The fork has its source's rules until the first call is taken. It runs
+                // nothing before its first prompt, and agent-talk deletes nothing, so a
+                // refusal names the copy left behind.
+                let own = async {
+                    svc.update_session(&fork, &session).await?;
+                    match &model {
+                        Some(m) => svc.set_model(&fork, m).await,
+                        None => Ok(()),
+                    }
+                };
+                own.await.map_err(|mut e| {
+                    e.message = format!(
+                        "{}; the fork {fork} got no message, is not used and may have its source's permission rules",
+                        e.message
+                    );
+                    e
+                })?;
+                fork
+            }
+        };
         self.store
-            .insert_owned(&handle(&session_id), req.cwd, req.settings)?;
-        self.submit(&svc, &session_id, &req.message, false, deadline)
+            .insert_owned(&handle(&session_id), &cwd, req.settings)?;
+        // A fork's inbox holds the service's notice that the session is a copy, which a
+        // steered prompt joins; queued behind it, the model would answer the notice first
+        // (docs/agents/opencode.md#sessions-and-history).
+        self.submit(&svc, &session_id, &req.message, source.is_some(), deadline)
             .await
     }
 
@@ -587,7 +628,8 @@ impl Agent for OpenCode<'_> {
             let cwd = location(&svc.session(session_id).await?, session_id)?;
             svc.load_location(Some(&cwd)).await?;
             let rules = svc.default_agent_rules(&cwd).await?;
-            svc.set_permissions(session_id, &session_rules(&rules, true))
+            let rules = session_rules(&rules, true);
+            svc.update_session(session_id, &json!({"permissions": rules}))
                 .await?;
             self.store.update_settings(&h, |s| s.full_access = true)?;
         }

@@ -9,8 +9,8 @@ use agents::{Settings, TurnRef, Wait};
 use clap::{Args, Parser, Subcommand};
 use model::{Approval, Caller, CallerKind, Outcome, Receipt, Role, Turn};
 use ops::{
-    DEFAULT_TIMEOUT, LsArgs, Models, ModelsArgs, NewArgs, Read, ReadArgs, SendArgs, Sessions,
-    Status, StopArgs, WaitArgs, env_var, pinned_caller,
+    DEFAULT_TIMEOUT, FirstArgs, ForkArgs, LsArgs, Models, ModelsArgs, NewArgs, Read, ReadArgs,
+    SendArgs, Sessions, Status, StopArgs, WaitArgs, env_var, pinned_caller,
 };
 use serde::Serialize;
 use serde_json::json;
@@ -44,14 +44,15 @@ struct SenderOpts {
     from: Option<String>,
 }
 
-/// Initial model, effort and permissions for `new`.
+/// Initial model, effort and permissions for `new` and `fork`.
 #[derive(Args)]
 struct NewSettingsOpts {
-    /// Model ID as listed by models; default: the agent's setting.
+    /// Model ID as listed by models; default: the agent's setting (for a fork, the source's
+    /// model on every agent but codex).
     #[arg(long)]
     model: Option<String>,
     /// Reasoning effort for the model (listed by models where available); default: the
-    /// agent's setting.
+    /// agent's setting (for a fork, the source's effort on opencode, grok and pi).
     #[arg(long)]
     effort: Option<String>,
     /// Allow file edits, commands and network access without approval prompts; default:
@@ -125,7 +126,7 @@ struct TurnOpts {
     /// Turn ID, from a command's output or read --json.
     #[arg(long)]
     turn: Option<String>,
-    /// Receipt ID from new or send.
+    /// Receipt ID from new, fork or send.
     #[arg(long)]
     receipt: Option<String>,
 }
@@ -195,6 +196,23 @@ enum Cmd {
         #[command(flatten)]
         sender: SenderOpts,
     },
+    /// Start a session from a copy of another session's history, in the same directory, with a
+    /// first message; the source is left as it is (codex, claude, opencode, grok, pi).
+    Fork {
+        /// Handle (<agent>:<id>) of the session to copy.
+        handle: String,
+        /// The first message of the new session.
+        prompt: String,
+        /// Title shown by ls; default: the agent's title for a fork.
+        #[arg(long)]
+        name: Option<String>,
+        #[command(flatten)]
+        settings: NewSettingsOpts,
+        #[command(flatten)]
+        wait: WaitOpts,
+        #[command(flatten)]
+        sender: SenderOpts,
+    },
     /// Send a message to a session; prints a receipt, or with --wait the finished turn.
     Send {
         /// Session handle (<agent>:<id>) from ls or new.
@@ -247,9 +265,9 @@ enum Cmd {
         #[command(flatten)]
         turn: TurnOpts,
     },
-    /// Serve models, ls, new, send, read, wait and stop as MCP tools on stdio.
+    /// Serve models, ls, new, fork, send, read, wait and stop as MCP tools on stdio.
     Mcp {
-        /// Attribute every new and send to this handle; default: AGENT_TALK_CALLER or the
+        /// Attribute every new, fork and send to this handle; default: AGENT_TALK_CALLER or the
         /// calling session, if detected.
         #[arg(long)]
         caller: Option<String>,
@@ -370,16 +388,33 @@ async fn run(store: &Store, cmd: Cmd, json: bool) -> model::Result<()> {
             wait,
             sender,
         } => {
-            let args = NewArgs {
-                agent,
-                cwd,
+            let first = FirstArgs {
                 prompt,
                 name,
                 settings: settings.settings(),
                 wait: wait.wait(),
                 from: cli_caller(sender.from)?,
             };
+            let args = NewArgs { agent, cwd, first };
             print(json, &ops::new(store, args).await?, print_outcome)
+        }
+        Cmd::Fork {
+            handle,
+            prompt,
+            name,
+            settings,
+            wait,
+            sender,
+        } => {
+            let first = FirstArgs {
+                prompt,
+                name,
+                settings: settings.settings(),
+                wait: wait.wait(),
+                from: cli_caller(sender.from)?,
+            };
+            let args = ForkArgs { handle, first };
+            print(json, &ops::fork(store, args).await?, print_outcome)
         }
         Cmd::Send {
             handle,

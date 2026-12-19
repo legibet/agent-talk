@@ -8,15 +8,21 @@ use serde_json::Value;
 use std::path::Path;
 
 /// `pi --mode json` arguments for one turn; `session` is `--session-id <id>` for a new
-/// session or `--session <path>` to resume one. `model` and `effort` are passed only when
-/// given: a resumed session restores both from its file (docs/agents/pi.md#settings).
+/// session, `--session <path>` to resume one, or `--fork <path> --session-id <id>` for a copy
+/// of one. `model` and `effort` are passed only when given: a resumed session restores both
+/// from its file, and a fork copies them (docs/agents/pi.md#settings).
 pub fn args(
-    [flag, session]: [&str; 2],
+    session: &[&str],
     model: Option<&str>,
     effort: Option<&str>,
     name: Option<&str>,
 ) -> Vec<String> {
-    let mut args: Vec<String> = ["--mode", "json", flag, session].map(String::from).to_vec();
+    let mut args: Vec<String> = ["--mode", "json"]
+        .iter()
+        .chain(session)
+        .copied()
+        .map(String::from)
+        .collect();
     if let Some(m) = model {
         args.extend(["--model".into(), m.into()]);
     }
@@ -171,12 +177,12 @@ mod tests {
     #[test]
     fn args_pass_only_what_is_given() {
         assert_eq!(
-            args(["--session", "/s.jsonl"], None, None, None),
+            args(&["--session", "/s.jsonl"], None, None, None),
             ["--mode", "json", "--session", "/s.jsonl"]
         );
         assert_eq!(
             args(
-                ["--session-id", "id"],
+                &["--session-id", "id"],
                 Some("deepseek/deepseek-flash"),
                 Some("low"),
                 Some("n")

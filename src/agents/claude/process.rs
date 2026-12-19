@@ -10,8 +10,9 @@ use tokio::process::Command;
 
 /// What one `claude -p` turn runs with.
 pub struct TurnArgs<'a> {
-    /// `--session-id <id>` (a new session) or `--resume <id>`.
-    pub session: [&'a str; 2],
+    /// `--session-id <id>` (a new session), `--resume <id>`, or `--resume <source>
+    /// --fork-session --session-id <id>` (a fork).
+    pub session: &'a [&'a str],
     /// `--name`, on a new session.
     pub name: Option<&'a str>,
     pub model: Option<&'a str>,
