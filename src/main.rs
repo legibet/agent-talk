@@ -44,15 +44,14 @@ struct SenderOpts {
     from: Option<String>,
 }
 
-/// Initial model, effort and permissions for `new` and `fork`.
+/// Initial model, effort and permissions for `new`.
 #[derive(Args)]
 struct NewSettingsOpts {
-    /// Model ID as listed by models; default: the agent's setting (for a fork, the source's
-    /// model on every agent but codex).
+    /// Model ID as listed by models; default: the agent's setting.
     #[arg(long)]
     model: Option<String>,
     /// Reasoning effort for the model (listed by models where available); default: the
-    /// agent's setting (for a fork, the source's effort on opencode, grok and pi).
+    /// agent's setting.
     #[arg(long)]
     effort: Option<String>,
     /// Allow file edits, commands and network access without approval prompts; default:
@@ -62,6 +61,34 @@ struct NewSettingsOpts {
 }
 
 impl NewSettingsOpts {
+    fn settings(self) -> Settings {
+        Settings {
+            model: self.model,
+            effort: self.effort,
+            full_access: self.full_access,
+        }
+    }
+}
+
+/// Initial model, effort and permissions for `fork`.
+#[derive(Args)]
+struct ForkSettingsOpts {
+    /// Model ID as listed by models; default: the source's model (the agent's setting on
+    /// codex).
+    #[arg(long)]
+    model: Option<String>,
+    /// Reasoning effort for the model (listed by models where available); default: the
+    /// source's effort on grok, pi, and opencode without --model, otherwise the agent's
+    /// setting.
+    #[arg(long)]
+    effort: Option<String>,
+    /// Allow file edits, commands and network access without approval prompts; default:
+    /// the agent's non-interactive permissions (not inherited from the source).
+    #[arg(long)]
+    full_access: bool,
+}
+
+impl ForkSettingsOpts {
     fn settings(self) -> Settings {
         Settings {
             model: self.model,
@@ -196,8 +223,8 @@ enum Cmd {
         #[command(flatten)]
         sender: SenderOpts,
     },
-    /// Start a session from a copy of another session's history, in the same directory, with a
-    /// first message; the source is left as it is (codex, claude, opencode, grok, pi).
+    /// Start a session from a copy of another session's history in the same directory and
+    /// send a first message, leaving the source unchanged (codex, claude, opencode, grok, pi).
     Fork {
         /// Handle (<agent>:<id>) of the session to copy.
         handle: String,
@@ -207,7 +234,7 @@ enum Cmd {
         #[arg(long)]
         name: Option<String>,
         #[command(flatten)]
-        settings: NewSettingsOpts,
+        settings: ForkSettingsOpts,
         #[command(flatten)]
         wait: WaitOpts,
         #[command(flatten)]
@@ -215,12 +242,13 @@ enum Cmd {
     },
     /// Send a message to a session; prints a receipt, or with --wait the finished turn.
     Send {
-        /// Session handle (<agent>:<id>) from ls or new.
+        /// Session handle (<agent>:<id>) from ls, new or fork.
         handle: String,
         /// The message.
         text: String,
-        /// Deliver at the next step (codex, opencode, grok session in a live leader).
-        /// Starts a new turn when idle or when OpenCode has already finished its reply.
+        /// Deliver into the running turn at its next step instead of queuing after the
+        /// current reply (codex, opencode, grok session in a live leader). Starts a new turn
+        /// when idle, or on opencode when the current reply has already finished.
         #[arg(long)]
         steer: bool,
         #[command(flatten)]

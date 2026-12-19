@@ -410,7 +410,7 @@ pub struct Page<T> {
     pub next_cursor: Option<String>,
 }
 
-/// A model an agent offers for `new` and `send`.
+/// A model an agent offers for `new`, `fork` and `send`.
 #[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
 pub struct Model {
     /// Model ID accepted by `model` (for example `provider/model` on OpenCode and pi).
@@ -420,14 +420,14 @@ pub struct Model {
     pub efforts: Vec<String>,
 }
 
-/// Result of `new`, `send`, `wait` and `stop`.
+/// Result of `new`, `fork`, `send`, `wait` and `stop`.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct Outcome {
     pub handle: String,
     pub receipt: Option<Receipt>,
     pub turn: Option<Turn>,
     pub approvals: Vec<Approval>,
-    /// `new` / `send`: the sender recorded for the intent.
+    /// `new`, `fork` and `send`: the sender recorded for the intent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub from: Option<Caller>,
 }

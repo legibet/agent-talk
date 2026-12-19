@@ -52,12 +52,12 @@ While a turn is running in the session:
 
 - Plain `send` queues the message after the current reply on Codex, OpenCode and Grok sessions
   held by a live leader; other agents refuse `send` while a turn runs.
-- `send --steer` adds information to the running turn, where the agent reads it at its next step,
-  and `--wait` returns when that turn ends (Codex, OpenCode, Grok session in a live leader). Use it
-  for progress, a blocker or an answer the running work needs: a queued message is read only when
-  the current reply ends, which can be the end of a long task. On an idle session, `--steer` starts
-  a turn like a plain send. On OpenCode, a steer can arrive after the reply and start its
-  own turn. Wait on its receipt too if you need the result.
+- `send --steer` delivers into the running turn at its next step, and `--wait` returns when that
+  turn ends (Codex, OpenCode, Grok session in a live leader). Use it for progress, a blocker or an
+  answer the running work needs, since a queued message is not read until the current reply ends,
+  which can be the end of a long task. When the session is idle, or the running turn or OpenCode
+  reply finishes before delivery, `--steer` starts a new turn instead; if sent without `--wait`,
+  wait on the steer's receipt too when you need its result.
 - `stop` interrupts work that should not continue, keeping history and file edits so a corrected
   `send` can follow (see [Stop a turn](#stop-a-turn)).
 
@@ -85,42 +85,44 @@ Some active clients cannot be detected, so `send` to a session they hold is not 
 agent-talk fork <handle> "<prompt>" --wait
 ```
 
-`fork` starts a new session from a copy of `<handle>`'s history and sends it `<prompt>`. Use it
-when a task needs the context a session has already built (a second approach to the same problem,
-a side question, several follow-ups in parallel) and that session's own conversation should stay
-as it is. The source is only read, so it can be the user's session or one that is running. A turn
-still running there is copied only as far as it got and does not go on in the fork: wait for it
-first when the fork needs its result.
+`fork` starts a new session from a copy of `<handle>`'s history and sends `<prompt>` (`codex`,
+`claude`, `opencode`, `grok` and `pi`; `E_UNSUPPORTED` on `antigravity` and `devin`). Use it when
+a side question, an alternative approach or parallel follow-ups need context the session has
+already built without adding turns to the source session.
 
-The fork is a session agent-talk started, in the source's directory and on the same files, with
-its own handle for `send`, `wait` and `stop`. It takes `--model`, `--effort`, `--full-access` and
-`--name` like `new`; the source's full access is not handed on. Without `--model` it keeps the
-source's model, except on Codex, where it runs on Codex's default. What the sections below say of
-`new` (waiting, timeouts, checking an unknown outcome) holds for `fork` too.
+The source session is only read, so it can belong to the user or have a turn running. An
+unfinished turn in the source is copied only up to what was already saved and does not continue in
+the fork; wait for it to finish first if the fork needs its result.
 
-Antigravity and Devin cannot fork (`E_UNSUPPORTED`).
+The fork is an unattended session started by agent-talk in the source's working directory, on the
+same files (only the history is copied), with its own handle for `send`, `wait` and `stop`. It does
+not inherit `--full-access` from the source, nor model and effort on Codex (`agent-talk fork --help`
+lists per-agent defaults).
 
 ## Wait for the result
 
-`new --wait` and `send --wait` wait for the turn to end and print its status and reply. Turns can
-take minutes, long tasks an hour: set `--timeout <seconds>` (default 600) to cover the turn, and run
-the command as a background job or under a shell execution timeout longer than that.
+`new`, `fork` and `send` with `--wait` wait for the turn to end and print its status and reply.
+Turns can take minutes, long tasks an hour: set `--timeout <seconds>` (default 600) to cover the
+turn, and run the command as a background job or under a shell execution timeout longer than that.
 
-For parallel work, run `new` and `send` without `--wait` to get a handle and receipt once the
-message is accepted, then retrieve each result:
+For parallel work, run `new`, `fork` or `send` without `--wait` to get a handle and receipt once
+the message is accepted, then retrieve each result:
 
 ```sh
 agent-talk wait <handle> --receipt <receipt-id>
 ```
 
-When starting or queueing a turn on Grok or Devin, `new` and `send` run until the turn ends even
-without `--wait`, and include the reply only with `--wait`. For parallel CLI work with them, run
-each command as a separate background job with `--wait`.
+When starting or queueing a turn on Grok or Devin, `new`, `fork` and `send` run until the turn
+ends even without `--wait`, and include the reply only with `--wait`. For parallel CLI work with
+them, run each command as a separate background job with `--wait`.
 
 Nothing notifies you when a turn ends. Before ending your own turn, have a `wait` running or
-returned for every receipt whose result you still need. A turn that starts background work
-(OpenCode background subagents, Claude background tasks) ends with its own reply; the results come
-later as a separate turn, which `read` shows and `wait --turn` then returns.
+returned for every receipt whose result you still need. A turn that leaves background work running
+(OpenCode background subagents or shells, Claude background commands) ends at its own reply without
+waiting for that work. Once the background work finishes, its result starts a separate turn shown by
+`read` (while that reply is still running, `read --all --json` shows the runtime entry's `turn_id`
+for `wait --turn`); on Claude, the session stays `E_LOCKED` for `send` until the background work
+exits.
 
 Exit code 0 can still accompany a failed turn. The turn status reports `completed`, `failed`,
 `interrupted` or `unknown`; a reply from an unfinished or failed turn may be partial. Each `approval
@@ -130,12 +132,13 @@ When such an action stopped the agent, the turn can report `completed` with no r
 Exit code 3 means a timeout or an interrupt (Ctrl-C, or SIGTERM when a background job is stopped)
 left the outcome unknown; exit code 4 reports a transport failure, which can occur before or after
 delivery. Resending may duplicate the message, so check the outcome first: pass the error's receipt
-to `wait --receipt` when present, or use `ls --json` (`owned: true` marks sessions `new` created)
-and `read` when no receipt was printed. When `new` or `send` times out or is interrupted, Grok
-outside a leader and Devin cancel the turn, whereas other agents leave it running; `wait` reports
-how it ended in both cases. An accepted Grok `--steer` receipt left before its joined turn was seen
-cannot be waited on; use `read` instead. A sandbox that blocks local sockets, localhost HTTP or
-`~/.agent-talk` can fail with `E_TRANSPORT` or `E_NO_DAEMON` even when the service is running.
+to `wait --receipt` when present, or use `ls --json` (`owned: true` marks sessions `new` or `fork`
+created) and `read` when no receipt was printed. When `new`, `fork` or `send` times out or is
+interrupted, Grok outside a leader and Devin cancel the turn, whereas other agents leave it running;
+`wait` reports how it ended in both cases. An accepted Grok `--steer` receipt left before its joined
+turn was seen cannot be waited on; use `read` instead. A sandbox that blocks local sockets,
+localhost HTTP or `~/.agent-talk` can fail with `E_TRANSPORT` or `E_NO_DAEMON` even when the service
+is running.
 
 ## Stop a turn
 
@@ -145,21 +148,22 @@ agent-talk stop <handle> --receipt <receipt-id>
 
 `stop` interrupts a running turn that an agent-talk message started and prints it as `wait` does,
 normally `interrupted`, or as it ended if it had already finished. Once `stop` succeeds, the
-interrupted turn no longer holds the session, and a corrected `send` can follow at once (on Claude,
-only after background work the turn started has exited; `E_LOCKED` until then); the session keeps
-its history and file edits. `stop` is refused with `E_PRECONDITION` for active turns started
-in the user's client (even when steered into) and for messages still queued behind another turn. On
-Codex, `stop` can take a few seconds to verify who started a new turn. Background terminals keep
-running. On OpenCode the interrupt applies to the whole session: a new turn starting during
-the check can take the interrupt. If `stop` has not finished within 30 seconds, it exits with
-code 3; follow up with `wait` using the same `--receipt` or `--turn`.
+session keeps its history and file edits, and a corrected `send` can follow at once (unless an
+already-ended Claude turn still has background work holding `E_LOCKED`). `stop` is refused with
+`E_PRECONDITION` for active turns started in the user's client (even when steered into) and for
+messages still queued behind another turn. On Codex, `stop` can wait a few seconds for a newly
+started turn's prompt to appear in history, and background terminals started by the turn keep
+running. On OpenCode, the interrupt targets the session rather than a turn ID, so if the named turn
+finishes while `stop` runs, a turn starting right behind it can be interrupted instead. If `stop`
+has not finished within 30 seconds, it exits with code 3; follow up with `wait` using the same
+`--receipt` or `--turn`.
 
 A `--wait` command that is still running has not printed a receipt yet, and ending the command
 leaves its turn running on most agents. Name the turn by its ID instead: `agent-talk read <handle> --json`
 lists the newest messages, and your prompt carries the `turn_id` once its turn has started
 (`agent-talk stop <handle> --turn <turn-id>`). Queued messages are not listed yet, and on Grok wait
-until `turn_id` is no longer `line-<n>`. While `new --wait` is still running, `ls` marks its session
-with `origin=agent-talk` (`owned: true` in `ls --json`).
+until `turn_id` is no longer `line-<n>`. While `new --wait` or `fork --wait` is still running, `ls`
+marks its session with `origin=agent-talk` (`owned: true` in `ls --json`).
 
 ## Read session history
 
@@ -170,17 +174,18 @@ agent-talk read <handle>
 `read` prints the newest prompts and final replies, oldest first. Pass `--all` to include
 commentary, tool calls and runtime messages when inspecting what a session did or why a turn failed
 or ended without a reply, and `--json` when you need message metadata such as `turn_id` and `from`.
-Use a small `--limit` for long replies or tool logs. On OpenCode, `--all` shows the start and end
-of long background shell and Code Mode output. Add `--raw` for the full records.
+Use a small `--limit` for long replies or tool logs. On OpenCode, `--all` shortens long background
+shell and Code Mode output to its start and end; add `--raw` when you need the full records.
 
 ## JSON output
 
 - `ls`: `{sessions, next_cursors, errors}`. A session has `handle`, `cwd`, `name`, `preview`,
   `state`, `owned` and `observations` (`history`, `loaded`, `origin`).
-- `read`: `{handle, messages, next_cursor}`. A message has `turn_id`, `role`, `phase`, `text`,
-  `timestamp`, and `from` where the sender is known.
-- `new`, `fork`, `send`, `wait` and `stop`: `{handle, receipt, turn, approvals}`.
-  `receipt.receipt_id` is the ID `--receipt` takes. `turn` is null unless the command waited for
-  the turn; then `turn.status` and `turn.final_text` hold the outcome and the reply.
-- A failed command: `{error}` with `code` and `message`, and `error.receipt` (with `handle` and
-  `receipt_id`) when the message was recorded.
+- `read`: `{handle, messages, next_cursor}` (or `raw` instead of `messages` with `--raw`). A
+  message has `turn_id`, `item_id`, `role`, `phase`, `text`, `timestamp`, and `from` where the
+  sender is known.
+- `new`, `fork`, `send`, `wait` and `stop`: `{handle, receipt, turn, approvals}` (plus `from` on
+  `new`, `fork` and `send`). `receipt.receipt_id` is the ID `--receipt` takes. `turn` (`turn_id`,
+  `status`, `final_text`) is present on `wait`, `stop` and `--wait`, and null otherwise.
+- A failed command (`--json` on stdout): `{error}` with `code` and `message`, plus `error.receipt`
+  (`handle`, `receipt_id`), `error.state` and `error.approvals` when present.

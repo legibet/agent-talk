@@ -35,33 +35,36 @@ Tools for sending messages to local agent sessions and reading their replies. Th
 codex (Codex), claude (Claude Code), opencode (OpenCode), grok (Grok CLI), antigravity \
 (Antigravity CLI), pi and devin (Devin CLI). A session is identified by a handle, <agent>:<id>, \
 which new, fork and ls return. agent-talk connects to running shared services (Codex daemon, \
-OpenCode service, Grok leader) without starting them. fork starts a session from a copy of \
-another session's history; what is said of new below holds for it too.
+OpenCode service, Grok leader) without starting them.
 
-A turn can take minutes, and new or send with wait=true holds the call until it ends. For \
+A turn can take minutes, and new, fork or send with wait=true holds the call until it ends. For \
 parallel work across sessions, or when a turn may outlast the client's tool-call time limit, \
-call new or send with wait=false to get the handle and receipt once accepted, then call wait \
-with receipt. Where the client moves a long call to the background, set timeout_s to cover the \
-whole turn and let the call return rather than starting a second wait for the same receipt; \
-where the client cancels long calls, keep timeout_s under its limit. Retry wait with the same receipt \
-after E_TIMEOUT, E_TRANSPORT or a client timeout.
+call new, fork or send with wait=false to get the handle and receipt once accepted, then call \
+wait with receipt. Where the client moves a long call to the background, set timeout_s to cover \
+the whole turn and let the call return rather than starting a second wait for the same receipt; \
+where the client cancels long calls, keep timeout_s under its limit. Retry wait with the same \
+receipt after E_TIMEOUT, E_TRANSPORT or a client timeout.
 
 Nothing notifies you when a turn ends: before ending your own turn, have a wait running or \
-returned for every receipt whose result you still need. A turn that starts background work \
-(opencode background subagents, claude background tasks) ends with its own reply; the results \
-come later as a separate turn, which read shows and wait with its turn_id then returns.
+returned for every receipt whose result you still need. A turn that leaves background work \
+running (opencode background subagents or shells, claude background commands) ends at its own \
+reply without waiting for that work. Once the background work finishes, its result starts a \
+separate turn shown by read (while that reply is still running, read with all=true shows the \
+runtime entry's turn_id for wait); on claude, the session stays E_LOCKED for send until the \
+background work exits.
 
 While a turn is running, plain send queues after the current reply on codex, opencode and grok \
-(when held by a live leader), and steer=true delivers into the running turn at its next step \
-(or starts a turn when idle); other agents refuse send while a turn runs. An opencode steer \
-can arrive after the reply and start a separate turn. Wait on its receipt too. A queued message is \
-read only when the current reply ends, which can be the end of a long task, so steer progress, a \
-blocker or an answer the running work needs. To end work that should not continue, call stop, \
-then send the corrected request to the same session, which keeps its history and file edits. \
-Cancelling a new or send call on the client side does not stop its turn, and a pending wait=true \
-call has not returned a receipt yet: locate the session with ls if needed, call read for your \
-prompt's turn_id once its turn has started (queued messages are not listed yet), and pass turn \
-to stop.
+(when held by a live leader), and steer=true delivers into the running turn at its next step; \
+other agents refuse send while a turn runs. Use steer=true for progress, a blocker or an answer \
+the running work needs, since a queued message is not read until the current reply ends, which \
+can be the end of a long task. When the session is idle, or the running turn or opencode reply \
+finishes before delivery, steer=true starts a new turn instead; if sent with wait=false, wait on \
+the steer's receipt too when you need its result. To end work that should not continue, call \
+stop, then send the corrected request to the same session, which keeps its history and file \
+edits. Cancelling a new, fork or send call on the client side does not stop its turn, and a \
+pending wait=true call has not returned a receipt yet: locate the session with ls if needed, \
+call read for your prompt's turn_id once its turn has started (queued messages are not listed \
+yet), and pass turn to stop.
 
 send also continues sessions created outside agent-talk. A session open in another client accepts \
 messages when shared (a Codex TUI on the daemon, any OpenCode client, or a Grok TUI on the \
@@ -73,9 +76,9 @@ hold no lock cannot be detected, so send is not refused: an open pi TUI branches
 message, an Antigravity TUI that switched away with /new overwrites added messages on /resume, \
 and agy acp, grok -p and direct grok agent also hold no lock.
 
-If new or send times out or loses its connection, the message may already have been delivered, \
-and resending can duplicate it: check with wait (using the error's receipt_id when present) or \
-ls and read first. A non-error call can still return a failed or interrupted turn in \
+If new, fork or send times out or loses its connection, the message may already have been \
+delivered, and resending can duplicate it: check with wait (using the error's receipt_id when \
+present) or ls and read first. A non-error call can still return a failed or interrupted turn in \
 turn.status, or a completed turn with final_text null when a denied or declined action in \
 approvals stopped the agent.";
 
@@ -147,17 +150,17 @@ struct NewParams {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct ForkParams {
-    /// Handle (`<agent>:<id>`) of the session to copy, on `codex`, `claude`, `opencode`, `grok` or `pi`. It is only read, so it may be the user's session or one with a turn running; a running turn is copied as far as it was saved and does not go on in the fork.
+    /// Handle (`<agent>:<id>`) of the session to copy. Only read, so it may belong to the user or have a turn running; an unfinished turn is copied up to what was already saved and does not continue in the fork.
     handle: String,
-    /// The first message of the new session, which knows the copied history and nothing else.
+    /// The first message. The fork knows only the source session's copied history, so include whatever else the task needs.
     prompt: String,
-    /// Model ID from `models` (defaults to the source's model; on `codex` to the agent's setting).
+    /// Model ID from `models` (defaults to the source's model, or the agent's setting on `codex`).
     model: Option<String>,
-    /// Session title shown by `ls` (defaults to the title the agent gives a fork, usually the source's).
+    /// Session title shown by `ls` (defaults to the agent's title for a fork).
     name: Option<String>,
-    /// Effort value for the model, from `models` where listed (defaults to the source's effort on `opencode`, `grok` and `pi`, to the agent's setting on `codex` and `claude`).
+    /// Effort value for the model, from `models` where listed (defaults to the source's effort on `grok`, `pi`, and `opencode` without `model`; otherwise the agent's setting).
     effort: Option<String>,
-    /// Allow file edits, commands and network access without approval prompts, as on `new`. Defaults to false: the source's full access is not handed on.
+    /// Allow file edits, commands and network access without approval prompts (user deny rules on OpenCode and ask rules on Grok still apply). Defaults to false (not inherited from the source); unattended approval requests are denied or declined.
     full_access: Option<bool>,
     /// Wait for the first turn to end and include `turn` in the result (default false; otherwise pass `receipt.receipt_id` to `wait`).
     wait: Option<bool>,
@@ -183,11 +186,11 @@ fn wait_for(wait: Option<bool>, timeout_s: Option<u64>) -> (Wait, oneshot::Recei
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct SendParams {
-    /// Session handle (`<agent>:<id>`) from `ls` or `new`.
+    /// Session handle (`<agent>:<id>`) from `ls`, `new` or `fork`.
     handle: String,
     /// The message.
     text: String,
-    /// Deliver at the next step (`codex`, `opencode`, and `grok` in a live leader). Starts a turn when idle. Defaults to false.
+    /// Deliver into the running turn at its next step instead of queuing after the current reply (`codex`, `opencode`, and `grok` in a live leader). Starts a new turn when idle, or on `opencode` when the current reply has already finished. Defaults to false.
     steer: Option<bool>,
     /// Switch the session to this model ID (from `models`). Sessions started by `agent-talk` only.
     model: Option<String>,
@@ -210,7 +213,7 @@ struct ReadParams {
     limit: Option<usize>,
     /// `next_cursor` of a previous page, for older messages.
     cursor: Option<String>,
-    /// Include intermediate commentary, tool calls and runtime messages (default false: prompts and final replies only).
+    /// Include intermediate commentary, tool calls and runtime messages (default false: prompts and final replies only). On `opencode`, long background shell and Code Mode outputs are shortened to their start and end.
     all: Option<bool>,
 }
 
@@ -474,7 +477,7 @@ impl Server {
         title = "Fork session",
         output_schema = schema_for_type::<Outcome>(),
         annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false),
-        description = "Start a new session from a copy of another session's history and send its first message, to branch off a side task or try another approach with the context that session already has. The source is not changed and goes on independently; the new session runs in the same directory, on the same files, unattended like one new starts. Returns the new session's handle and receipt, plus turn (with the reply in turn.final_text) and approvals when wait=true. antigravity and devin have no fork: E_UNSUPPORTED."
+        description = "Start a new session from a copy of another session's history and send its first message, leaving the source session unchanged (supported on codex, claude, opencode, grok and pi; E_UNSUPPORTED on antigravity and devin). Use it for a side question, an alternative approach or parallel follow-ups that need the source session's context. The fork runs unattended in the source's working directory, on the same files (only the history is copied). Returns the new session's handle and receipt, plus turn (with the reply in turn.final_text) and approvals when wait=true."
     )]
     async fn fork(
         &self,
@@ -506,7 +509,7 @@ impl Server {
         title = "Send message",
         output_schema = schema_for_type::<Outcome>(),
         annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false),
-        description = "Continue an existing session by sending a message. Sessions started by agent-talk keep their prior settings unless model, effort or full_access=true is set (settings changes are refused on user-started sessions and with steer=true). Returns receipt, plus turn (reply in turn.final_text) and approvals when wait=true. On OpenCode, a steer can share the current reply or get a separate one."
+        description = "Continue an existing session by sending a message. Sessions started by agent-talk keep their prior settings unless model, effort or full_access=true is set (settings changes are refused on user-started sessions and with steer=true). Returns receipt, plus turn (reply in turn.final_text) and approvals when wait=true."
     )]
     async fn send(
         &self,
@@ -555,7 +558,7 @@ impl Server {
         title = "Wait for turn",
         output_schema = schema_for_type::<Outcome>(),
         annotations(read_only_hint = true, open_world_hint = false),
-        description = "Retrieve the result of a turn, waiting if it is still queued or running, or returning immediately if it has ended. Pass handle and exactly one of receipt or turn. Returns turn (reply in turn.final_text) and approvals. Unlike timeout_s on new or send, E_TIMEOUT here never cancels a turn; call wait again with the same arguments after E_TIMEOUT or E_TRANSPORT."
+        description = "Retrieve the result of a turn, waiting if it is still queued or running, or returning immediately if it has ended. Pass handle and exactly one of receipt or turn. Returns turn (reply in turn.final_text) and approvals. Unlike timeout_s on new, fork or send, E_TIMEOUT here never cancels a turn; call wait again with the same arguments after E_TIMEOUT or E_TRANSPORT."
     )]
     async fn wait(&self, Parameters(p): Parameters<WaitParams>) -> CallToolResult {
         let target = match turn_ref(p.turn, p.receipt) {
@@ -575,7 +578,7 @@ impl Server {
         title = "Stop turn",
         output_schema = schema_for_type::<Outcome>(),
         annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false),
-        description = "Interrupt a running turn that a message from new, fork or send started. Once stop succeeds, the session keeps its history and file edits and accepts a follow-up send at once (on Claude, only after background work the turn started has exited; E_LOCKED until then). Pass handle and exactly one of receipt or turn. Returns the ended turn like wait (interrupted, or its earlier outcome if already finished). Refused with E_PRECONDITION for active turns started in the user's client (even if steered into) and for messages still queued. After E_TIMEOUT (30s), call wait with the same selector."
+        description = "Interrupt a running turn that a message from new, fork or send started. Once stop succeeds, the session keeps its history and file edits and accepts a follow-up send at once (unless an already-ended Claude turn still has background work holding E_LOCKED). Pass handle and exactly one of receipt or turn. Returns the ended turn like wait (interrupted, or its earlier outcome if already finished). Refused with E_PRECONDITION for active turns started in the user's client (even if steered into) and for messages still queued. On Codex, stop can wait a few seconds for a new turn's prompt to appear in history and leaves background terminals running; on OpenCode, the interrupt targets the session, so a turn starting right as the named turn finishes can be interrupted instead. After E_TIMEOUT (30s), call wait with the same selector."
     )]
     async fn stop(&self, Parameters(p): Parameters<StopParams>) -> CallToolResult {
         let target = match turn_ref(p.turn, p.receipt) {

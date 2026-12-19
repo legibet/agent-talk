@@ -76,8 +76,8 @@ both follow from the source.
 - `--model`, `--effort`, `--full-access` and `--name` are the fork's own, as on `new`. Its access
   is `new`'s too: the agent's configuration, or full access when given; the source's full access
   is not handed on. A model, effort or name not given is what the agent hands a fork: the
-  source's model on every agent but Codex and, with that model, the source's effort on OpenCode,
-  Grok and pi; the source's name (with `(fork #1)` appended on OpenCode).
+  source's model on every agent but Codex; the source's effort on Grok and pi, and on OpenCode
+  when no model is given; the source's name (with `(fork #1)` appended on OpenCode).
 - Codex, Claude, Grok and pi copy turns under their ids, so one turn id can name a turn in the
   source and in the fork; `wait` and `stop` take the handle with it, and a receipt stays with the
   session its message went to. OpenCode gives the copied messages new ids.
