@@ -47,9 +47,12 @@ also checked on services 0.0.0-dev-1499 and 0.0.0-dev-1500.
   from the rows behind it, read back to the newest `user` row or `idle` row (see Sending and
   turn end). A turn lookup searches a bounded number of pages back; an older message reports as
   absent.
-- `read` shows `user` rows as prompts and service-written `synthetic` rows as `other`. The last
+- `read` shows `user` rows as prompts and `synthetic` rows as `other` from `runtime`. The last
   text of an assistant row that finished with `stop` is `final`, its other text `commentary`.
-  A tool call shows its first 120 characters of input; `--raw` keeps the whole row.
+  A tool call shows its first 120 characters of input. A background shell or Code Mode job
+  can return a whole build log in one message, so `read --all` keeps the first and last 1,024
+  characters of long outputs. Subagent replies stay whole. `read --all --raw` keeps every row
+  in the page intact.
 - `ls` lists top-level sessions, archived ones included (`--all` adds sub-sessions); `--cwd`
   matches the directory exactly. `name` and `preview` are both the session's title. The service
   returns a next cursor with the last page as well, so a page shorter than the limit ends the

@@ -81,11 +81,11 @@ delivered.
 `read` returns the newest N messages, oldest first, and `next_cursor` names the page of older
 ones. N counts the messages returned, on every agent. By default a page holds `prompt` and
 `final` messages, the conversation itself; `--all` adds `commentary` and `other`. Tool calls
-appear as `other` messages (`[tool name] status input`), the one place normalization goes past
-text; how calls are grouped into messages differs between agents. `--raw` returns the agent's own
-records of the span instead. A message an agent sent through agent-talk carries its sender in
-`from`; input the agent runtime injected (task notifications, system messages) has
-`from.kind: runtime` where the agent marks it as such.
+appear as `other` messages; how calls are grouped differs between agents. OpenCode background
+shell and Code Mode output longer than 2,048 characters is shortened in the middle.
+`--raw` returns the agent's own records of the span. For messages sent through agent-talk,
+`from` identifies the sending agent. Input the runtime marks as its own (task notifications,
+system messages) has `from.kind: runtime`.
 
 `wait` names one turn (`--turn`) or one receipt (`--receipt`); there is no "latest". It first
 checks what is persisted, history or the run log of an agent-talk child, since the turn may be

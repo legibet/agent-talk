@@ -344,8 +344,30 @@ fn timestamp(ms: Option<i64>) -> Option<String> {
         .map(|t| t.to_string())
 }
 
+/// Background commands can put a whole build log in one row. Keep the job header
+/// and the last lines of output; agent replies remain intact.
+fn synthetic_text(row: &Value, text: &str) -> String {
+    const EDGE: usize = 1024;
+    if matches!(
+        row["metadata"]["source"].as_str(),
+        Some("shell" | "codemode")
+    ) {
+        let mut chars = text.char_indices();
+        if let Some((head, _)) = chars.nth(EDGE)
+            && let Some((tail, _)) = chars.nth_back(EDGE - 1)
+        {
+            return format!(
+                "[synthetic] {}\n… (full output: read --all --raw) …\n{}",
+                &text[..head],
+                &text[tail..]
+            );
+        }
+    }
+    format!("[synthetic] {text}")
+}
+
 /// The messages of history rows, oldest first, each with the index of its row; `turn` is
-/// the turn in force before the first row (`turn_before`). `from` is left to the caller.
+/// the turn in force before the first row (`turn_before`). The caller fills in prompt senders.
 ///
 /// A user message starts a turn. So does a `synthetic` row that opens an execution, after an
 /// `idle` or at the start of history: a background result, which no agent-talk message
@@ -373,7 +395,7 @@ pub fn messages(rows: &[Value], mut turn: Option<String>) -> Vec<(usize, Message
                     role,
                     phase,
                     text,
-                    from: None,
+                    from: (kind == "synthetic").then_some(model::Caller::RUNTIME),
                     timestamp,
                 },
             ));
@@ -382,12 +404,11 @@ pub fn messages(rows: &[Value], mut turn: Option<String>) -> Vec<(usize, Message
         let created = timestamp(row["time"]["created"].as_i64());
         match kind {
             "user" => push(id.into(), Role::User, Phase::Prompt, text.into(), created),
-            // Written by the service itself under its own id: no sender.
             "synthetic" => push(
                 id.into(),
                 Role::User,
                 Phase::Other,
-                format!("[synthetic] {text}"),
+                synthetic_text(row, text),
                 created,
             ),
             "assistant" => {
@@ -826,6 +847,21 @@ mod tests {
         let text = &messages(&[write], None)[0].1.text;
         assert!(text.starts_with("[tool write] completed {\"content\":\"xxx"));
         assert!(text.ends_with('…') && text.chars().count() < 160, "{text}");
+    }
+
+    #[test]
+    fn long_background_output_keeps_both_ends_without_cutting_agent_replies() {
+        let text = format!("job started\n{}\nexit 1", "界".repeat(50_000));
+        let row = |source| json!({"type":"synthetic","metadata":{"source":source},"text":text});
+        let rows = [row("shell"), row("codemode"), row("subagent")];
+        let messages = messages(&rows, None);
+        for (_, m) in &messages[..2] {
+            assert_eq!(m.from, Some(model::Caller::RUNTIME));
+            assert!(m.text.starts_with("[synthetic] job started"));
+            assert!(m.text.ends_with("exit 1"));
+            assert!(m.text.chars().count() < 2200);
+        }
+        assert!(messages[2].1.text.ends_with(&text));
     }
 
     /// A field of an unexpected type reads as absent; it does not hide its row, so the

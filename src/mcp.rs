@@ -182,7 +182,7 @@ struct SendParams {
 struct ReadParams {
     /// Session handle (`<agent>:<id>`).
     handle: String,
-    /// Messages per page (default 20).
+    /// Messages per page (default 20). Use small pages with `all=true` or long replies to fit the client's result limit.
     limit: Option<usize>,
     /// `next_cursor` of a previous page, for older messages.
     cursor: Option<String>,

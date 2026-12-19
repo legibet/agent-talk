@@ -149,6 +149,8 @@ agent-talk read <handle>
 `read` prints the newest prompts and final replies, oldest first. Pass `--all` to include
 commentary, tool calls and runtime messages when inspecting what a session did or why a turn failed
 or ended without a reply, and `--json` when you need message metadata such as `turn_id` and `from`.
+Use a small `--limit` for long replies or tool logs. On OpenCode, `--all` shows the start and end
+of long background shell and Code Mode output. Add `--raw` for the full records.
 
 ## JSON output
 
