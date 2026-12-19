@@ -75,7 +75,10 @@ impl Target {
 enum Lookup {
     Done(model::Turn),
     Running(protocol::Turn),
-    Absent,
+    /// No match yet. A turn with no items cannot be matched by client id.
+    Absent {
+        starting: bool,
+    },
 }
 
 /// Per-command observation state on one connection.
@@ -140,8 +143,7 @@ impl<'a> Codex<'a> {
         let mut params = resume_latest_turn(thread_id);
         let settings = self.store.settings(&handle(thread_id))?;
         if settings.is_some_and(|s| s.full_access) {
-            // A thread that unloaded comes back with the daemon's sandbox; the approval
-            // policy survives (docs/agents/codex.md#settings).
+            // A cold resume can restore the daemon's sandbox (docs/agents/codex.md#settings).
             params["sandbox"] = json!("danger-full-access");
         }
         let mut retries = 0;
@@ -366,14 +368,24 @@ impl<'a> Codex<'a> {
     /// history is resolved to its turn.
     async fn lookup(&self, conn: &Conn, thread_id: &str, target: &mut Target) -> Result<Lookup> {
         let mut pages = conn.pages("thread/turns/list", turns_newest_first(thread_id));
+        let mut starting = None;
         loop {
             let turns = match pages.next::<protocol::Turn>().await {
                 Ok(Some(turns)) => turns,
-                Ok(None) => return Ok(Lookup::Absent),
-                Err(e) if history_not_ready(&e) => return Ok(Lookup::Absent),
+                Ok(None) => {
+                    return Ok(Lookup::Absent {
+                        starting: starting.unwrap_or(true),
+                    });
+                }
+                Err(e) if history_not_ready(&e) => return Ok(Lookup::Absent { starting: true }),
                 Err(e) => return Err(e),
             };
             for turn in turns {
+                // Only the newest turn can still be starting. An empty history can
+                // also be the brief window before the first turn appears.
+                starting.get_or_insert_with(|| {
+                    turn.status == protocol::TurnStatus::InProgress && turn.items.is_empty()
+                });
                 let found = match &*target {
                     Target::Turn(id) => *id == turn.id,
                     Target::Client {
@@ -877,8 +889,8 @@ impl Agent for Codex<'_> {
             self.store.insert_intent(&intent)?;
             receipt = Some(receipt_id.as_str());
             // turn/start joins the running turn or starts one on an idle thread, which is
-            // what --steer asks for (docs/agents/codex.md#sending-and-turn-end). The sandbox
-            // a change sets stays only until the thread unloads, so subscribe passes it again
+            // what --steer asks for (docs/agents/codex.md#sending-and-turn-end). A sandbox
+            // change can be lost at unload, so subscribe passes it again
             // (docs/agents/codex.md#settings).
             let submitted = if req.steer || change {
                 self.start_turn(&conn, thread_id, &intent, req.change)
@@ -958,7 +970,7 @@ impl Agent for Codex<'_> {
             // observed even while its rollout is still empty.
             match self.lookup(&conn, thread_id, &mut target).await? {
                 Lookup::Done(t) => return Ok(Some(t)),
-                Lookup::Absent if matches!(target, Target::Turn(_)) && receipt_id.is_none() => {
+                Lookup::Absent { .. } if receipt_id.is_none() => {
                     return Err(Error::new(
                         ErrorCode::Precondition,
                         "turn not found in this thread",
@@ -977,19 +989,34 @@ impl Agent for Codex<'_> {
     /// `turn/interrupt` names the turn, so the daemon itself leaves any other turn alone
     /// (docs/agents/codex.md#sending-and-turn-end).
     async fn stop(&self, thread_id: &str, target: &TurnRef) -> Result<()> {
-        let (mut target, _) = self.target(&handle(thread_id), target)?;
+        let (mut target, receipt) = self.target(&handle(thread_id), target)?;
         // `stop` is bounded by its caller (docs/behaviour.md#stopping).
         let conn = self.connect(None).await?;
         let res = async {
-            let turn = match self.lookup(&conn, thread_id, &mut target).await? {
-                Lookup::Done(_) => return Ok(()),
-                Lookup::Running(turn) => turn,
-                Lookup::Absent => {
-                    return Err(Error::new(
-                        ErrorCode::Precondition,
-                        "no turn of this thread has taken the message yet (it may be queued); stop ends a running turn",
-                    ));
+            // A queued message has no turn to stop. Once it leaves the queue its
+            // client id may take seconds to appear in history.
+            if let Target::Client { client_id, .. } = &target
+                && queue_id(&conn, thread_id, client_id).await?.is_some()
+            {
+                return Err(Error::new(
+                    ErrorCode::Precondition,
+                    "the message is still queued; stop ends a running turn",
+                ));
+            }
+            let turn = loop {
+                match self.lookup(&conn, thread_id, &mut target).await? {
+                    Lookup::Done(_) => return Ok(()),
+                    Lookup::Running(turn) if receipt.is_some() && turn.items.is_empty() => {}
+                    Lookup::Running(turn) => break turn,
+                    Lookup::Absent { starting: true } if receipt.is_some() => {}
+                    Lookup::Absent { .. } => {
+                        return Err(Error::new(
+                            ErrorCode::Precondition,
+                            "no turn of this thread has taken the message yet; stop ends a running turn",
+                        ));
+                    }
                 }
+                tokio::time::sleep(Duration::from_millis(250)).await;
             };
             // The turn's first user message started it; one that joined later (a steer) does
             // not make the turn agent-talk's.

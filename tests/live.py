@@ -488,9 +488,10 @@ def stop_turn(a: Agent):
         expect(not is_err, "send returns")
         rid = out["receipt"]["receipt_id"]
         receipts.setdefault(a.name, []).append(rid)
-        # Codex and OpenCode refuse a message no turn has taken yet.
+        # OpenCode refuses a message still in the inbox. Codex waits for the user item.
         end = time.monotonic() + 20
         while code(out := cli("stop", h, "--receipt", rid, env=a.env, expect_exit=(0, 2))) == "E_PRECONDITION":
+            expect(a.name != "codex", "stop recognizes an idle send as soon as it leaves the queue")
             expect(time.monotonic() < end, "stop finds the turn within 20 s")
             time.sleep(0.5)
         expect(not err(out), "stop returns the turn")
@@ -677,6 +678,8 @@ def codex_tier():
         expect(code(out) == "E_PRECONDITION", "a settings change on a busy thread: E_PRECONDITION")
         queued = cli("send", h, "reply with the single word apple")["receipt"]
         expect(queued.get("queue_id"), "queued")
+        refused = cli("stop", h, "--receipt", queued["receipt_id"], expect_exit=2)
+        expect(code(refused) == "E_PRECONDITION", "stop leaves a queued message in place")
         out = cli("wait", h, "--receipt", queued["receipt_id"], "--timeout", "2", expect_exit=3)
         expect(err(out).get("state") == "pending", "the queued message is pending behind the turn")
         out = cli("wait", h, "--receipt", queued["receipt_id"], "--timeout", "120")
@@ -693,19 +696,12 @@ def codex_tier():
 
     def dormant():
         # After an interrupt the thread runs no queued item on its own; send starts it.
-        out = new(a, "run `sleep 20` with your shell tool, then reply done")
-        h, t0 = out["handle"], out["receipt"]["turn_id"]
-        with CodexDaemon() as d:
-            for method, params in (
-                ("thread/resume", {"threadId": native(h), "excludeTurns": True}),
-                ("turn/interrupt", {"threadId": native(h), "turnId": t0}),
-            ):
-                for _ in range(10):  # the new thread may not be resumable yet
-                    if "error" not in (resp := d.call(method, params)):
-                        break
-                    time.sleep(1)
-                expect("error" not in resp, f"{method} over the daemon")
-        if cli("wait", h, "--turn", t0, "--timeout", "30")["turn"]["status"] != "interrupted":
+        # Stop immediately: the accepted turn can still have an empty item list.
+        out = new(a, COUNT)
+        h, receipt = out["handle"], out["receipt"]
+        stopped = cli("stop", h, "--receipt", receipt["receipt_id"])["turn"]
+        expect(stopped["turn_id"] == receipt["turn_id"], "stop returned the first turn")
+        if stopped["status"] != "interrupted":
             raise Inconclusive("the first turn ended before the interrupt")
         r = cli("send", h, "reply with the single word pear")["receipt"]
         expect(r["turn_id"], "send started the queued item")

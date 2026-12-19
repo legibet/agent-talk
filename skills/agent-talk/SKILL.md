@@ -128,9 +128,9 @@ interrupted turn no longer holds the session, and a corrected `send` can follow 
 only after background work the turn started has exited; `E_LOCKED` until then); the session keeps
 its history and file edits. `stop` is refused with `E_PRECONDITION` for active turns started
 in the user's client (even when steered into) and for messages still queued behind another turn. On
-Codex, shell commands the interrupted turn started keep running until they exit. If `stop` has not
-finished within 30 seconds, it exits with code 3; follow up with `wait` using the same `--receipt`
-or `--turn`.
+Codex, `stop` can take a few seconds to verify who started a new turn. Background terminals keep
+running. If `stop` has not finished within 30 seconds, it exits with code 3; follow up with
+`wait` using the same `--receipt` or `--turn`.
 
 A `--wait` command that is still running has not printed a receipt yet, and ending the command
 leaves its turn running on most agents. Name the turn by its ID instead: `agent-talk read <handle> --json`

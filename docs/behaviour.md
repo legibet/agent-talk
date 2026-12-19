@@ -105,7 +105,9 @@ corrected request to the same session, which keeps its history and what the turn
 - `stop` ends only a turn that an agent-talk message started, as the agent's own record of the
   turn shows. A turn started in the user's client is the user's to end, even when an agent-talk
   message was steered into it, and is refused with `E_PRECONDITION`. Who started the session
-  does not matter.
+  does not matter. On Codex a turn can start before its first message appears in history.
+  For a receipt that has left the queue or already has a turn ID, `stop` waits for that
+  message within its normal deadline.
 - The result is the turn as `wait` reports it, normally `interrupted`. A turn that had already
   ended is returned as it ended, so repeating `stop` is harmless. Both exit 0.
 - A message still queued behind another turn is refused with `E_PRECONDITION` and stays queued:
