@@ -305,11 +305,10 @@ pub struct Turn {
     pub error: Option<Value>,
     pub final_text: Option<String>,
     pub duration_ms: Option<i64>,
-    /// How the end of the turn was established, when it was not an agent turn-end event
-    /// on agent-talk's own connection.
-    // Claude, Antigravity: the transcript, the `result` event or the `-p` process exit;
-    // Grok: the `session/prompt` response or `updates.jsonl`; OpenCode: the history rule
-    // the adapter applied. The adapters word it.
+    /// How the end of the turn was established. Absent on Codex, whose turns end only as
+    /// its daemon reports them.
+    // The agent's turn-end event, its history or files, or the exit of the agent process;
+    // the adapters word it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub basis: Option<String>,
 }
@@ -398,9 +397,9 @@ pub struct Message {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub from: Option<Caller>,
     /// When the message was written, ISO 8601.
-    // Claude, Grok (`updates.jsonl`), Antigravity: the transcript line. OpenCode: the
-    // message's time. Codex: the turn (items carry no time): `startedAt` for user items,
-    // `completedAt` for agent items.
+    // Claude, Grok (`updates.jsonl`), Antigravity, pi: the transcript line. OpenCode, Devin:
+    // the message's time. Codex: the item's start for a prompt and its end for a reply or
+    // tool call, else the turn's (docs/agents/codex.md#sessions-and-history).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timestamp: Option<String>,
 }

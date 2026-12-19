@@ -27,7 +27,7 @@ use crate::agents::lifecycle::{
 };
 use crate::agents::{
     Agent, AgentStatus, Check, ListFilter, Operation, Outgoing, SendRequest, Settings,
-    StartRequest, TurnRef, Wait,
+    StartRequest, TurnRef, Wait, keyset_page, ms_key,
 };
 use crate::model::{
     self, Approval, Error, ErrorCode, History, Loaded, Model, Observations, Outcome, Page,
@@ -79,8 +79,8 @@ struct Row {
     id: String,
     agent: Option<AgentEntry>,
     file: Option<PathBuf>,
-    /// The newer of the transcript's mtime and the process start, in ms.
-    recency_ms: i64,
+    /// The newer of the transcript's mtime and the process start, as `ms_key`.
+    recency: String,
 }
 
 /// Add the sessions `claude agents` lists to the transcript rows; one without a transcript
@@ -90,9 +90,11 @@ fn add_agents(rows: &mut HashMap<String, Row>, agents: Vec<AgentEntry>, cwd: Opt
         let Some(id) = a.session_id.clone() else {
             continue;
         };
-        let started = a.started_at.unwrap_or(0);
+        let started = ms_key(a.started_at.unwrap_or(0));
         if let Some(row) = rows.get_mut(&id) {
-            row.recency_ms = row.recency_ms.max(started);
+            if started > row.recency {
+                row.recency.clone_from(&started);
+            }
             // A session is listed twice when a background run of it ended and a live
             // process holds it (2.1.311); the live entry wins whatever the order.
             if a.pid.is_some() || row.agent.is_none() {
@@ -108,30 +110,11 @@ fn add_agents(rows: &mut HashMap<String, Row>, agents: Vec<AgentEntry>, cwd: Opt
                     id,
                     agent: Some(a),
                     file: None,
-                    recency_ms: started,
+                    recency: started,
                 },
             );
         }
     }
-}
-
-/// The page of `rows` at `cursor` (an offset), newest first, and the next page's cursor.
-fn page(
-    mut rows: Vec<Row>,
-    limit: u32,
-    cursor: Option<&str>,
-) -> Result<(Vec<Row>, Option<String>)> {
-    rows.sort_by(|a, b| b.recency_ms.cmp(&a.recency_ms).then(a.id.cmp(&b.id)));
-    let offset: usize = match cursor {
-        Some(c) => c
-            .parse()
-            .map_err(|_| Error::new(ErrorCode::Precondition, format!("invalid cursor {c}")))?,
-        None => 0,
-    };
-    let end = offset.saturating_add(limit as usize).min(rows.len());
-    let next_cursor = (end < rows.len()).then(|| end.to_string());
-    let rows = rows.into_iter().skip(offset).take(limit as usize).collect();
-    Ok((rows, next_cursor))
 }
 
 /// Who, besides this command, is running the session right now.
@@ -170,7 +153,7 @@ impl RunWatch {
         };
         let started = self.run.started();
         if let StreamEvent::Init(init) = &ev
-            && !self.run.init
+            && !started
             && init.session_id.as_deref() != Some(self.id.as_str())
         {
             tracing::warn!(
@@ -180,15 +163,16 @@ impl RunWatch {
             );
         }
         self.run.apply(ev);
-        // Accepted on the first init, or on a result without init: either means claude
-        // took the input.
+        // Accepted on the init of the input's turn, or on a result without any init: either
+        // means claude took the input.
         if !started && self.run.started() {
             // The turn's `result` is matched by the uuid init lists, which is agent-talk's
             // own (docs/agents/claude-code.md#sending-and-turn-end).
-            if self.run.init && self.run.prompt() != Some(self.turn_id.as_str()) {
+            if let Some(listed) = self.run.prompt()
+                && listed != self.turn_id
+            {
                 tracing::warn!(
-                    "system/init lists input {:?}, expected {}",
-                    self.run.prompt(),
+                    "system/init lists input {listed}, expected {}",
                     self.turn_id
                 );
             }
@@ -331,13 +315,14 @@ impl<'a> Claude<'a> {
                     .ok()
                     .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                     .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+                let mtime = ms_key(mtime);
                 rows.insert(
                     id.to_string(),
                     Row {
                         id: id.to_string(),
                         agent: None,
                         file: Some(path),
-                        recency_ms: mtime,
+                        recency: mtime,
                     },
                 );
             }
@@ -355,14 +340,16 @@ impl<'a> Claude<'a> {
         let live_pid = agent.and_then(|a| a.pid);
         let procs = self.store.processes(&h)?;
         let own_pid = self.runs.running(&procs);
-        let ours = live_pid.is_some_and(|l| procs.iter().any(|(_, p)| *p == l));
-        let origin = if owned || ours {
+        let origin = if owned {
             "agent-talk".to_string()
         } else {
+            // Where the session came from is the transcript's `entrypoint`. The kind
+            // `claude agents` gives a session without a transcript yet says less:
             // `interactive` covers TUI sessions and running claude -p processes alike.
-            match agent
-                .and_then(|a| a.kind.as_deref())
-                .or(head.entrypoint.as_deref())
+            match head
+                .entrypoint
+                .as_deref()
+                .or(agent.and_then(|a| a.kind.as_deref()))
             {
                 Some(k) => format!("claude-{k}"),
                 None => "claude".into(),
@@ -465,12 +452,12 @@ impl<'a> Claude<'a> {
             self.runs
                 .deliver(&mut child, format!("{line}\n").as_bytes())
                 .await?;
-            // `tail` given no deadline returns when the closure returns true: at the turn's
-            // `result` when this command waits for the turn, at acceptance when it does not.
-            // It returns the exit status if the process exits first. `bounded` applies the
-            // deadline.
+            // The tail ends at the turn's `result` when this command waits for the turn, at
+            // acceptance when it does not, and with the exit status if the process exits
+            // first: after its `result` it can stay up for background work
+            // (docs/agents/claude-code.md#sending-and-turn-end).
             let to_result = deadline.is_some();
-            let exit = tail(&mut child, &log, None, |l| {
+            let exit = tail(&mut child, &log, |l| {
                 watch.on_event(self.store, l)?;
                 Ok(if to_result {
                     watch.run.result.is_some()
@@ -489,6 +476,7 @@ impl<'a> Claude<'a> {
                 &watch.run,
                 exit,
             )
+            .await
             .map(Some)
         };
         let res = bounded(deadline, work).await;
@@ -502,11 +490,12 @@ impl<'a> Claude<'a> {
         )
     }
 
-    /// The turn `turn_id` of a run of session `id` that ended: its `result` event, or how the
-    /// process exited without one (`status` is `None` when this command did not see the
-    /// exit). A run that never took the message rejects the receipt
-    /// (docs/architecture.md#adapters).
-    fn finished(
+    /// The turn `turn_id` of a run of session `id` that ended: its `result` event; without
+    /// one, what the transcript, the other record of the turn, shows of it
+    /// (docs/behaviour.md#reading-and-waiting), else how the process exited (`status` is
+    /// `None` when this command did not see the exit). A run that never took the message
+    /// rejects the receipt (docs/architecture.md#adapters).
+    async fn finished(
         &self,
         id: &str,
         receipt_id: &str,
@@ -519,13 +508,16 @@ impl<'a> Claude<'a> {
             let e = Error::from_agent(ErrorCode::Precondition, e);
             return Err(reject_unstarted(self.store, receipt_id, e));
         }
-        match &run.result {
-            Some(r) => Ok(r.turn(handle(id), turn_id.into())),
-            None => {
-                self.runs
-                    .exited_turn(self.store, receipt_id, handle(id), turn_id.into(), status)
-            }
+        if let Some(r) = &run.result {
+            return Ok(r.turn(handle(id), turn_id.into()));
         }
+        if let Ok(Ok(turn)) = self.turn_in_transcript(id, turn_id).await
+            && turn.status != TurnStatus::Unknown
+        {
+            return Ok(turn);
+        }
+        self.runs
+            .exited_turn(self.store, receipt_id, handle(id), turn_id.into(), status)
     }
 
     /// The turn `turn_id` of session `id` as its transcript shows it
@@ -660,7 +652,8 @@ impl Agent for Claude<'_> {
         };
         let mut rows = self.transcripts(filter.cwd);
         add_agents(&mut rows, agents, filter.cwd);
-        let (rows, next_cursor) = page(rows.into_values().collect(), limit, cursor)?;
+        let mut rows: Vec<Row> = rows.into_values().collect();
+        let next_cursor = keyset_page(&mut rows, limit, cursor, |r| (&r.recency, &r.id))?;
         let items = rows
             .into_iter()
             .map(|row| self.session(row, agents_ok))
@@ -698,25 +691,22 @@ impl Agent for Claude<'_> {
         let path = self.require_transcript(id)?;
         // Resuming from another directory runs the turn there, so the directory is never
         // picked silently (docs/agents/claude-code.md#sessions-and-history).
-        let cwd = match self.store.owned_cwd(&h)? {
-            Some(c) => c,
-            None => match head(&path).cwd {
-                Some(c) if Path::new(&c).is_dir() => c,
-                Some(c) => {
-                    return Err(Error::new(
-                        ErrorCode::Precondition,
-                        format!(
-                            "the session's directory {c} no longer exists; claude -p --resume would run it elsewhere"
-                        ),
-                    ));
-                }
-                None => {
-                    return Err(Error::new(
-                        ErrorCode::Precondition,
-                        "the transcript records no working directory for this session",
-                    ));
-                }
-            },
+        let cwd = match self.store.owned_cwd(&h)?.or_else(|| head(&path).cwd) {
+            Some(c) if Path::new(&c).is_dir() => c,
+            Some(c) => {
+                return Err(Error::new(
+                    ErrorCode::Precondition,
+                    format!(
+                        "the session's directory {c} no longer exists; claude -p --resume would run it elsewhere"
+                    ),
+                ));
+            }
+            None => {
+                return Err(Error::new(
+                    ErrorCode::Precondition,
+                    "the transcript records no working directory for this session",
+                ));
+            }
         };
         let watch = self.intent(id, &req.message)?;
         // Claude restores the model from the transcript, so only a send given one passes it;
@@ -800,17 +790,8 @@ impl Agent for Claude<'_> {
                     }
                     approvals = denials;
                     if run.result.is_some() || pid.is_none() {
-                        // A process gone without the turn's `result`: the transcript is the
-                        // other record of the turn (docs/behaviour.md#reading-and-waiting).
-                        if run.result.is_none()
-                            && run.started()
-                            && let Ok(Ok(turn)) = self.turn_in_transcript(id, &turn_id).await
-                            && turn.status != TurnStatus::Unknown
-                        {
-                            return Ok(turn);
-                        }
                         // This command did not start the process: no exit status.
-                        return self.finished(id, r, &turn_id, &run, None);
+                        return self.finished(id, r, &turn_id, &run, None).await;
                     }
                     waiting_for = format!(
                         "waiting for the result event of the claude process agent-talk started (pid {})",

@@ -175,7 +175,8 @@ client with one id, and the first answer wins. An unanswered request was still p
   separately. On 1.0.116, an immediate disk read after an effort change still saw the old value.
   Later sends load the saved values without setting them again; through a leader a change applies
   to the next prompt of every attached client. A refused value fails with `E_PRECONDITION`
-  before anything is recorded; on `new` the empty session stays on disk and the error names it.
+  before the message is recorded; on `new` the empty session stays on disk and the error names
+  it.
 - **Full access** sends `_meta.yoloMode: true` on `session/new` and on a direct-mode
   `session/load`. It holds for that process only and is never stored, so every direct-mode send
   passes it again. On a session the leader holds it turns full access on for the whole session,

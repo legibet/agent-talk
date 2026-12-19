@@ -226,6 +226,20 @@ fn turn_ref(turn: Option<String>, receipt: Option<String>) -> Result<TurnRef, Ca
     }
 }
 
+/// A `cwd` argument, which must be absolute: the server's working directory is not the
+/// caller's (docs/behaviour.md#mcp-server).
+fn absolute(cwd: String) -> Result<PathBuf, CallToolResult> {
+    let path = PathBuf::from(cwd);
+    if path.is_absolute() {
+        Ok(path)
+    } else {
+        Err(tool_error(&Error::new(
+            ErrorCode::Precondition,
+            format!("cwd {} is not an absolute path", path.display()),
+        )))
+    }
+}
+
 fn tool_error(e: &Error) -> CallToolResult {
     CallToolResult::error(vec![ContentBlock::text(json!({ "error": e }).to_string())])
 }
@@ -379,9 +393,13 @@ impl Server {
         description = "List sessions on this machine, newest first per agent, with handle, cwd, state, owned (true when agent-talk started it), and title or first-prompt preview. Pass next_cursors[agent] as cursor with that agent selected for its next page."
     )]
     async fn ls(&self, Parameters(p): Parameters<LsParams>) -> CallToolResult {
+        let cwd = match p.cwd.map(absolute).transpose() {
+            Ok(c) => c,
+            Err(e) => return e,
+        };
         let args = LsArgs {
             agent: p.agent,
-            cwd: p.cwd.map(PathBuf::from),
+            cwd,
             all: false,
             limit: p.limit.unwrap_or(LS_LIMIT),
             cursor: p.cursor,
@@ -402,11 +420,15 @@ impl Server {
         meta: RequestMetaObject,
         Parameters(p): Parameters<NewParams>,
     ) -> CallToolResult {
+        let cwd = match absolute(p.cwd) {
+            Ok(c) => c,
+            Err(e) => return e,
+        };
         let (wait, kept) = wait_for(p.wait, p.timeout_s);
         let from = self.sender(&meta);
         let args = NewArgs {
             agent: p.agent,
-            cwd: PathBuf::from(p.cwd),
+            cwd,
             prompt: p.prompt,
             name: p.name,
             settings: Settings {

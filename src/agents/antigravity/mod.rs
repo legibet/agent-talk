@@ -185,22 +185,13 @@ impl<'a> Antigravity<'a> {
             .join(".system_generated/logs/transcript_full.jsonl")
     }
 
-    /// `conversation_summaries.db`, read-only in place; `None` when agy never ran. The db
-    /// is in WAL mode, and agy deletes the `-wal` and `-shm` files when its last process
-    /// exits; a read-only connection cannot recreate them (SQLITE_CANTOPEN), so the db
-    /// is then opened as immutable, which is exact while no writer is open.
+    /// `conversation_summaries.db`, read-only in place; `None` when agy never ran.
     fn summaries_db(&self) -> Result<Option<Connection>> {
         let path = self.dir.join("conversation_summaries.db");
         if !path.is_file() {
             return Ok(None);
         }
-        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI;
-        let db = Connection::open_with_flags(&path, flags)
-            .or_else(|e| {
-                let uri = format!("file:{}?immutable=1", path.display());
-                Connection::open_with_flags(&uri, flags)
-                    .map_err(|e2| format!("{e}; immutable: {e2}"))
-            })
+        let db = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(|e| Error::transport(path.display(), e))?;
         Ok(Some(db))
     }
@@ -258,10 +249,8 @@ impl<'a> Antigravity<'a> {
     /// workspace, so one is never picked silently: the cwd agent-talk started the
     /// conversation in, else the summary's workspace while it exists.
     fn conversation_cwd(&self, h: &str, summary: Option<Summary>) -> Result<String> {
-        if let Some(c) = self.store.owned_cwd(h)? {
-            return Ok(c);
-        }
-        match summary.and_then(|s| s.cwd) {
+        let owned = self.store.owned_cwd(h)?;
+        match owned.or_else(|| summary.and_then(|s| s.cwd)) {
             Some(c) if Path::new(&c).is_dir() => Ok(c),
             Some(c) => Err(Error::new(
                 ErrorCode::Precondition,
@@ -371,8 +360,9 @@ impl<'a> Antigravity<'a> {
             self.runs
                 .deliver(&mut child, format!("{line}\n").as_bytes())
                 .await?;
-            let Some(status) = tail(&mut child, &log, deadline, |l| {
-                watch.on_event(self.store, l)
+            // Without a deadline the command returns once agy took the message.
+            let Some(status) = tail(&mut child, &log, |l| {
+                Ok(watch.on_event(self.store, l)? && deadline.is_none())
             })
             .await?
             else {

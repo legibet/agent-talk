@@ -80,8 +80,8 @@ fn with_yolo(mut params: Value, full_access: bool) -> Value {
 }
 
 /// `session/set_config_option`: `config` (`model`, `reasoning_effort`) of the session,
-/// which Grok stores at once (docs/agents/grok.md#settings). Returns the session's effort
-/// after the change as Grok reports it, `None` when its model has no efforts.
+/// which Grok applies at once and saves with it (docs/agents/grok.md#settings). Returns the
+/// session's effort after the change as Grok reports it, `None` when its model has no efforts.
 async fn set_config(conn: &Conn, id: &str, config: &str, value: &str) -> Result<Option<String>> {
     let params = json!({"sessionId": id, "configId": config, "value": value});
     match conn.request("session/set_config_option", params).await {
@@ -442,8 +442,9 @@ impl<'a> Grok<'a> {
                 let rec = wait_receipt(self.store, h, r)?;
                 let turn_id = match (&rec.turn_id, rec.state) {
                     (Some(t), _) => t.clone(),
-                    // Only a steer message is accepted without a turn: `_x.ai/interject`
-                    // carries no client id, so nothing in updates.jsonl names it.
+                    // Only a steer message is accepted without a turn: Grok stores its
+                    // `interjectionId` nowhere, so nothing in updates.jsonl names it
+                    // (docs/agents/grok.md#sending-and-turn-end).
                     (None, ReceiptState::Accepted) => {
                         return Err(Error::new(
                             ErrorCode::Precondition,
@@ -548,7 +549,7 @@ impl<'a> Grok<'a> {
             w.finish(conn).await
         };
         // `agent-talk stop` reaches a direct-mode turn through this command, which holds its
-        // connection; in a leader it cancels the turn there (docs/behaviour.md#stopping).
+        // connection; in a leader it cancels the turn there (docs/architecture.md#adapters).
         let observed = tokio::select! {
             res = bounded(deadline, observe) => Some(res),
             () = stop_requested(self.store, intent.receipt_id), if !shared => None,
@@ -897,20 +898,33 @@ impl Agent for Grok<'_> {
                     format!("session/new returned no sessionId: {created}"),
                 )
             })?;
+            let h = handle(id);
+            // Recorded first, so that `configure` stores what Grok took.
+            self.store.insert_owned(&h, req.cwd, req.settings)?;
             // Set on the session, not as `grok agent -m` or `--reasoning-effort`: an
             // unknown `-m` silently runs the default model, and a leader proxy ignores
             // `--reasoning-effort` (docs/agents/grok.md#settings). A refusal leaves the new
-            // session empty and unrecorded; agent-talk deletes nothing, so the error names it.
-            let h = handle(id);
-            configure(&conn, self.store, &h, id, req.settings)
-                .await
-                .map_err(|mut err| {
-                    let _ = write!(
-                        err.message,
-                        "; the new session {id} has no messages and is not used (`grok sessions delete {id}` removes it)"
-                    );
-                    err
-                })?;
+            // session empty; agent-talk deletes nothing, so the error names it.
+            let configured = async {
+                configure(&conn, self.store, &h, id, req.settings).await?;
+                if let Some(name) = req.name {
+                    let params = json!({"sessionId": id, "title": name});
+                    conn.request("_x.ai/session/rename", params)
+                        .await
+                        .map_err(|mut e| {
+                            e.message = format!("name {name:?} refused: {}", e.message);
+                            e
+                        })?;
+                }
+                Ok(())
+            };
+            configured.await.map_err(|mut err: Error| {
+                let _ = write!(
+                    err.message,
+                    "; the new session {id} has no messages and is not used (`grok sessions delete {id}` removes it)"
+                );
+                err
+            })?;
             let route = match leader {
                 Some(leader) => Route::Leader {
                     leader,
@@ -920,11 +934,6 @@ impl Agent for Grok<'_> {
                     _lock: lock(&h, SECOND_WRITER)?,
                 },
             };
-            self.store.insert_owned(&h, req.cwd, req.settings)?;
-            if let Some(n) = req.name {
-                conn.request("_x.ai/session/rename", json!({"sessionId": id, "title": n}))
-                    .await?;
-            }
             let receipt_id = uuid::Uuid::new_v4().to_string();
             // The promptId: becomes turn_completed.prompt_id, i.e. the turn id.
             let prompt_id = uuid::Uuid::new_v4().to_string();

@@ -25,7 +25,7 @@ use crate::agents::lifecycle::{
 };
 use crate::agents::{
     Agent, AgentStatus, Check, ListFilter, Operation, Outgoing, SendRequest, StartRequest, TurnRef,
-    Wait,
+    Wait, keyset_page, ms_key,
 };
 use crate::model::{
     Error, ErrorCode, History, Loaded, Model, Observations, Outcome, Page, Phase, Progress, Result,
@@ -35,7 +35,7 @@ use crate::store::{NewIntent, Store};
 use rustix::process::Signal;
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, UNIX_EPOCH};
 use tokio::time::Instant;
 
 /// Why agent-talk refuses a second writer of its own (docs/agents/pi.md#writers-and-liveness).
@@ -244,8 +244,9 @@ impl<'a> Pi<'a> {
             self.runs
                 .deliver(&mut child, message.delivered.as_bytes())
                 .await?;
-            let Some(status) = tail(&mut child, &log, deadline, |l| {
-                watch.on_line(self.store, &self.sessions, l)
+            // Without a deadline the command returns once pi took the message.
+            let Some(status) = tail(&mut child, &log, |l| {
+                Ok(watch.on_line(self.store, &self.sessions, l)? && deadline.is_none())
             })
             .await?
             else {
@@ -428,7 +429,7 @@ impl Agent for Pi<'_> {
     ) -> Result<Page<Session>> {
         self.check_layout()?;
         let want_dir = filter.cwd.map(session::dir_name);
-        let mut files: Vec<(SystemTime, String, PathBuf)> = session::files(&self.sessions)
+        let mut files: Vec<(String, String, PathBuf)> = session::files(&self.sessions)
             .filter(|(_, path)| {
                 want_dir.as_deref().is_none_or(|d| {
                     path.parent()
@@ -437,22 +438,18 @@ impl Agent for Pi<'_> {
                 })
             })
             .map(|(id, path)| {
-                let mtime = path.metadata().and_then(|m| m.modified());
-                (mtime.unwrap_or(SystemTime::UNIX_EPOCH), id, path)
+                let mtime = path
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+                (ms_key(mtime), id, path)
             })
             .collect();
-        // Newest first.
-        files.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-        let offset: usize = match cursor {
-            Some(c) => c
-                .parse()
-                .map_err(|_| Error::new(ErrorCode::Precondition, format!("invalid cursor {c}")))?,
-            None => 0,
-        };
-        let end = offset.saturating_add(limit as usize).min(files.len());
-        let next_cursor = (end < files.len()).then(|| end.to_string());
+        let next_cursor = keyset_page(&mut files, limit, cursor, |f| (&f.0, &f.1))?;
         let mut items = Vec::new();
-        for (_, id, path) in files.into_iter().skip(offset).take(limit as usize) {
+        for (_, id, path) in files {
             let h = handle(&id);
             let owned = self.store.is_owned(&h)?;
             let head = session::head(&path);
@@ -512,9 +509,11 @@ impl Agent for Pi<'_> {
         check_id(id)?;
         self.check_layout()?;
         let h = handle(id);
-        let path = self.require_file(id)?;
         let _lock = lock(&h, SECOND_WRITER)?;
+        // Liveness first: a session an agent-talk child still runs is `E_LOCKED`, also before
+        // its file exists.
         self.refuse_own_live(id)?;
+        let path = self.require_file(id)?;
         // pi runs a resumed session in the directory its header records and refuses when
         // that directory is gone; the check here gives the clearer message.
         let cwd = match session::cwd(&path) {

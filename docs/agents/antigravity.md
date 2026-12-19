@@ -58,8 +58,9 @@ The store is `~/.gemini/antigravity-cli/`:
   first line of its error. User text is wrapped in `<USER_REQUEST>` plus metadata blocks, which
   agent-talk strips.
 - `conversation_summaries.db`: title, workspaces (the first is the cwd), run status and
-  modification time; `ls` reads it. When the WAL and shared-memory files are absent, a read-only
-  open can fail. agent-talk falls back to `immutable=1`, exact while no writer is open.
+  modification time; `ls` reads it, read-only. The database is in WAL mode and agy removes its
+  `-wal` and `-shm` files when its last process exits, so a read while no agy process runs
+  makes SQLite create them again, empty.
 
 agent-talk reports both TUI and `-p` conversations as `origin: antigravity`. The CLI has no
 rename command, so `new --name` is refused (`E_UNSUPPORTED`).
@@ -206,7 +207,6 @@ and inherit the variables of whoever launched agy, so it ranks before `CLAUDE_CO
 - A foreign turn without a recorded response or interruption marker has an `unknown` outcome.
   This was observed when Esc interrupted a TUI turn on 1.5.21; Esc in the 1.6.1 TUI has not
   been rechecked.
-- The `immutable=1` fallback can read a stale page when a writer starts at that moment.
 - Unverified: what Auto mode does headless when its review would ask (agent-talk expects the
   same denial); whether an earlier content-safety `ERROR_MESSAGE` step makes a later `-p`
   `result` `ERROR`, which would report a turn that replied as `failed` (an earlier

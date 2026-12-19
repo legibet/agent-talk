@@ -11,7 +11,6 @@ use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
-use tokio::time::Instant;
 
 /// The environment variables naming the session an agent-talk command runs in, with
 /// the agent each one belongs to, in the order the CLI derives its sender from them
@@ -330,18 +329,16 @@ impl Runs {
 }
 
 /// Feed each line of a child's run log (its stdout, redirected to `log`) to `on_line` as it
-/// is written; `on_line` says whether the child has taken the message (Claude, Antigravity
-/// and pi runs). Returns the exit status once the process exits, or, when the command has no
-/// `deadline`, `None` as soon as the message is taken: the run then goes on without this
-/// command, tracked by its pid (docs/architecture.md#local-state). The caller bounds the tail
-/// by the deadline.
+/// is written (Claude, Antigravity and pi runs), until the process exits or `on_line` returns
+/// `true`: the command has seen what it waits for, the message taken when it does not wait
+/// for the turn. Returns the exit status, or `None` when `on_line` ended the tail: the run
+/// then goes on without this command, tracked by its pid (docs/architecture.md#local-state).
+/// The caller bounds the tail by the deadline.
 pub async fn tail(
     child: &mut Child,
     log: &Path,
-    deadline: Option<Instant>,
     mut on_line: impl FnMut(&str) -> Result<bool>,
 ) -> Result<Option<ExitStatus>> {
-    let until_accepted = deadline.is_none();
     let file = tokio::fs::File::open(log)
         .await
         .map_err(|e| Error::transport(log.display(), e))?;
@@ -356,9 +353,9 @@ pub async fn tail(
         if n > 0 {
             // A partial line is completed by the next read, unless the process is gone.
             if buf.ends_with('\n') || exited.is_some() {
-                let accepted = !buf.trim().is_empty() && on_line(buf.trim())?;
+                let done = !buf.trim().is_empty() && on_line(buf.trim())?;
                 buf.clear();
-                if accepted && until_accepted {
+                if done {
                     return Ok(None);
                 }
             }
@@ -366,8 +363,7 @@ pub async fn tail(
         }
         // End of what has been written so far.
         if let Some(status) = exited {
-            let accepted = !buf.trim().is_empty() && on_line(buf.trim())?;
-            if accepted && until_accepted {
+            if !buf.trim().is_empty() && on_line(buf.trim())? {
                 return Ok(None);
             }
             return Ok(Some(status));

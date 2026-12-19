@@ -344,8 +344,8 @@ fn timestamp(ms: Option<i64>) -> Option<String> {
         .map(|t| t.to_string())
 }
 
-/// Background commands can put a whole build log in one row. Keep the job header
-/// and the last lines of output; agent replies remain intact.
+/// Background commands can put a whole build log in one row. Keep its first and last
+/// 1,024 characters, the job header and the end of the output; agent replies remain intact.
 fn synthetic_text(row: &Value, text: &str) -> String {
     const EDGE: usize = 1024;
     if matches!(
@@ -357,7 +357,7 @@ fn synthetic_text(row: &Value, text: &str) -> String {
             && let Some((tail, _)) = chars.nth_back(EDGE - 1)
         {
             return format!(
-                "[synthetic] {}\n… (full output: read --all --raw) …\n{}",
+                "[synthetic] {}\n… (shortened; agent-talk read --all --raw prints it whole) …\n{}",
                 &text[..head],
                 &text[tail..]
             );

@@ -145,8 +145,12 @@ impl Denial {
 /// What a run log says about one `claude -p` process and the turn of agent-talk's input line.
 #[derive(Default)]
 pub struct Run {
-    pub init: bool,
-    /// The input line's uuid, as the first `system/init` lists it.
+    /// A `system/init` was seen, of any turn.
+    init: bool,
+    /// The input line's uuid, as the `system/init` of its turn lists it: Claude took the
+    /// input. A turn runtime input started lists none, and one can come first: the notice
+    /// that a background command of the resumed session did not finish
+    /// (docs/agents/claude-code.md#sending-and-turn-end).
     prompt: Option<String>,
     /// The `result` that ends agent-talk's turn. Background work the turn started runs on in
     /// the process, and the turns it starts end in `result` events of their own, which are
@@ -173,9 +177,11 @@ impl Run {
             return;
         }
         match ev {
-            StreamEvent::Init(init) if !self.init => {
+            StreamEvent::Init(init) => {
                 self.init = true;
-                self.prompt = init.user_message_uuids.into_iter().next();
+                if self.prompt.is_none() {
+                    self.prompt = init.user_message_uuids.into_iter().next();
+                }
             }
             StreamEvent::PermissionDenied(raw) => self.denials.push(Denial::new(raw)),
             // A `result` before `system/init` ends a run that never started the turn
@@ -198,12 +204,13 @@ impl Run {
         }
     }
 
-    /// Claude took the input: the run reported `init`, or a `result` without one.
+    /// Claude took the input: the run reported the `init` of its turn, or a `result` without
+    /// any.
     pub fn started(&self) -> bool {
-        self.init || self.result.is_some()
+        self.prompt.is_some() || self.result.is_some()
     }
 
-    /// The input line's uuid, as the first `system/init` lists it.
+    /// The input line's uuid, as the `system/init` of its turn lists it.
     pub fn prompt(&self) -> Option<&str> {
         self.prompt.as_deref()
     }
@@ -245,7 +252,7 @@ mod tests {
     fn stream_events() {
         let mut run = Run::default();
         run.apply(decode(INIT).unwrap());
-        assert!(run.init);
+        assert!(run.started());
         run.apply(decode(RESULT).unwrap());
         let r = run.result.as_ref().unwrap();
         let t = r.turn("claude:s".into(), "fd2165bd".into());
@@ -311,5 +318,23 @@ mod tests {
             (t.final_text.as_deref(), t.duration_ms),
             (Some("started"), Some(3818))
         );
+    }
+
+    /// A resumed session whose background command did not finish opens with a turn of the
+    /// runtime's own (claude 2.1.353): its init lists no input and its result is not the
+    /// run's, and the input is taken only at the init that lists it.
+    #[test]
+    fn runtime_turn_before_the_input_is_not_the_runs() {
+        let mut run = Run::default();
+        for l in [RUNTIME_INIT, RUNTIME_RESULT] {
+            run.apply(decode(l).unwrap());
+        }
+        assert!(!run.started() && run.result.is_none());
+        for l in [INIT, RESULT] {
+            run.apply(decode(l).unwrap());
+        }
+        assert_eq!(run.prompt(), Some("0a5e44e6-19a9-4bf5-8d6d-028c5db679aa"));
+        let t = run.result.unwrap().turn("x".into(), "y".into());
+        assert_eq!(t.final_text.as_deref(), Some("started"));
     }
 }

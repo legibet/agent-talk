@@ -31,13 +31,15 @@ been sent yet.
   record. agent-talk retries `thread/resume` up to 20 times, 100 ms apart, within the caller's
   deadline. `read` and turn lookup treat the window as an empty history.
 - `read` maps `agentMessage` phases: `final_answer` is `final`, `commentary` and
-  `partial_answer` ("answer text that more output or tools may follow") are `commentary`. It
-  shows each tool call item as one `other` message: commands, file changes, MCP, dynamic and
-  collaboration tool calls, web searches, image views and image generations. Reasoning, plans,
-  hook prompts, sub-agent activity and review and compaction markers are skipped. A prompt's
-  time is its item's start, a reply's or tool call's its item's end; an item without them gets
-  its turn's start or end. A prompt's sender is looked up by `userMessage.clientId`, which holds
-  the `clientUserMessageId` of the `turn/start` or `thread/queue/add` that delivered the message.
+  `partial_answer` ("answer text that more output or tools may follow") are `commentary`. A
+  message without a phase is `other`, except the one that is an ended turn's `final_text`
+  (below), which is `final`. It shows each tool call item as one `other` message: commands,
+  file changes, MCP, dynamic and collaboration tool calls, web searches, image views and image
+  generations. Reasoning, plans, hook prompts, sub-agent activity and review and compaction
+  markers are skipped. A prompt's time is its item's start, a reply's or tool call's its item's
+  end; an item without them gets its turn's start or end. A prompt's sender is looked up by
+  `userMessage.clientId`, which holds the `clientUserMessageId` of the `turn/start` or
+  `thread/queue/add` that delivered the message.
 - A turn's `final_text` is the message Codex itself reports as the turn's reply in the
   `turn/completed` summary: the last non-blank `final_answer`, else the last non-blank message
   without a phase. Commentary and partial answers never count, so a turn interrupted before its

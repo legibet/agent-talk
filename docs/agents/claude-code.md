@@ -61,15 +61,18 @@ accepted.
 
 ## Sending and turn end
 
-- The receipt is accepted at `system/init`, or at a `result` without one; a process that exits
-  before either is rejected with its stderr.
+- The receipt is accepted at the `system/init` that lists agent-talk's input line in
+  `user_message_uuids`, or at a `result` without any `system/init`; a process that exits before
+  either is rejected with its stderr. That `init` is not always the first: resuming a session
+  whose transcript lists a background command as still running opens with a turn of the
+  runtime's own, the notice that the command did not finish, whose `init` lists no input and
+  whose `result` has a null `user_message_uuid`.
 - A turn agent-talk ran is decided by its run log. It ends at the `result` whose
-  `user_message_uuid` is agent-talk's input line, which the first `system/init` lists in
-  `user_message_uuids`; a `result` before any `system/init` (a `--resume` of an unknown session)
-  ends it too. When the process is gone without that `result`, `wait` reads the turn from the
-  transcript as below, since Claude writes the transcript as the turn goes; where that gives no
-  status, the turn is `failed` when the sending command saw an unsuccessful exit, else
-  `unknown`.
+  `user_message_uuid` is the input line that `init` listed; a `result` before any `system/init`
+  (a `--resume` of an unknown session) ends it too. When the process is gone without that
+  `result`, the turn is read from the transcript as below, since Claude writes the transcript as
+  the turn goes; where that gives no status, the turn is `failed` when the sending command saw
+  an unsuccessful exit, else `unknown`.
 - A `send` checks liveness before it looks for the transcript, so a session an agent-talk child
   still runs is `E_LOCKED` even before the transcript exists. Claude has written the transcript
   by the time `system/init` arrives.

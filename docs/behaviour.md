@@ -90,7 +90,8 @@ system messages) has `from.kind: runtime`.
 `wait` names one turn (`--turn`) or one receipt (`--receipt`); there is no "latest". It first
 checks what is persisted, history or the run log of an agent-talk child, since the turn may be
 over, then observes until the turn ends or the deadline passes. `turn.basis` says how the end of a
-turn was established when it was not an end event on agent-talk's own connection.
+turn was established: the agent's end event, its history or files, or the exit of the agent
+process. Codex turns have none, since they end only as the daemon reports them.
 
 A turn ends with its own reply. Work it leaves running in the background (an OpenCode background
 subagent, a Claude background task) reports later, in a turn of its own that `read` shows; `wait`
@@ -222,7 +223,8 @@ variable Devin inherited.
 globally. agent-talk never writes agent configuration or injects itself into a session, even
 where an agent's API allows per-session servers. It serves `models`, `ls`, `new`, `send`, `read`,
 `wait` and `stop` with the JSON the CLI prints under `--json`; refusals are tool errors, not
-protocol errors. `new` requires `cwd`, because the server's working directory is not the caller's.
+protocol errors. `new` requires `cwd`, and a `cwd` must be absolute, because the server's working
+directory is not the caller's.
 The server leaves out `ls --all` and `read --raw`.
 
 Code-mode clients call tools from a script and pass results on without the model reading them,

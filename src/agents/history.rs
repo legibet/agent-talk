@@ -26,7 +26,7 @@ pub struct ReadPage {
     pub messages: Page<Message>,
     /// The agent's raw records covering the same span (Codex turns, Claude and Antigravity
     /// transcript lines, Grok `updates.jsonl` lines, OpenCode message rows, pi session
-    /// entries), for `--raw`.
+    /// entries, Devin nodes), for `--raw`.
     pub raw: Vec<Value>,
 }
 

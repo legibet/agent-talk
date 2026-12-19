@@ -157,12 +157,12 @@ impl<'s> Watch<'s> {
         }
     }
 
-    /// How far the prompt got, for an observation that ended without a result.
     /// Whether the prompt's response has arrived.
     pub fn ended(&self) -> bool {
         matches!(self.kind, Kind::Prompt { response: None, .. })
     }
 
+    /// How far the prompt got, for an observation that ended without a result.
     pub fn progress(&self) -> Progress {
         if self.running() {
             Progress::Running

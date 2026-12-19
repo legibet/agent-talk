@@ -102,7 +102,8 @@ struct WaitOpts {
     /// Wait for the turn to end and print its status and reply (turn.final_text with --json).
     #[arg(long)]
     wait: bool,
-    /// Seconds to wait with --wait.
+    /// Seconds to wait with --wait. On Grok outside a leader and on Devin, this timeout
+    /// cancels the turn.
     #[arg(long, default_value_t = DEFAULT_TIMEOUT.as_secs())]
     timeout: u64,
 }

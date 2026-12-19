@@ -235,10 +235,10 @@ pub struct ListFilter<'a> {
     pub all: bool,
 }
 
-/// One `ls` page of the agents that list from their own store (Grok, Devin, Antigravity):
-/// newest first by the time `key` gives, ties by id ascending. The cursor is `<time>|<id>` of
-/// the last row of the previous page; the returned cursor is that of this page's last row when
-/// more rows follow.
+/// One `ls` page of the agents that list from their own store or files (Claude, Grok,
+/// Antigravity, pi, Devin): newest first by the time `key` gives, ties by id ascending. The
+/// cursor is `<time>|<id>` of the last row of the previous page; the returned cursor is that
+/// of this page's last row when more rows follow.
 pub fn keyset_page<T>(
     rows: &mut Vec<T>,
     limit: u32,
@@ -263,6 +263,11 @@ pub fn keyset_page<T>(
     Ok(more
         .then(|| rows.last().map(&key).map(|(at, id)| format!("{at}|{id}")))
         .flatten())
+}
+
+/// Unix milliseconds as a `keyset_page` time: fixed width, so it sorts as text.
+pub fn ms_key(ms: i64) -> String {
+    format!("{ms:020}")
 }
 
 /// A session's `--model`, `--effort` and `--full-access`, passed through unvalidated in the

@@ -523,6 +523,12 @@ fn messages(turns: &[Value]) -> (Vec<(usize, Message)>, HashMap<String, String>)
                 .map(|t| t.to_string())
                 .or_else(|| turn_time.clone())
         };
+        // A reply without a phase is the turn's reply only once the turn has ended.
+        let ended = !matches!(
+            turn.status,
+            protocol::TurnStatus::InProgress | protocol::TurnStatus::Unknown
+        );
+        let reply_id = reply(&turn.items).filter(|_| ended).map(|a| a.id.clone());
         for item in turn.items {
             let message = match item {
                 Item::User(u) => {
@@ -541,15 +547,16 @@ fn messages(turns: &[Value]) -> (Vec<(usize, Message)>, HashMap<String, String>)
                 }
                 Item::Agent(a) => Message {
                     turn_id: turn.id.clone(),
-                    item_id: a.id,
                     role: Role::Assistant,
                     phase: match a.phase {
                         Some(AgentPhase::FinalAnswer) => Phase::Final,
                         Some(AgentPhase::Commentary | AgentPhase::PartialAnswer) => {
                             Phase::Commentary
                         }
+                        None if reply_id.as_deref() == Some(a.id.as_str()) => Phase::Final,
                         _ => Phase::Other,
                     },
+                    item_id: a.id,
                     text: a.text,
                     from: None,
                     timestamp: at(a.completed_at_ms, &completed),
@@ -591,23 +598,23 @@ fn timestamp(secs: Option<i64>) -> Option<String> {
         .map(|t| t.to_string())
 }
 
-/// Build the normalized turn from a decoded Codex turn (summary or full items). The final
-/// text is the message Codex itself takes as the turn's reply, so that the `turn/completed`
-/// summary and history agree (docs/agents/codex.md#sessions-and-history): the last non-blank
+/// The message Codex itself takes as a turn's reply, so that the `turn/completed` summary,
+/// `wait` and `read` agree (docs/agents/codex.md#sessions-and-history): the last non-blank
 /// `final_answer`, else the last non-blank agent message without a phase.
-fn to_turn(thread_id: &str, t: protocol::Turn) -> model::Turn {
-    let replies: Vec<AgentMessage> = t
-        .items
-        .into_iter()
-        .filter_map(|i| match i {
-            Item::Agent(a) if !a.text.trim().is_empty() => Some(a),
+fn reply(items: &[Item]) -> Option<&AgentMessage> {
+    let last = |phase| {
+        items.iter().rev().find_map(|i| match i {
+            Item::Agent(a) if a.phase == phase && !a.text.trim().is_empty() => Some(a),
             _ => None,
         })
-        .collect();
-    let last = |phase| replies.iter().rev().find(|a| a.phase == phase);
-    let final_text = last(Some(AgentPhase::FinalAnswer))
-        .or_else(|| last(None))
-        .map(|a| a.text.clone());
+    };
+    last(Some(AgentPhase::FinalAnswer)).or_else(|| last(None))
+}
+
+/// Build the normalized turn from a decoded Codex turn (summary or full items); the final
+/// text is its `reply`.
+fn to_turn(thread_id: &str, t: protocol::Turn) -> model::Turn {
+    let final_text = reply(&t.items).map(|a| a.text.clone());
     model::Turn {
         handle: handle(thread_id),
         turn_id: t.id,
@@ -1009,10 +1016,16 @@ impl Agent for Codex<'_> {
                     Lookup::Running(turn) if receipt.is_some() && turn.items.is_empty() => {}
                     Lookup::Running(turn) => break turn,
                     Lookup::Absent { starting: true } if receipt.is_some() => {}
-                    Lookup::Absent { .. } => {
+                    Lookup::Absent { .. } if receipt.is_some() => {
                         return Err(Error::new(
                             ErrorCode::Precondition,
                             "no turn of this thread has taken the message yet; stop ends a running turn",
+                        ));
+                    }
+                    Lookup::Absent { .. } => {
+                        return Err(Error::new(
+                            ErrorCode::Precondition,
+                            "turn not found in this thread",
                         ));
                     }
                 }
@@ -1141,5 +1154,21 @@ mod tests {
                 "2026-10-13T12:52:42Z",
             ]
         );
+    }
+
+    /// A model that sets no phase: the last message is `final` once the turn has ended, as
+    /// `wait` reports it, and not while the turn runs.
+    #[test]
+    fn a_reply_without_a_phase_is_final_once_the_turn_ended() {
+        let phases = |status: &str| {
+            let raw = json!({"id": "t1", "status": status, "items": [
+                {"type": "agentMessage", "id": "m1", "text": "Looking."},
+                {"type": "agentMessage", "id": "m2", "text": "Done."},
+            ]});
+            let (turn, _) = messages(&[raw]);
+            turn.iter().map(|(_, m)| m.phase).collect::<Vec<_>>()
+        };
+        assert_eq!(phases("completed"), [Phase::Other, Phase::Final]);
+        assert_eq!(phases("inProgress"), [Phase::Other, Phase::Other]);
     }
 }

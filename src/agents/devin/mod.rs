@@ -390,7 +390,7 @@ impl<'a> Devin<'a> {
             w.finish(conn).await
         };
         // `agent-talk stop` reaches the turn through this command, which holds its connection
-        // (docs/behaviour.md#stopping).
+        // (docs/architecture.md#adapters).
         let observed = tokio::select! {
             res = bounded(deadline, observe) => Some(res),
             () = stop_requested(self.store, intent.receipt_id) => None,

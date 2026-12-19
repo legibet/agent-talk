@@ -36,7 +36,7 @@ pub fn text_input(text: &str) -> Value {
 
 /// `thread/resume` params: subscribes the connection to the thread. Turns are excluded;
 /// the newest turn comes back in `initialTurnsPage`, which tells `send` whether the thread
-/// is idle and which turn `steer` targets.
+/// is idle.
 pub fn resume_latest_turn(thread_id: &str) -> Value {
     json!({
         "threadId": thread_id,
@@ -300,7 +300,7 @@ pub enum AgentPhase {
 #[derive(Debug)]
 pub struct ToolCall {
     pub id: String,
-    /// `[kind tool] status input` (docs/behaviour.md#reading-and-waiting).
+    /// `[kind tool] status input` (docs/agents/codex.md#sessions-and-history).
     pub text: String,
     pub completed_at_ms: Option<i64>,
 }
@@ -360,8 +360,7 @@ pub struct Incoming {
 // ---- errors ----
 
 /// Classify a Codex error. `-32600` is reused for several unrelated conditions
-/// (not initialized, missing capability, stale or idle steer, the writer lock), so the
-/// message decides.
+/// (not initialized, missing capability, the writer lock), so the message decides.
 pub fn classify_error(e: &AgentError) -> ErrorCode {
     if e.message.contains("requires experimentalApi") {
         ErrorCode::CapMissing
