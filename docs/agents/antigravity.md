@@ -1,9 +1,9 @@
 # Antigravity CLI
 
 agent-talk runs one `agy -p` process per `new` or `send` and reads history and liveness from
-agy's files. Headless model selection, history, presence locks and SIGINT were rechecked on
-agy 1.6.1. The standalone TUI cases were last checked on 1.5.21. agy updates itself in the
-background, so behaviour can change under an installation.
+agy's files. Headless model selection, history, presence locks, SIGINT, `agy acp` and the shared
+local server were rechecked on agy 1.6.1. The standalone TUI cases were last checked on 1.5.21.
+agy updates itself in the background, so behaviour can change under an installation.
 
 ## Terms of service
 
@@ -24,9 +24,10 @@ turn to its `result` event and exits; stdout is the run log
 `agy -p` embeds its own language server, reachable only with a per-process token its tool
 shells receive. Since 1.6.0, interactive sessions can also attach to a
 [shared local server](https://antigravity.google/blog/agent-view-in-antigravity-cli/) and leave
-turns running after detaching. `-p --server` is refused (`--server is only supported for
-interactive local sessions`), so agent-talk cannot join an interactive session through print
-mode.
+turns running after detaching. No non-interactive interface attaches to it: `-p --server` is
+refused (`--server is only supported for interactive local sessions`), `agy acp` has no such
+flag, and both start their own embedded server even under the `sharedServer` setting. So
+agent-talk cannot join a session the server holds.
 
 `agy models` prints one `<alias>-<effort>\t<name> (<Effort>)` line per combination; `models`
 folds them into the alias, since `--model` takes the alias and `--effort` the level. A line whose
@@ -95,7 +96,8 @@ conversation `RUNNING` while it is idle after a turn. Liveness is therefore the 
 In `ls` a conversation is `running` while an agent-talk child runs its turn or the lock is held
 with status `RUNNING`, and `idle` when the lock is free and the status is not `RUNNING`.
 Otherwise it is `unknown`: a held lock without `RUNNING` is an idle TUI or a turn whose status
-was reset, and a free lock with `RUNNING` is a killed run or a turn in an `agy acp` process.
+was reset, and a free lock with `RUNNING` is a killed run, a turn in an `agy acp` process or a
+turn detached into the shared local server ([Limitations](#limitations)).
 
 ## Sending and turn end
 
@@ -168,21 +170,33 @@ and inherit the variables of whoever launched agy, so it ranks before `CLAUDE_CO
 
 ## Limitations
 
-- agent-talk drives `agy -p` and not `agy acp`, although the ACP server offers steering, a
-  permission request a client can answer, `session/cancel` and `session/list`. Since an
-  `agy acp` process takes no presence lock and ignores one that is held, a conversation
-  agent-talk held over ACP would be invisible to a TUI or another `agy -p`, which would write
-  over it, and agent-talk could not see them either; `agy -p` holds the lock that agy's TUI,
-  its `conversations` commands and agent-talk all read. A new `agy acp` process also forgets the
-  thought level set in an earlier one.
+- agent-talk drives `agy -p` and not `agy acp`. Weighed again on 1.6.1, ACP would add nothing a
+  caller can use and take away what `-p` gives:
+  - An `agy acp` process takes no presence lock and ignores one that is held, so a conversation
+    agent-talk held over ACP would be invisible to a TUI or another `agy -p`, which would write
+    over it; `agy -p` holds the lock that agy's TUI, its `conversations` commands and agent-talk
+    all read.
+  - The turn dies with the ACP process, so the CLI would have to observe every turn to its end
+    and the MCP server keep it, as on Grok in direct mode and Devin. A `-p` run goes on after
+    the command that started it.
+  - A prompt gets no acceptance event and no id for its user step, where `-p` reports the
+    `user_input` step; and there is no run log for a later `wait` to read.
+  - ACP's steer, a second `session/prompt` during a turn, works only on the connection that
+    sent the first, which no later agent-talk command has.
+  - A declined permission request ends the turn as a `-p` denial does, and a new `agy acp`
+    process forgets the thought level set in an earlier one, as `-p` forgets its flags.
+
+  This changes only if agy lets a non-interactive client attach to the shared local server, with
+  turns that outlive the client and a liveness marker for them.
 - A conversation open in someone else's `agy acp` process holds no presence lock. So `send` is
   not refused and can write over that process's steps; `ls` shows the conversation as `unknown`
   from its first turn until the process cancels a turn or exits; and `wait` on a turn that
   process runs reports `unknown`, or `completed` at a reply that is not its last once another
   agy start has reset the status.
-- The presence-lock lifetime for conversations held by the shared local server has not been
-  verified, including after an interactive client detaches. agent-talk detects foreign writers
-  through the on-disk presence lock.
+- The shared local server holds a conversation's presence lock while an interactive client is
+  attached to it, and releases the lock at `/detach` although the turn runs on in the server.
+  Nothing on disk marks such a turn as live but the summary status, so `send` is not refused and
+  writes beside it, and `ls` shows the conversation as `unknown`.
 - A TUI that switched conversations can overwrite steps an agent-talk `send` appended once it
   resumes its cached copy; nothing on disk reveals that copy.
 - After a TUI overwrote steps agent-talk appended, `read` shows the TUI's prompt at such a step
