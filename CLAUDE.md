@@ -57,8 +57,23 @@ a real regression. `tests/live.py` is formatted with `ruff format --line-length 
 
 ## Keeping docs true
 
-- A behaviour change updates the doc that states it, and `skills/agent-talk/SKILL.md` where it
-  states that behaviour, in the same change. README.md is for users and stays short.
+- A behaviour change updates the doc that states it and the caller-facing surfaces (`src/main.rs`
+  help, `skills/agent-talk/SKILL.md`, `src/mcp.rs`, `src/model.rs`) in the same change.
+  `README.md` is for human users and stays short.
+- Caller-facing text serves two independent audiences, kept in parity on caller-observable
+  behaviour:
+  - **CLI (`src/main.rs` `--help` + `skills/agent-talk/SKILL.md`)** is one pair. `--help` states
+    command, argument and default facts as standard CLI help (split option structs when defaults
+    differ between commands). `SKILL.md` covers workflows, caller judgment, silent hazards and
+    `--json` shapes without repeating `--help` flag listings.
+  - **MCP (`src/mcp.rs` + `src/model.rs` doc comments)** is self-contained: MCP callers see
+    neither `--help` nor `SKILL.md`, and every line sits in always-loaded tool context. Put
+    cross-tool workflows and hazards in `INSTRUCTIONS`, per-tool contracts in `description`,
+    parameter defaults and constraints in `*Params`, and output fields in `src/model.rs`, each
+    fact in one layer.
+  - Write literal, accurate technical prose grounded in real caller decisions: state principles
+    over rigid bans, skip instructions agents follow by default, and avoid colloquial phrasing,
+    meta-sentences about the text, or compression that drops conditions.
 - Docs record decisions next to what they govern, with the reason. They state the design and
   the agent behaviour it rests on, not what the code already shows.
 - Comments cite the doc section they rely on, as a repo path with anchor

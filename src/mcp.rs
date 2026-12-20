@@ -80,7 +80,8 @@ If new, fork or send times out or loses its connection, the message may already 
 delivered, and resending can duplicate it: check with wait (using the error's receipt_id when \
 present) or ls and read first. A non-error call can still return a failed or interrupted turn in \
 turn.status, or a completed turn with final_text null when a denied or declined action in \
-approvals stopped the agent.";
+approvals stopped the agent (vibe keeps a status only for a session's latest turn, so an \
+earlier turn reports unknown with its reply).";
 
 #[derive(Clone)]
 pub struct Server {
@@ -143,14 +144,14 @@ struct NewParams {
     full_access: Option<bool>,
     /// Wait for the first turn to end and include `turn` in the result (default false; otherwise pass `receipt.receipt_id` to `wait`).
     wait: Option<bool>,
-    /// Seconds to wait when `wait=true` (default 600). On Grok outside a leader, on Devin and on Vibe, this timeout cancels the turn; use `wait=false` plus `wait` for long turns.
+    /// Seconds to wait when `wait=true` (default 600). On Grok outside a leader, Devin and Vibe, this timeout cancels the turn; use `wait=false` plus `wait` for long turns.
     timeout_s: Option<u64>,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct ForkParams {
-    /// Handle (`<agent>:<id>`) of the session to copy. Only read, so it may belong to the user or have a turn running; an unfinished turn is copied up to what was already saved and does not continue in the fork. On `vibe` the source must not be open in any process (`E_FOREIGN_LIVE` or `E_LOCKED` otherwise).
+    /// Handle (`<agent>:<id>`) of the session to copy. Only read, so it may belong to the user or (except on `vibe`) be open or have a turn running; `vibe` refuses a source open in any process (`E_FOREIGN_LIVE` or `E_LOCKED`) and copies messages without tool calls. An unfinished turn is copied up to what was already saved and does not continue in the fork.
     handle: String,
     /// The first message. The fork knows only the source session's copied history, so include whatever else the task needs.
     prompt: String,
@@ -158,7 +159,7 @@ struct ForkParams {
     model: Option<String>,
     /// Session title shown by `ls` (defaults to the agent's title for a fork).
     name: Option<String>,
-    /// Effort value for the model, from `models` where listed (defaults to the source's effort on `grok`, `pi`, and `opencode` and `vibe` without `model`; otherwise the agent's setting).
+    /// Effort value for the model, from `models` where listed (defaults to the source's effort on `grok` and `pi`, and on `opencode` and `vibe` without `model`; otherwise the agent's setting).
     effort: Option<String>,
     /// Allow file edits, commands and network access without approval prompts (user deny rules on OpenCode and ask rules on Grok still apply). Defaults to false (not inherited from the source); unattended approval requests are denied or declined.
     full_access: Option<bool>,
@@ -200,7 +201,7 @@ struct SendParams {
     full_access: Option<bool>,
     /// Wait for the turn to end and include `turn` in the result (default false; otherwise pass `receipt.receipt_id` to `wait`).
     wait: Option<bool>,
-    /// Seconds to wait when `wait=true` (default 600). On Grok outside a leader, on Devin and on Vibe, this timeout cancels the turn; use `wait=false` plus `wait` for long turns on sessions `agent-talk` started.
+    /// Seconds to wait when `wait=true` (default 600). On Grok outside a leader, Devin and Vibe, this timeout cancels the turn; use `wait=false` plus `wait` for long turns on sessions `agent-talk` started.
     timeout_s: Option<u64>,
 }
 

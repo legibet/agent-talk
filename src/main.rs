@@ -78,8 +78,8 @@ struct ForkSettingsOpts {
     #[arg(long)]
     model: Option<String>,
     /// Reasoning effort for the model (listed by models where available); default: the
-    /// source's effort on grok, pi, and opencode and vibe without --model, otherwise the
-    /// agent's setting.
+    /// source's effort on grok and pi, and on opencode and vibe without --model;
+    /// otherwise the agent's setting.
     #[arg(long)]
     effort: Option<String>,
     /// Allow file edits, commands and network access without approval prompts; default:
@@ -130,7 +130,7 @@ struct WaitOpts {
     /// Wait for the turn to end and print its status and reply (turn.final_text with --json).
     #[arg(long)]
     wait: bool,
-    /// Seconds to wait with --wait. On Grok outside a leader, on Devin and on Vibe, this
+    /// Seconds to wait with --wait. On Grok outside a leader, Devin and Vibe, this
     /// timeout cancels the turn.
     #[arg(long, default_value_t = DEFAULT_TIMEOUT.as_secs())]
     timeout: u64,

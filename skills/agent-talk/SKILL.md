@@ -90,11 +90,11 @@ agent-talk fork <handle> "<prompt>" --wait
 when a side question, an alternative approach or parallel follow-ups need context the session has
 already built without adding turns to the source session.
 
-The source session is only read, so it can belong to the user or have a turn running. An
-unfinished turn in the source is copied only up to what was already saved and does not continue in
-the fork; wait for it to finish first if the fork needs its result. Vibe forks only a session
-that no process has open (`E_FOREIGN_LIVE` or `E_LOCKED` otherwise) and copies its messages
-without tool calls.
+The source session is only read, so it can belong to the user or (except on Vibe) be open or have
+a turn running; Vibe refuses a source open in any process (`E_FOREIGN_LIVE` or `E_LOCKED`) and
+copies messages without tool calls. An unfinished turn in the source is copied only up to what was
+already saved and does not continue in the fork; wait for it to finish first if the fork needs its
+result.
 
 The fork is an unattended session started by agent-talk in the source's working directory, on the
 same files (only the history is copied), with its own handle for `send`, `wait` and `stop`. It does
