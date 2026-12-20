@@ -33,7 +33,7 @@ use tokio_util::task::TaskTracker;
 const INSTRUCTIONS: &str = "\
 Tools for sending messages to local agent sessions and reading their replies. The agents are \
 codex (Codex), claude (Claude Code), opencode (OpenCode), grok (Grok CLI), antigravity \
-(Antigravity CLI), pi and devin (Devin CLI). A session is identified by a handle, <agent>:<id>, \
+(Antigravity CLI), pi, devin (Devin CLI) and vibe (Mistral Vibe). A session is identified by a handle, <agent>:<id>, \
 which new, fork and ls return. agent-talk connects to running shared services (Codex daemon, \
 OpenCode service, Grok leader) without starting them.
 
@@ -92,7 +92,7 @@ pub struct Server {
     /// `_meta` (docs/behaviour.md#provenance-and-hops). Grok's goes first because Claude's
     /// is also inherited by every shell command.
     env: Option<Caller>,
-    /// The operations running, including the Grok and Devin turns kept after their call
+    /// The operations running, including the Grok, Devin and Vibe turns kept after their call
     /// returned; the server exits once they have ended (docs/behaviour.md#mcp-server).
     tasks: TaskTracker,
     tool_router: ToolRouter<Self>,
@@ -101,7 +101,7 @@ pub struct Server {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct ModelsParams {
-    /// `codex`, `claude`, `opencode`, `grok`, `antigravity`, `pi` or `devin`.
+    /// `codex`, `claude`, `opencode`, `grok`, `antigravity`, `pi`, `devin` or `vibe`.
     agent: String,
     /// Filter model IDs by a case-insensitive substring.
     query: Option<String>,
@@ -114,7 +114,7 @@ struct ModelsParams {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct LsParams {
-    /// Filter by agent: `codex`, `claude`, `opencode`, `grok`, `antigravity`, `pi` or `devin`. Lists all agents when omitted.
+    /// Filter by agent: `codex`, `claude`, `opencode`, `grok`, `antigravity`, `pi`, `devin` or `vibe`. Lists all agents when omitted.
     agent: Option<String>,
     /// Only sessions in this directory, given as an absolute path.
     cwd: Option<String>,
@@ -127,7 +127,7 @@ struct LsParams {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct NewParams {
-    /// `codex`, `claude`, `opencode`, `grok`, `antigravity`, `pi` or `devin`.
+    /// `codex`, `claude`, `opencode`, `grok`, `antigravity`, `pi`, `devin` or `vibe`.
     agent: String,
     /// Working directory of the session, given as an absolute path.
     cwd: String,
@@ -143,14 +143,14 @@ struct NewParams {
     full_access: Option<bool>,
     /// Wait for the first turn to end and include `turn` in the result (default false; otherwise pass `receipt.receipt_id` to `wait`).
     wait: Option<bool>,
-    /// Seconds to wait when `wait=true` (default 600). On Grok outside a leader and on Devin, this timeout cancels the turn; use `wait=false` plus `wait` for long turns.
+    /// Seconds to wait when `wait=true` (default 600). On Grok outside a leader, on Devin and on Vibe, this timeout cancels the turn; use `wait=false` plus `wait` for long turns.
     timeout_s: Option<u64>,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct ForkParams {
-    /// Handle (`<agent>:<id>`) of the session to copy. Only read, so it may belong to the user or have a turn running; an unfinished turn is copied up to what was already saved and does not continue in the fork.
+    /// Handle (`<agent>:<id>`) of the session to copy. Only read, so it may belong to the user or have a turn running; an unfinished turn is copied up to what was already saved and does not continue in the fork. On `vibe` the source must not be open in any process (`E_FOREIGN_LIVE` or `E_LOCKED` otherwise).
     handle: String,
     /// The first message. The fork knows only the source session's copied history, so include whatever else the task needs.
     prompt: String,
@@ -158,19 +158,19 @@ struct ForkParams {
     model: Option<String>,
     /// Session title shown by `ls` (defaults to the agent's title for a fork).
     name: Option<String>,
-    /// Effort value for the model, from `models` where listed (defaults to the source's effort on `grok`, `pi`, and `opencode` without `model`; otherwise the agent's setting).
+    /// Effort value for the model, from `models` where listed (defaults to the source's effort on `grok`, `pi`, and `opencode` and `vibe` without `model`; otherwise the agent's setting).
     effort: Option<String>,
     /// Allow file edits, commands and network access without approval prompts (user deny rules on OpenCode and ask rules on Grok still apply). Defaults to false (not inherited from the source); unattended approval requests are denied or declined.
     full_access: Option<bool>,
     /// Wait for the first turn to end and include `turn` in the result (default false; otherwise pass `receipt.receipt_id` to `wait`).
     wait: Option<bool>,
-    /// Seconds to wait when `wait=true` (default 600). On Grok outside a leader, this timeout cancels the turn; use `wait=false` plus `wait` for long turns.
+    /// Seconds to wait when `wait=true` (default 600). On Grok outside a leader and on Vibe, this timeout cancels the turn; use `wait=false` plus `wait` for long turns.
     timeout_s: Option<u64>,
 }
 
 /// What `new` and `send` wait for: with wait=true the end of the turn, until the timeout;
 /// otherwise the acceptance of the message, with a keeper for a turn that needs agent-talk
-/// until it ends (Grok, Devin): its outcome arrives on the receiver at acceptance,
+/// until it ends (Grok, Devin, Vibe): its outcome arrives on the receiver at acceptance,
 /// and the turn goes on in the server (docs/behaviour.md#mcp-server).
 fn wait_for(wait: Option<bool>, timeout_s: Option<u64>) -> (Wait, oneshot::Receiver<Outcome>) {
     let (keeper, kept) = oneshot::channel();
@@ -200,7 +200,7 @@ struct SendParams {
     full_access: Option<bool>,
     /// Wait for the turn to end and include `turn` in the result (default false; otherwise pass `receipt.receipt_id` to `wait`).
     wait: Option<bool>,
-    /// Seconds to wait when `wait=true` (default 600). On Grok outside a leader and on Devin, this timeout cancels the turn; use `wait=false` plus `wait` for long turns on sessions `agent-talk` started.
+    /// Seconds to wait when `wait=true` (default 600). On Grok outside a leader, on Devin and on Vibe, this timeout cancels the turn; use `wait=false` plus `wait` for long turns on sessions `agent-talk` started.
     timeout_s: Option<u64>,
 }
 
@@ -477,7 +477,7 @@ impl Server {
         title = "Fork session",
         output_schema = schema_for_type::<Outcome>(),
         annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false),
-        description = "Start a new session from a copy of another session's history and send its first message, leaving the source session unchanged (supported on codex, claude, opencode, grok and pi; E_UNSUPPORTED on antigravity and devin). Use it for a side question, an alternative approach or parallel follow-ups that need the source session's context. The fork runs unattended in the source's working directory, on the same files (only the history is copied). Returns the new session's handle and receipt, plus turn (with the reply in turn.final_text) and approvals when wait=true."
+        description = "Start a new session from a copy of another session's history and send its first message, leaving the source session unchanged (supported on codex, claude, opencode, grok, pi and vibe; E_UNSUPPORTED on antigravity and devin). Use it for a side question, an alternative approach or parallel follow-ups that need the source session's context. The fork runs unattended in the source's working directory, on the same files (only the history is copied). Returns the new session's handle and receipt, plus turn (with the reply in turn.final_text) and approvals when wait=true."
     )]
     async fn fork(
         &self,

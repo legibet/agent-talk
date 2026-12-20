@@ -397,8 +397,8 @@ pub struct Message {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub from: Option<Caller>,
     /// When the message was written, ISO 8601.
-    // Claude, Grok (`updates.jsonl`), Antigravity, pi: the transcript line. OpenCode, Devin:
-    // the message's time. Codex: the item's start for a prompt and its end for a reply or
+    // Claude, Grok (`updates.jsonl`), Antigravity, pi: the transcript line. OpenCode, Devin,
+    // Vibe: the message's time. Codex: the item's start for a prompt and its end for a reply or
     // tool call, else the turn's (docs/agents/codex.md#sessions-and-history).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timestamp: Option<String>,

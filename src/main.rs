@@ -78,8 +78,8 @@ struct ForkSettingsOpts {
     #[arg(long)]
     model: Option<String>,
     /// Reasoning effort for the model (listed by models where available); default: the
-    /// source's effort on grok, pi, and opencode without --model, otherwise the agent's
-    /// setting.
+    /// source's effort on grok, pi, and opencode and vibe without --model, otherwise the
+    /// agent's setting.
     #[arg(long)]
     effort: Option<String>,
     /// Allow file edits, commands and network access without approval prompts; default:
@@ -130,8 +130,8 @@ struct WaitOpts {
     /// Wait for the turn to end and print its status and reply (turn.final_text with --json).
     #[arg(long)]
     wait: bool,
-    /// Seconds to wait with --wait. On Grok outside a leader and on Devin, this timeout
-    /// cancels the turn.
+    /// Seconds to wait with --wait. On Grok outside a leader, on Devin and on Vibe, this
+    /// timeout cancels the turn.
     #[arg(long, default_value_t = DEFAULT_TIMEOUT.as_secs())]
     timeout: u64,
 }
@@ -175,7 +175,7 @@ enum Cmd {
     Status,
     /// List an agent's model IDs and their effort values, sorted by ID.
     Models {
-        /// codex, claude, opencode, grok, antigravity, pi or devin.
+        /// codex, claude, opencode, grok, antigravity, pi, devin or vibe.
         agent: String,
         /// Case-insensitive substring filter on model ID.
         query: Option<String>,
@@ -188,7 +188,7 @@ enum Cmd {
     },
     /// List sessions, newest first per agent.
     Ls {
-        /// Filter by agent: codex, claude, opencode, grok, antigravity, pi or devin.
+        /// Filter by agent: codex, claude, opencode, grok, antigravity, pi, devin or vibe.
         #[arg(long)]
         agent: Option<String>,
         /// Only sessions in this working directory.
@@ -206,7 +206,7 @@ enum Cmd {
     },
     /// Start a session with a first message; prints its handle and a receipt.
     New {
-        /// codex, claude, opencode, grok, antigravity, pi or devin.
+        /// codex, claude, opencode, grok, antigravity, pi, devin or vibe.
         agent: String,
         /// The first message.
         prompt: String,
@@ -224,7 +224,7 @@ enum Cmd {
         sender: SenderOpts,
     },
     /// Start a session from a copy of another session's history in the same directory and
-    /// send a first message, leaving the source unchanged (codex, claude, opencode, grok, pi).
+    /// send a first message, leaving the source unchanged (codex, claude, opencode, grok, pi, vibe).
     Fork {
         /// Handle (<agent>:<id>) of the session to copy.
         handle: String,

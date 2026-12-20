@@ -288,9 +288,10 @@ pub async fn send(store: &Store, a: SendArgs) -> Result<Outcome> {
         e
     });
     // A message the agent took, or may have taken, carried the change to the session. Where
-    // a change is a request of its own (OpenCode, Grok, Devin), the adapter has already stored
-    // each value the agent accepted, which stays when the message is refused; that value, or
-    // one a later send stored while this one waited, is kept (docs/behaviour.md#settings).
+    // a change is a request of its own (OpenCode, Grok, Devin, Vibe's full access), the adapter
+    // has already stored each value the agent accepted, which stays when the message is
+    // refused; that value, or one a later send stored while this one waited, is kept
+    // (docs/behaviour.md#settings).
     let refused = matches!(&res, Err(e) if e.receipt.as_ref().is_none_or(|r| r.state == ReceiptState::Rejected));
     if !refused
         && let Some(read) = &current

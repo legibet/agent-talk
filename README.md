@@ -3,7 +3,7 @@
 agent-talk lets an agent talk with another agent. It can start a session, continue or fork an
 existing one, wait for a reply, read a conversation and stop a turn. It exposes plain CLI
 commands and MCP tools with no built-in orchestrator, supporting Codex, Claude Code, OpenCode,
-Grok CLI, Antigravity CLI, pi and Devin CLI.
+Grok CLI, Antigravity CLI, pi, Devin CLI and Mistral Vibe.
 
 agent-talk uses each agent's official interface and works directly on the agent's own sessions. It
 runs no daemon, installs no hooks and edits no agent configuration. Each command connects to the
@@ -37,6 +37,7 @@ the agent.
 | [Antigravity CLI](docs/agents/antigravity.md) | None                                                   | No                                     |
 | [pi](docs/agents/pi.md)                       | None                                                   | Separate branch (not shown in the TUI) |
 | [Devin CLI](docs/agents/devin.md)             | None                                                   | No                                     |
+| [Mistral Vibe](docs/agents/vibe.md)           | None                                                   | No                                     |
 
 agent-talk connects to a running daemon, service or leader when present, and never starts one
 itself. Run `agent-talk status` to check what is available on your machine.

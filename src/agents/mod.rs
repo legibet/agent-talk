@@ -10,6 +10,7 @@ pub mod history;
 pub mod lifecycle;
 pub mod opencode;
 pub mod pi;
+pub mod vibe;
 
 use self::history::{ReadPage, ReadQuery};
 use crate::model::{Caller, CallerKind, Error, ErrorCode, Model, Outcome, Page, Result, Session};
@@ -55,10 +56,11 @@ pub enum Adapter<'a> {
     Antigravity(antigravity::Antigravity<'a>),
     Pi(pi::Pi<'a>),
     Devin(devin::Devin<'a>),
+    Vibe(vibe::Vibe<'a>),
 }
 
 impl<'a> Adapter<'a> {
-    pub fn all(store: &'a Store) -> [Adapter<'a>; 7] {
+    pub fn all(store: &'a Store) -> [Adapter<'a>; 8] {
         [
             Adapter::Codex(codex::Codex::new(store)),
             Adapter::Claude(claude::Claude::new(store)),
@@ -67,6 +69,7 @@ impl<'a> Adapter<'a> {
             Adapter::Antigravity(antigravity::Antigravity::new(store)),
             Adapter::Pi(pi::Pi::new(store)),
             Adapter::Devin(devin::Devin::new(store)),
+            Adapter::Vibe(vibe::Vibe::new(store)),
         ]
     }
 
@@ -78,7 +81,7 @@ impl<'a> Adapter<'a> {
                 Error::new(
                     ErrorCode::Unsupported,
                     format!(
-                        "agent {name} is not supported (codex, claude, opencode, grok, antigravity, pi, devin)"
+                        "agent {name} is not supported (codex, claude, opencode, grok, antigravity, pi, devin, vibe)"
                     ),
                 )
             })
@@ -93,6 +96,7 @@ impl<'a> Adapter<'a> {
             Adapter::Antigravity(_) => "antigravity",
             Adapter::Pi(_) => "pi",
             Adapter::Devin(_) => "devin",
+            Adapter::Vibe(_) => "vibe",
         }
     }
 }
@@ -107,6 +111,7 @@ impl Agent for Adapter<'_> {
             Adapter::Antigravity(p) => p.status().await,
             Adapter::Pi(p) => p.status().await,
             Adapter::Devin(p) => p.status().await,
+            Adapter::Vibe(p) => p.status().await,
         }
     }
 
@@ -119,6 +124,7 @@ impl Agent for Adapter<'_> {
             Adapter::Antigravity(p) => p.models().await,
             Adapter::Pi(p) => p.models().await,
             Adapter::Devin(p) => p.models().await,
+            Adapter::Vibe(p) => p.models().await,
         }
     }
 
@@ -136,6 +142,7 @@ impl Agent for Adapter<'_> {
             Adapter::Antigravity(p) => p.list(filter, limit, cursor).await,
             Adapter::Pi(p) => p.list(filter, limit, cursor).await,
             Adapter::Devin(p) => p.list(filter, limit, cursor).await,
+            Adapter::Vibe(p) => p.list(filter, limit, cursor).await,
         }
     }
 
@@ -148,6 +155,7 @@ impl Agent for Adapter<'_> {
             Adapter::Antigravity(p) => p.start(req, wait).await,
             Adapter::Pi(p) => p.start(req, wait).await,
             Adapter::Devin(p) => p.start(req, wait).await,
+            Adapter::Vibe(p) => p.start(req, wait).await,
         }
     }
 
@@ -160,6 +168,7 @@ impl Agent for Adapter<'_> {
             Adapter::Antigravity(p) => p.send(id, req, wait).await,
             Adapter::Pi(p) => p.send(id, req, wait).await,
             Adapter::Devin(p) => p.send(id, req, wait).await,
+            Adapter::Vibe(p) => p.send(id, req, wait).await,
         }
     }
 
@@ -172,6 +181,7 @@ impl Agent for Adapter<'_> {
             Adapter::Antigravity(p) => p.read(id, q).await,
             Adapter::Pi(p) => p.read(id, q).await,
             Adapter::Devin(p) => p.read(id, q).await,
+            Adapter::Vibe(p) => p.read(id, q).await,
         }
     }
 
@@ -184,6 +194,7 @@ impl Agent for Adapter<'_> {
             Adapter::Antigravity(p) => p.wait(id, target, deadline).await,
             Adapter::Pi(p) => p.wait(id, target, deadline).await,
             Adapter::Devin(p) => p.wait(id, target, deadline).await,
+            Adapter::Vibe(p) => p.wait(id, target, deadline).await,
         }
     }
 
@@ -196,6 +207,7 @@ impl Agent for Adapter<'_> {
             Adapter::Antigravity(p) => p.stop(id, target).await,
             Adapter::Pi(p) => p.stop(id, target).await,
             Adapter::Devin(p) => p.stop(id, target).await,
+            Adapter::Vibe(p) => p.stop(id, target).await,
         }
     }
 }
@@ -205,7 +217,7 @@ pub enum Wait {
     /// The end of the turn, until the deadline passes.
     Turn(Instant),
     /// The agent's acceptance of the message. On agents whose turn needs the command's
-    /// connection until it ends (Grok, Devin; docs/behaviour.md#sending) the command observes it
+    /// connection until it ends (Grok, Devin, Vibe; docs/behaviour.md#sending) the command observes it
     /// to its end all the same; given a keeper (the MCP server, docs/behaviour.md#mcp-server),
     /// the adapter sends it the outcome once the message is accepted and goes on observing in
     /// the background.
@@ -339,8 +351,8 @@ pub struct StartRequest<'a> {
     pub message: Outgoing<'a>,
     /// Title the agent stores for the session (Codex `thread/name/set`, Claude `--name`,
     /// OpenCode `title`, Grok `_x.ai/session/rename`, pi `--name`, Devin
-    /// `_cognition.ai/session/rename`; Antigravity has none and refuses it); `ls` shows it as
-    /// `name`.
+    /// `_cognition.ai/session/rename`, Vibe `title`; Antigravity has none and refuses it); `ls`
+    /// shows it as `name`.
     pub name: Option<&'a str>,
     pub settings: &'a Settings,
 }

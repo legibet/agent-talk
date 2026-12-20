@@ -1,13 +1,13 @@
 ---
 name: agent-talk
-description: Message local sessions of Codex, Claude Code, OpenCode, Grok, Antigravity, pi and Devin through the agent-talk CLI. Use it to delegate a task or review, continue, fork or steer an existing session, read what a session did, or stop a turn you started.
+description: Message local sessions of Codex, Claude Code, OpenCode, Grok, Antigravity, pi, Devin and Vibe through the agent-talk CLI. Use it to delegate a task or review, continue, fork or steer an existing session, read what a session did, or stop a turn you started.
 ---
 
 # agent-talk
 
 agent-talk sends messages to other agents' sessions on this machine (`codex`, `claude`, `opencode`,
-`grok`, `antigravity`, `pi` and `devin`) and reads their replies. A session is identified by a
-handle, `<agent>:<id>`, returned by `new`, `fork` or `ls`. Every command accepts `--json`; run
+`grok`, `antigravity`, `pi`, `devin` and `vibe`) and reads their replies. A session is identified by
+a handle, `<agent>:<id>`, returned by `new`, `fork` or `ls`. Every command accepts `--json`; run
 `agent-talk <command> --help` for full options and defaults.
 
 ## Start a session
@@ -63,12 +63,12 @@ While a turn is running in the session:
 
 A session open in another client accepts messages when that client shares it with agent-talk: a
 Codex TUI on the shared app-server daemon, any OpenCode client, or a Grok TUI using the leader.
-Other live clients, including Claude Code, Antigravity and Devin TUIs, cause `E_FOREIGN_LIVE`
+Other live clients, including Claude Code, Antigravity, Devin and Vibe TUIs, cause `E_FOREIGN_LIVE`
 until they release the session, and user-started Devin sessions in `normal` or `autonomous` mode are
 refused with `E_UNSUPPORTED`. In user-started sessions, agent-talk never approves requests: shared
-services leave prompts for the user, while headless Claude and Antigravity runs deny unapproved
-actions themselves. On a user-started Devin session, pass `--wait` so an unanswered prompt
-eventually times out instead of holding the session lock.
+services leave prompts for the user, while headless Claude and Antigravity runs and Vibe deny
+unapproved actions themselves. On a user-started Devin session, pass `--wait` so an unanswered
+prompt eventually times out instead of holding the session lock.
 
 Some active clients cannot be detected, so `send` to a session they hold is not refused:
 
@@ -86,13 +86,15 @@ agent-talk fork <handle> "<prompt>" --wait
 ```
 
 `fork` starts a new session from a copy of `<handle>`'s history and sends `<prompt>` (`codex`,
-`claude`, `opencode`, `grok` and `pi`; `E_UNSUPPORTED` on `antigravity` and `devin`). Use it when
-a side question, an alternative approach or parallel follow-ups need context the session has
+`claude`, `opencode`, `grok`, `pi` and `vibe`; `E_UNSUPPORTED` on `antigravity` and `devin`). Use it
+when a side question, an alternative approach or parallel follow-ups need context the session has
 already built without adding turns to the source session.
 
 The source session is only read, so it can belong to the user or have a turn running. An
 unfinished turn in the source is copied only up to what was already saved and does not continue in
-the fork; wait for it to finish first if the fork needs its result.
+the fork; wait for it to finish first if the fork needs its result. Vibe forks only a session
+that no process has open (`E_FOREIGN_LIVE` or `E_LOCKED` otherwise) and copies its messages
+without tool calls.
 
 The fork is an unattended session started by agent-talk in the source's working directory, on the
 same files (only the history is copied), with its own handle for `send`, `wait` and `stop`. It does
@@ -112,7 +114,7 @@ the message is accepted, then retrieve each result:
 agent-talk wait <handle> --receipt <receipt-id>
 ```
 
-When starting or queueing a turn on Grok or Devin, `new`, `fork` and `send` run until the turn
+When starting or queueing a turn on Grok, Devin or Vibe, `new`, `fork` and `send` run until the turn
 ends even without `--wait`, and include the reply only with `--wait`. For parallel CLI work with
 them, run each command as a separate background job with `--wait`.
 
@@ -125,20 +127,21 @@ for `wait --turn`); on Claude, the session stays `E_LOCKED` for `send` until the
 exits.
 
 Exit code 0 can still accompany a failed turn. The turn status reports `completed`, `failed`,
-`interrupted` or `unknown`; a reply from an unfinished or failed turn may be partial. Each `approval
-declined`, `approval denied` or `approval cancelled` line identifies an action that did not run.
-When such an action stopped the agent, the turn can report `completed` with no reply.
+`interrupted` or `unknown`; a reply from an unfinished or failed turn may be partial. Vibe keeps a
+status only for a session's latest turn, so an earlier turn reports `unknown` with its reply. Each
+`approval declined`, `approval denied` or `approval cancelled` line identifies an action that did
+not run. When such an action stopped the agent, the turn can report `completed` with no reply.
 
 Exit code 3 means a timeout or an interrupt (Ctrl-C, or SIGTERM when a background job is stopped)
 left the outcome unknown; exit code 4 reports a transport failure, which can occur before or after
 delivery. Resending may duplicate the message, so check the outcome first: pass the error's receipt
 to `wait --receipt` when present, or use `ls --json` (`owned: true` marks sessions `new` or `fork`
 created) and `read` when no receipt was printed. When `new`, `fork` or `send` times out or is
-interrupted, Grok outside a leader and Devin cancel the turn, whereas other agents leave it running;
-`wait` reports how it ended in both cases. An accepted Grok `--steer` receipt left before its joined
-turn was seen cannot be waited on; use `read` instead. A sandbox that blocks local sockets,
-localhost HTTP or `~/.agent-talk` can fail with `E_TRANSPORT` or `E_NO_DAEMON` even when the service
-is running.
+interrupted, Grok outside a leader, Devin and Vibe cancel the turn, whereas other agents leave it
+running; `wait` reports how it ended in both cases. An accepted Grok `--steer` receipt left before
+its joined turn was seen cannot be waited on; use `read` instead. A sandbox that blocks local
+sockets, localhost HTTP or `~/.agent-talk` can fail with `E_TRANSPORT` or `E_NO_DAEMON` even when
+the service is running.
 
 ## Stop a turn
 

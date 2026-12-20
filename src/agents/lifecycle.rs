@@ -28,8 +28,8 @@ pub enum ApprovalPolicy {
     /// once agent-talk cancels the turn itself (Grok in direct mode, Devin).
     Observe,
     /// Decline, never accept: Codex answers `decline`, OpenCode `reject` with a message,
-    /// Claude gets `--permission-prompts none`, Grok and Devin `reject_once`; Antigravity and
-    /// pi have nothing to answer. Sessions agent-talk started, where nobody else would answer.
+    /// Claude gets `--permission-prompts none`, Grok and Devin `reject_once`; Antigravity, pi
+    /// and Vibe have nothing to answer. Sessions agent-talk started, where nobody else would answer.
     Deny,
 }
 
@@ -131,7 +131,7 @@ pub fn not_started_here(handle: &str, turn_id: &str) -> Error {
 }
 
 /// `agent-talk stop` for a turn that needs the connection of the command that sent it (Grok
-/// in direct mode, Devin; docs/behaviour.md#stopping): leave the request for that command,
+/// in direct mode, Devin, Vibe; docs/behaviour.md#stopping): leave the request for that command,
 /// which cancels the turn once it reads it (`stop_requested`), and return once its agent
 /// child is gone. `false` when no child holds the turn; nothing is asked then.
 pub async fn request_stop(store: &Store, receipt_id: &str) -> Result<bool> {
@@ -144,7 +144,7 @@ pub async fn request_stop(store: &Store, receipt_id: &str) -> Result<bool> {
 }
 
 /// Resolves once `agent-talk stop` asked for the turn of `receipt_id` to end. The command
-/// that holds a Grok or Devin turn races its observation against this; the request comes
+/// that holds a Grok, Devin or Vibe turn races its observation against this; the request comes
 /// from another process, so the store is polled (docs/architecture.md#adapters).
 pub async fn stop_requested(store: &Store, receipt_id: &str) {
     loop {
