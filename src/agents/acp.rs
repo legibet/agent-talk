@@ -1,5 +1,6 @@
 //! An agent child speaking ACP (`grok agent … stdio`, `devin acp`): line-delimited
-//! JSON-RPC 2.0 on its stdin/stdout.
+//! JSON-RPC 2.0 on its stdin/stdout. Vibe's app server uses the same framing for a protocol
+//! of its own, so its adapter takes the connection without the ACP handshake (`connect`).
 //!
 //! One reader task resolves responses to our requests (by id) and queues the rest in
 //! arrival order: notifications and server-to-client requests such as
@@ -66,7 +67,7 @@ struct Pending {
 
 /// What the connection, the reader and the stderr task share.
 struct Shared {
-    /// The agent's name in error messages (`grok agent`, `devin acp`).
+    /// The agent's name in error messages (`grok agent`, `devin acp`, `vibe-app-server`).
     agent: &'static str,
     pending: Mutex<Pending>,
     /// The tail of the child's stderr, for error messages.
@@ -136,7 +137,7 @@ impl Future for Response {
 }
 
 pub struct Conn {
-    /// The `initialize` response (Grok: `_meta.modelState` lists the account's models).
+    /// The ACP `initialize` response (Grok: `_meta.modelState` lists the account's models).
     pub init: Value,
     child: Child,
     stdin: tokio::sync::Mutex<Option<ChildStdin>>,
@@ -154,10 +155,26 @@ impl Drop for Conn {
     }
 }
 
+/// Spawn `cmd` and run the ACP `initialize` handshake.
+pub async fn spawn(cmd: Command, agent: &'static str) -> Result<Conn> {
+    let mut conn = connect(cmd, agent)?;
+    conn.init = conn
+        .request(
+            "initialize",
+            json!({
+                "protocolVersion": 1,
+                "clientCapabilities": {"fs": {"readTextFile": false, "writeTextFile": false}, "terminal": false},
+                "clientInfo": {"name": "agent-talk", "version": env!("CARGO_PKG_VERSION")},
+            }),
+        )
+        .await?;
+    Ok(conn)
+}
+
 /// Spawn `cmd`, the agent's command prepared by the adapter (program, arguments, cwd,
-/// environment, from `child::agent_cmd`), and run the ACP `initialize` handshake. `agent`
-/// names it in errors.
-pub async fn spawn(mut cmd: Command, agent: &'static str) -> Result<Conn> {
+/// environment, from `child::agent_cmd`), with its stdio as a JSON-RPC connection; the
+/// handshake is the caller's. `agent` names it in errors.
+pub fn connect(mut cmd: Command, agent: &'static str) -> Result<Conn> {
     // Its own process group, so that Ctrl-C reaches agent-talk, which then ends the
     // turn itself; kill_on_drop for a command that unwinds without closing.
     let mut child = cmd
@@ -192,7 +209,7 @@ pub async fn spawn(mut cmd: Command, agent: &'static str) -> Result<Conn> {
     });
     let (tx, events) = mpsc::unbounded_channel();
     let reader = tokio::spawn(read_loop(stdout, Arc::clone(&shared), tx));
-    let mut conn = Conn {
+    Ok(Conn {
         init: Value::Null,
         stdin: tokio::sync::Mutex::new(child.stdin.take()),
         child,
@@ -201,18 +218,7 @@ pub async fn spawn(mut cmd: Command, agent: &'static str) -> Result<Conn> {
         events,
         held: VecDeque::new(),
         reader,
-    };
-    conn.init = conn
-        .request(
-            "initialize",
-            json!({
-                "protocolVersion": 1,
-                "clientCapabilities": {"fs": {"readTextFile": false, "writeTextFile": false}, "terminal": false},
-                "clientInfo": {"name": "agent-talk", "version": env!("CARGO_PKG_VERSION")},
-            }),
-        )
-        .await?;
-    Ok(conn)
+    })
 }
 
 impl Conn {
@@ -304,8 +310,8 @@ impl Conn {
     }
 
     /// Close stdin, which ends the child (Grok in direct mode exits within about two
-    /// seconds, Devin within 0.1 s, and a running turn dies with it), and reap it; killed
-    /// after 10 s.
+    /// seconds, Devin within 0.1 s, Vibe's app server within three; what becomes of a running
+    /// turn is in each agent's doc), and reap it; killed after 10 s.
     pub async fn close(mut self) {
         drop(self.stdin.lock().await.take());
         if tokio::time::timeout(Duration::from_secs(10), self.child.wait())
