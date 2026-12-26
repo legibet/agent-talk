@@ -66,8 +66,8 @@ pub struct Watch<'s> {
 /// How the watched turn ended.
 pub struct End {
     pub turn_id: String,
-    /// `{stopReason, _meta…}`: the `session/prompt` result, or the joined turn's
-    /// `_x.ai/session/prompt_complete`; for a prompt also an error response.
+    /// `{stopReason, _meta}`: the `session/prompt` result, or the same shape made of the
+    /// notification that ended a steer's turn; for a prompt also an error response.
     pub result: Result<Value>,
 }
 
@@ -427,9 +427,10 @@ impl<'s> Watch<'s> {
                 } = &self.kind
                     && params["promptId"].as_str() == Some(joined.as_str())
                 {
+                    // Unlike the prompt's result, it has the detail at the top level.
                     return Ok(Some(End {
                         turn_id: joined.clone(),
-                        result: Ok(params.clone()),
+                        result: Ok(json!({"stopReason": params["stopReason"], "_meta": params})),
                     }));
                 }
             }
@@ -720,6 +721,22 @@ mod tests {
                 Some("DONE. Codeword GAMMA.")
             )
         );
+        // A cancelled turn keeps the reason, which the notification has at its top level.
+        let end = frame(
+            &mut w,
+            "_x.ai/session/prompt_complete",
+            r#"{"sessionId":"$S","promptId":"l1-long-x","stopReason":"cancelled","agentResult":null,"cancelTrigger":"probe"}"#,
+        )
+        .expect("the joined turn ended");
+        let t = w.turn(
+            "grok:s".into(),
+            end.turn_id,
+            &end.result.unwrap(),
+            "b",
+            None,
+        );
+        assert_eq!(t.status, TurnStatus::Interrupted);
+        assert_eq!(t.error.unwrap()["cancelTrigger"], "probe");
     }
 
     /// A steer message that finds no turn running starts a fallback turn, which ends at its
