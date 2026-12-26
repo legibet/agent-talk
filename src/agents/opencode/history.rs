@@ -197,11 +197,14 @@ impl Span {
         } else {
             Some(replies.join("\n\n"))
         };
-        // A failed execution puts its error on the idle row, and can end without an
-        // assistant row (docs/agents/opencode.md#sending-and-turn-end).
-        let error = error(last)
-            .or_else(|| assistants.rev().find_map(error))
-            .cloned();
+        // A successful restart can leave an aborted step in history. A failure can
+        // have only an idle row (docs/agents/opencode.md#sending-and-turn-end).
+        let error = match status {
+            TurnStatus::Completed => None,
+            _ => error(last)
+                .or_else(|| assistants.rev().find_map(error))
+                .cloned(),
+        };
         Some(model::Turn {
             handle: handle(session_id),
             turn_id: id(&self.user).into(),
@@ -272,8 +275,8 @@ fn current_turn(rows: &[Value], whole: bool) -> Option<&[Value]> {
 }
 
 /// For stop, the named message must still be in this turn, and its first input must be
-/// a user message; a fork's notice, which starts nothing, does not count. A shutdown can leave an ambiguous aborted step without an idle row
-/// (docs/agents/opencode.md#limitations).
+/// a user message. A fork notice does not count. A shutdown can leave an ambiguous
+/// aborted step without an idle row (docs/agents/opencode.md#limitations).
 fn starter<'a>(turn: &'a [Value], msg_id: &str) -> Result<Option<&'a str>> {
     if !turn.iter().any(|r| id(r) == msg_id && r["type"] == "user") {
         return Ok(None);
@@ -518,7 +521,12 @@ mod tests {
             json!({"id":"msg_k","time":{"created":6000},"type":"idle","outcome":"succeeded"});
         let span = Span::new(
             user.clone(),
-            vec![interrupted.clone(), later, assistant, idle_later],
+            vec![
+                interrupted.clone(),
+                later,
+                assistant.clone(),
+                idle_later.clone(),
+            ],
         );
         let t = span.turn("ses_x").unwrap();
         assert_eq!(t.status, TurnStatus::Interrupted);
@@ -528,8 +536,17 @@ mod tests {
 
         // Resumed after a service restart: the turn goes on.
         let restart = json!({"id":"msg_s","type":"synthetic","text":"The server restarted…","metadata":{"notice":"restart"}});
-        let span = Span::new(user.clone(), vec![interrupted.clone(), restart]);
+        let span = Span::new(user.clone(), vec![interrupted.clone(), restart.clone()]);
         assert!(!span.undecided_abort() && span.turn("ses_x").is_none());
+        let resumed = Span::new(
+            user.clone(),
+            vec![interrupted.clone(), restart, assistant, idle_later],
+        )
+        .turn("ses_x")
+        .unwrap();
+        assert_eq!(resumed.status, TurnStatus::Completed);
+        assert_eq!(resumed.final_text.as_deref(), Some("one"));
+        assert!(resumed.error.is_none());
 
         // Nothing after the aborted step yet: undecided until nothing runs any more.
         let mut span = Span::new(user, vec![interrupted]);

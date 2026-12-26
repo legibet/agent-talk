@@ -3,7 +3,8 @@
 agent-talk is an HTTP client of the user's background service (`opencode serve --service`),
 shared by every OpenCode client, and follows turns over its SSE event stream. Verified on
 OpenCode 2.4.3. Sending, event filtering, permission rejection and execution outcomes were
-also checked on services 0.0.0-dev-1499 and 0.0.0-dev-1500.
+also checked on services 0.0.0-dev-1499 and 0.0.0-dev-1500. Delivery, steering, forks,
+settings and interrupts were rechecked on 0.0.0-dev-1615.
 
 ## Interface
 
@@ -92,12 +93,11 @@ indicator, and a session waiting on a permission request still counts as running
   one carries its `error` and can have no assistant row (an unknown model). The exception is an
   interrupt with reason `shutdown` (a message-less permission reject, the service going down):
   no `idle`, and the aborted assistant row stays last.
-- A service restart in the middle of a step leaves that assistant row without `finish` and
-  without an error, even when its text had streamed in full. When the service starts again, it
-  writes a `synthetic` row with `metadata.notice: restart`, and the turn goes on in the same
-  execution up to its `idle`. The cut step can hold the whole answer and the resumed step only a
-  short note on it, so the last text of a step that the restart notice directly follows also
-  counts as a reply.
+- A service restart can leave an assistant step unfinished or mark it `aborted`. The service
+  writes a `synthetic` row with `metadata.notice: restart` and continues the execution to its
+  `idle`. If the turn completes, the earlier step's error remains visible in `read --all` and
+  `turn.error` is null. An unfinished step without `finish` can hold the whole answer, so its
+  last text counts as a reply when the restart notice follows it directly.
 - One execution can contain several replies. A user message after an assistant step with
   `finish: stop` starts a new turn. Model, agent and location switches, system rows and
   compaction can appear between the reply and the prompt. The previous turn is already
