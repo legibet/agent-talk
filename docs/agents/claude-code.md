@@ -2,7 +2,8 @@
 
 One `claude -p` process per `new` or `send` runs the turn; history, other processes' turns and
 listings come from Claude's transcripts and `claude agents`. Verified on Claude Code 2.1.333;
-rechecked turn results, background Bash, writer detection and TUI turn endings on 2.1.353.
+rechecked TUI turn endings on 2.1.353 and headless runs, background work, permission
+denials and writer detection on 2.1.358.
 Claude Code updates itself, so behaviour can change under an installation.
 
 ## Interface
@@ -78,10 +79,11 @@ accepted.
   whose `result` has a null `user_message_uuid`.
 - A turn agent-talk ran is decided by its run log. It ends at the `result` whose
   `user_message_uuid` is the input line that `init` listed; a `result` before any `system/init`
-  (a `--resume` of an unknown session) ends it too. When the process is gone without that
-  `result`, the turn is read from the transcript as below, since Claude writes the transcript as
-  the turn goes; where that gives no status, the turn is `failed` when the sending command saw
-  an unsuccessful exit, else `unknown`.
+  (a `--resume` of an unknown session) ends it too. When a failure has no result text,
+  `turn.error.message` carries the first entry of Claude's `errors` array, if present.
+  If the process exits without that `result`, agent-talk checks the transcript, which Claude
+  writes as it runs. If the transcript gives no status, the turn is `failed` when the sending
+  command saw an unsuccessful exit, otherwise `unknown`.
 - A `send` checks liveness before it looks for the transcript, so a session an agent-talk child
   still runs is `E_LOCKED` even before the transcript exists. Claude has written the transcript
   by the time `system/init` arrives.
@@ -135,7 +137,9 @@ turn's `result.permission_denials`, with the tool input. agent-talk records each
 once, from the first report, as kind `permission_denial` with outcome `denied` and the summary
 `denied: [tool_use <tool>] <detail>`, the detail being the event's message or the entry's tool
 input. `send --wait` and `wait` both read the run log up to the turn's `result`, so they report
-the same denials, and denials of a later runtime turn in the same process are not the turn's.
+the same denials. Live denials count only between the input's `system/init` and the next
+`system/init` or the matching `result`. A background sub-agent's notification can start
+another turn and trigger its own denial before Claude emits the first turn's `result`.
 On sessions it started agent-talk adds `--permission-prompts none`, which also
 tells the model not to retry. `--permission-prompt-tool stdio` would block the turn on a
 `control_request` until answered, so it is not used. Full access is `--permission-mode

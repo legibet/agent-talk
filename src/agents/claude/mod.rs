@@ -183,8 +183,11 @@ impl RunWatch {
                 Some(&self.turn_id),
             )?;
         }
-        let denials = self.run.denials(&handle(&self.id), &self.turn_id);
-        for a in denials.into_iter().skip(self.approvals.len()) {
+        for a in self
+            .run
+            .denials(&handle(&self.id), &self.turn_id)
+            .skip(self.approvals.len())
+        {
             record(store, &a);
             self.approvals.push(a);
         }
@@ -816,11 +819,10 @@ impl Agent for Claude<'_> {
                     }
                     // Denials as the log shows them, so a deadline reports those seen so far
                     // (docs/behaviour.md#receipts). The log only grows: each is recorded once.
-                    let denials = run.denials(&h, &turn_id);
-                    for a in denials.get(approvals.len()..).unwrap_or_default() {
-                        record(self.store, a);
+                    for a in run.denials(&h, &turn_id).skip(approvals.len()) {
+                        record(self.store, &a);
+                        approvals.push(a);
                     }
-                    approvals = denials;
                     if run.result.is_some() || pid.is_none() {
                         // This command did not start the process: no exit status.
                         return self.finished(id, r, &turn_id, &run, None).await;

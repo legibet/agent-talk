@@ -86,11 +86,14 @@ impl ResultEvent {
             } else {
                 TurnStatus::Completed
             },
-            // Passed through as claude wrote them.
             error: failed.then(|| {
+                let message = self
+                    .result()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| ev["errors"][0].as_str());
                 json!({
                     "subtype": ev["subtype"],
-                    "message": ev["result"],
+                    "message": message,
                     "api_error_status": ev["api_error_status"],
                     "terminal_reason": ev["terminal_reason"],
                 })
@@ -114,39 +117,31 @@ pub fn decode(line: &str) -> serde_json::Result<StreamEvent> {
     })
 }
 
-/// A tool Claude denied in agent-talk's turn.
-struct Denial {
-    tool_use_id: Option<String>,
-    summary: String,
-    /// The `system/permission_denied` event, or the `result.permission_denials` entry.
-    raw: Value,
+/// A live denial carries a message. The result lists the tool input instead.
+fn denial_summary(raw: &Value) -> String {
+    let tool = raw["tool_name"].as_str().unwrap_or("tool");
+    match raw["message"].as_str() {
+        Some(m) => format!(
+            "denied: {} {}",
+            tool_summary(tool, &Value::Null),
+            first_line(m, 160)
+        ),
+        None => format!("denied: {}", tool_summary(tool, &raw["tool_input"])),
+    }
 }
 
-impl Denial {
-    /// `denied: [tool_use <tool>] <detail>`: the event's message, or the entry's tool input.
-    fn new(raw: Value) -> Denial {
-        let tool = raw["tool_name"].as_str().unwrap_or("tool");
-        let summary = match raw["message"].as_str() {
-            Some(m) => format!(
-                "denied: {} {}",
-                tool_summary(tool, &Value::Null),
-                first_line(m, 160)
-            ),
-            None => format!("denied: {}", tool_summary(tool, &raw["tool_input"])),
-        };
-        Denial {
-            tool_use_id: raw["tool_use_id"].as_str().map(String::from),
-            summary,
-            raw,
-        }
-    }
+#[derive(PartialEq, Eq)]
+enum Origin {
+    Prompt,
+    Runtime,
 }
 
 /// What a run log says about one `claude -p` process and the turn of agent-talk's input line.
 #[derive(Default)]
 pub struct Run {
-    /// A `system/init` was seen, of any turn.
-    init: bool,
+    /// The current turn can be a runtime notification, even before the prompt's
+    /// result arrives (docs/agents/claude-code.md#sending-and-turn-end).
+    current: Option<Origin>,
     /// The input line's uuid, as the `system/init` of its turn lists it: Claude took the
     /// input. A turn runtime input started lists none, and one can come first: the notice
     /// that a background command of the resumed session did not finish
@@ -156,9 +151,8 @@ pub struct Run {
     /// the process, and the turns it starts end in `result` events of their own, which are
     /// not kept (docs/agents/claude-code.md#sending-and-turn-end).
     pub result: Option<ResultEvent>,
-    /// The turn's denials, in the order reported: each `system/permission_denied` before the
-    /// turn's `result`, then the entries of that `result` not reported before.
-    denials: Vec<Denial>,
+    /// Live denials from the prompt's turn, then any others listed in its result.
+    denials: Vec<Value>,
 }
 
 impl Run {
@@ -167,6 +161,9 @@ impl Run {
         let text = std::fs::read_to_string(path).unwrap_or_default();
         for ev in text.lines().filter_map(|l| decode(l).ok()) {
             run.apply(ev);
+            if run.result.is_some() {
+                break;
+            }
         }
         run
     }
@@ -178,24 +175,31 @@ impl Run {
         }
         match ev {
             StreamEvent::Init(init) => {
-                self.init = true;
-                if self.prompt.is_none() {
-                    self.prompt = init.user_message_uuids.into_iter().next();
-                }
+                self.current = Some(match init.user_message_uuids.into_iter().next() {
+                    Some(uuid) => {
+                        self.prompt.get_or_insert(uuid);
+                        Origin::Prompt
+                    }
+                    None => Origin::Runtime,
+                });
             }
-            StreamEvent::PermissionDenied(raw) => self.denials.push(Denial::new(raw)),
+            StreamEvent::PermissionDenied(raw) if self.current == Some(Origin::Prompt) => {
+                self.denials.push(raw);
+            }
             // A `result` before `system/init` ends a run that never started the turn
             // (`--resume` of an unknown session); after it, only the input line's own does.
             StreamEvent::Result(r)
-                if !self.init
-                    || (self.prompt.as_deref())
+                if self.current.is_none()
+                    || self
+                        .prompt
+                        .as_deref()
                         .is_some_and(|p| r.user_message_uuid() == Some(p)) =>
             {
                 for d in r.permission_denials() {
                     let id = d["tool_use_id"].as_str();
-                    if id.is_none() || !self.denials.iter().any(|x| x.tool_use_id.as_deref() == id)
+                    if id.is_none() || !self.denials.iter().any(|x| x["tool_use_id"].as_str() == id)
                     {
-                        self.denials.push(Denial::new(d.clone()));
+                        self.denials.push(d.clone());
                     }
                 }
                 self.result = Some(r);
@@ -216,20 +220,20 @@ impl Run {
     }
 
     /// The turn's denials as approvals (docs/agents/claude-code.md#approvals).
-    pub fn denials(&self, handle: &str, turn_id: &str) -> Vec<Approval> {
-        self.denials
-            .iter()
-            .map(|d| Approval {
+    pub fn denials(&self, handle: &str, turn_id: &str) -> impl Iterator<Item = Approval> {
+        self.denials.iter().map(|raw| {
+            let id = raw["tool_use_id"].as_str();
+            Approval {
                 handle: handle.into(),
                 turn_id: Some(turn_id.into()),
-                item_id: d.tool_use_id.clone(),
-                request_id: json!(d.tool_use_id),
+                item_id: id.map(String::from),
+                request_id: json!(id),
                 kind: "permission_denial".into(),
-                summary: d.summary.clone(),
+                summary: denial_summary(raw),
                 outcome: ApprovalOutcome::Denied,
-                raw: d.raw.clone(),
-            })
-            .collect()
+                raw: raw.clone(),
+            }
+        })
     }
 }
 
@@ -292,7 +296,7 @@ mod tests {
         let mut run = Run::default();
         run.apply(decode(&odd).unwrap());
         assert!(run.started());
-        assert!(run.denials("x", "y").is_empty());
+        assert!(run.denials("x", "y").next().is_none());
         let t = run.result.as_ref().unwrap().turn("x".into(), "y".into());
         assert_eq!(
             (t.status, t.final_text.as_deref()),
@@ -305,14 +309,35 @@ mod tests {
         ));
     }
 
-    /// The turn a background task's completion starts in the same process ends in a later
-    /// `result` of its own; the run keeps the input line's.
+    #[test]
+    fn failed_resume_reports_the_error_without_a_reply() {
+        let mut run = Run::default();
+        let event = r#"{"type":"result","subtype":"error_during_execution","is_error":true,
+            "result":null,"errors":["No conversation found with session ID: s"]}"#;
+        run.apply(decode(event).unwrap());
+        let t = run.result.unwrap().turn("claude:s".into(), "u".into());
+        assert_eq!(t.status, TurnStatus::Failed);
+        assert_eq!(
+            t.error.unwrap()["message"],
+            "No conversation found with session ID: s"
+        );
+        assert!(t.final_text.is_none());
+    }
+
+    /// Claude 2.1.358 can report the background turn's denial before the prompt's result.
     #[test]
     fn runtime_turn_result_is_not_the_runs() {
         let mut run = Run::default();
-        for l in [INIT, RESULT, RUNTIME_INIT, RUNTIME_RESULT] {
+        for l in [
+            INIT,
+            RUNTIME_INIT,
+            PERMISSION_DENIED,
+            RESULT,
+            RUNTIME_RESULT,
+        ] {
             run.apply(decode(l).unwrap());
         }
+        assert!(run.denials("x", "y").next().is_none());
         let t = run.result.unwrap().turn("x".into(), "y".into());
         assert_eq!(
             (t.final_text.as_deref(), t.duration_ms),
@@ -326,7 +351,7 @@ mod tests {
     #[test]
     fn runtime_turn_before_the_input_is_not_the_runs() {
         let mut run = Run::default();
-        for l in [RUNTIME_INIT, RUNTIME_RESULT] {
+        for l in [RUNTIME_INIT, PERMISSION_DENIED, RUNTIME_RESULT] {
             run.apply(decode(l).unwrap());
         }
         assert!(!run.started() && run.result.is_none());
@@ -334,7 +359,8 @@ mod tests {
             run.apply(decode(l).unwrap());
         }
         assert_eq!(run.prompt(), Some("0a5e44e6-19a9-4bf5-8d6d-028c5db679aa"));
-        let t = run.result.unwrap().turn("x".into(), "y".into());
+        let t = run.result.as_ref().unwrap().turn("x".into(), "y".into());
         assert_eq!(t.final_text.as_deref(), Some("started"));
+        assert!(run.denials("x", "y").next().is_none());
     }
 }
