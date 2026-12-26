@@ -48,10 +48,10 @@ T = Path(tempfile.gettempdir()) / f"agent-talk-live-{os.getpid()}"  # the run's 
 GROK_HOME = T / "grok"  # Grok runs in a GROK_HOME of its own, away from the user's settings
 
 CODEX_MODEL = os.environ.get("LIVE_CODEX_MODEL", "gpt-6-luna")
-CLAUDE_MODEL = os.environ.get("LIVE_CLAUDE_MODEL", "sonnet")
+CLAUDE_MODEL = os.environ.get("LIVE_CLAUDE_MODEL", "haiku")
 OPENCODE_MODEL = os.environ.get("LIVE_OPENCODE_MODEL", "deepseek/deepseek-flash")
 GROK_MODEL = os.environ.get("LIVE_GROK_MODEL", "grok-4.7")
-ANTIGRAVITY_MODEL = os.environ.get("LIVE_ANTIGRAVITY_MODEL", "gemini-4-neon")
+ANTIGRAVITY_MODEL = os.environ.get("LIVE_ANTIGRAVITY_MODEL", "gemini-helium")
 PI_MODEL = os.environ.get("LIVE_PI_MODEL", "deepseek/deepseek-flash")
 PI_OTHER_MODEL = os.environ.get("LIVE_PI_OTHER_MODEL", "deepseek/deepseek-v4-pro")
 DEVIN_MODEL = os.environ.get("LIVE_DEVIN_MODEL", "swe-2-1-medium")

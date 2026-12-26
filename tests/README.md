@@ -51,7 +51,7 @@ checks are INCONCLUSIVE where it is denied).
 
 ## Models and setup
 
-Default models are gpt-6-luna, sonnet, deepseek/deepseek-flash, grok-4.7, gemini-4-neon,
+Default models are gpt-6-luna, haiku, deepseek/deepseek-flash, grok-4.7, gemini-helium,
 deepseek/deepseek-flash, `swe-2-1-medium` and `mistral-5-0-nano`; override them with
 `LIVE_CODEX_MODEL`, `LIVE_CLAUDE_MODEL`, `LIVE_OPENCODE_MODEL`, `LIVE_GROK_MODEL`,
 `LIVE_ANTIGRAVITY_MODEL`, `LIVE_PI_MODEL`, `LIVE_DEVIN_MODEL`, `LIVE_VIBE_MODEL`. pi's `settings`
