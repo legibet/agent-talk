@@ -140,23 +140,11 @@ impl<'a> Pi<'a> {
     /// operation but `models`, by `stop` after its signal; a `--session-dir` given to another
     /// pi process is not visible.
     fn check_layout(&self) -> Result<()> {
-        let custom = match std::env::var("PI_CODING_AGENT_SESSION_DIR") {
-            Ok(d) if !d.is_empty() => Some(format!("PI_CODING_AGENT_SESSION_DIR={d}")),
-            _ => std::fs::read_to_string(self.agent_dir.join("settings.json"))
-                .ok()
-                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-                .and_then(|v| v["sessionDir"].as_str().map(String::from))
-                .filter(|d| !d.is_empty())
-                .map(|d| format!("the sessionDir setting, {d}")),
-        };
-        match custom {
-            None => Ok(()),
-            Some(why) => Err(Error::new(
-                ErrorCode::Unsupported,
-                format!(
-                    "pi keeps its sessions in a custom directory ({why}), which agent-talk does not read"
-                ),
-            )),
+        match std::env::var("PI_CODING_AGENT_SESSION_DIR") {
+            Ok(d) if !d.is_empty() => {
+                Err(custom_layout(&format!("PI_CODING_AGENT_SESSION_DIR={d}")))
+            }
+            _ => check_settings(&self.agent_dir.join("settings.json")),
         }
     }
 
@@ -366,7 +354,7 @@ fn file_turn(h: &str, entries: &[Entry], turn_id: &str) -> Result<Option<Turn>> 
             ));
         }
     };
-    // A reply without tool calls or a later prompt closes the turn.
+    // The turn's last assistant message or a later prompt closes the turn.
     Ok(turn_end(entries, &branch, start).map(|end| transcript_turn(h.into(), entries, start, end)))
 }
 
@@ -523,6 +511,8 @@ impl Agent for Pi<'_> {
                 (cwd, vec!["--fork", source.as_str(), "--session-id", &id])
             }
         };
+        // A project's settings move only the sessions created in it: `--session` names its file.
+        check_settings(&Path::new(&cwd).join(".pi/settings.json"))?;
         let _lock = lock(&h, SECOND_WRITER)?;
         // pi has no permission prompts, so full access changes nothing; recorded as given.
         self.store.insert_owned(&h, &cwd, req.settings)?;
@@ -627,7 +617,7 @@ impl Agent for Pi<'_> {
                 if let Some(turn) = turn {
                     return Ok(turn);
                 }
-                waiting_for = "session file: waiting for an assistant message without tool calls or a later user message after the prompt (best effort; pi records no process liveness)".into();
+                waiting_for = "session file: waiting for the turn's last assistant message or a later user message after the prompt (best effort; pi records no process liveness)".into();
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
         };
@@ -650,6 +640,30 @@ impl Agent for Pi<'_> {
         let receipt = stop_receipt(self.store, &handle(id), target)?;
         self.runs.stop(self.store, &receipt).await
     }
+}
+
+/// Refuse when the pi settings in `file` name a session directory (`Pi::check_layout`).
+fn check_settings(file: &Path) -> Result<()> {
+    let settings: serde_json::Value = std::fs::read_to_string(file)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    match settings["sessionDir"].as_str() {
+        Some(d) if !d.is_empty() => Err(custom_layout(&format!(
+            "sessionDir {d} in {}",
+            file.display()
+        ))),
+        _ => Ok(()),
+    }
+}
+
+fn custom_layout(why: &str) -> Error {
+    Error::new(
+        ErrorCode::Unsupported,
+        format!(
+            "pi keeps its sessions in a custom directory ({why}), which agent-talk does not read"
+        ),
+    )
 }
 
 /// Rows of the `pi --list-models` table as `provider/model`; reasoning models take the

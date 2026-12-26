@@ -91,16 +91,18 @@ impl Body {
             .collect()
     }
 
-    /// An assistant message without tool calls to execute: a `final` reply, and the end of a
-    /// turn read from the session file (docs/agents/pi.md#sending-and-turn-end). Content this
-    /// version cannot read whole is not known to be free of them.
+    /// The assistant message pi's loop ends at: a `final` reply, and the end of a turn read
+    /// from the session file (docs/agents/pi.md#sending-and-turn-end). A failed or aborted
+    /// message is one whatever it holds, any other when it has no tool calls to execute;
+    /// content this version cannot read whole is not known to be free of them.
     pub fn is_reply(&self) -> bool {
         self.role == "assistant"
-            && match &self.content {
-                Content::Text(_) => true,
-                Content::Blocks(b) => !b.iter().any(|b| matches!(b, Block::ToolCall { .. })),
-                Content::Unknown(_) => false,
-            }
+            && (matches!(self.stop_reason.as_deref(), Some("error" | "aborted"))
+                || match &self.content {
+                    Content::Text(_) => true,
+                    Content::Blocks(b) => !b.iter().any(|b| matches!(b, Block::ToolCall { .. })),
+                    Content::Unknown(_) => false,
+                })
     }
 
     /// A user message that starts a turn; content this version cannot read whole may be
@@ -197,7 +199,7 @@ pub fn live_branch(entries: &[Entry]) -> HashSet<usize> {
 /// What ended a turn in the file.
 #[derive(Clone, Copy)]
 pub enum TurnEnd {
-    /// An assistant message without tool calls.
+    /// The assistant message the turn ended at (`Body::is_reply`).
     Reply(usize),
     /// A later user message; the reply, if any, was not recorded on this branch.
     LaterPrompt(usize),
@@ -282,7 +284,7 @@ pub fn transcript_turn(
         TurnEnd::Reply(i) => {
             let reply = entries[i].line.message.as_ref();
             let basis = format!(
-                "session file: assistant message {} without tool calls, stopReason {} (best effort; a pi process may still be writing)",
+                "session file: last assistant message {} of the turn, stopReason {} (best effort; a pi process may still be writing)",
                 entries[i].line.id.as_deref().unwrap_or("?"),
                 reply
                     .and_then(|m| m.stop_reason.as_deref())
@@ -295,7 +297,7 @@ pub fn transcript_turn(
             turn_id,
             status: TurnStatus::Unknown,
             error: Some(serde_json::json!({
-                "message": "a later user message follows the prompt on the live branch and no reply without tool calls was recorded between them",
+                "message": "a later user message follows the prompt on the live branch and no reply that ends the turn was recorded between them",
             })),
             final_text: None,
             duration_ms: None,
@@ -662,6 +664,28 @@ mod tests {
                 ("u1", Phase::Other, "more")
             ]
         );
+    }
+
+    /// An aborted or failed message ends the turn although it holds a tool call: SIGTERM
+    /// while the model wrote one left this shape (pi 1.11.0).
+    #[test]
+    fn aborted_tool_call_ends_the_turn() {
+        for (stop, status) in [
+            ("aborted", Some(TurnStatus::Interrupted)),
+            ("error", Some(TurnStatus::Failed)),
+            ("toolUse", None),
+        ] {
+            let e = parse(&format!(
+                "{}\n{}",
+                r#"{"type":"message","id":"u","message":{"role":"user","content":"go"}}"#,
+                format_args!(
+                    r#"{{"type":"message","id":"a","parentId":"u","message":{{"role":"assistant","content":[{{"type":"thinking","thinking":"hm"}},{{"type":"toolCall","id":"c","name":"bash","arguments":{{}}}}],"stopReason":"{stop}"}}}}"#
+                ),
+            ));
+            let turn = turn_end(&e, &live_branch(&e), 0)
+                .map(|end| transcript_turn("pi:s".into(), &e, 0, end).status);
+            assert_eq!(turn, status, "{stop}");
+        }
     }
 
     /// `custom_message` content is a string or blocks, read like a message's; content of

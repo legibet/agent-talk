@@ -45,7 +45,9 @@ was verified on 1.10.0, a send during a TUI turn on 1.7.0, and `/resume` and `/t
 - **Custom session directories** (`--session-dir`, `PI_CODING_AGENT_SESSION_DIR`, the `sessionDir`
   setting) are flat, a layout agent-talk does not read. While the variable, or the setting in the
   agent dir's `settings.json`, names one, every operation but `models` fails with `E_UNSUPPORTED`,
-  and `status` names the directory. A `stop` still ends the turn before it fails.
+  and `status` names the directory. A `stop` still ends the turn before it fails. The setting in a
+  project's `.pi/settings.json`, which pi applies even to an untrusted project, moves only the
+  sessions created in that directory, so only `new` and `fork` are refused there.
 
 ## Writers and liveness
 
@@ -80,10 +82,11 @@ session open in a TUI from an idle one, so a send to it is accepted and can bran
   never took the message, which is how a `--model` of an unknown provider ends. Otherwise the turn
   is read from the session file. When the file does not end it either, it is `interrupted` after a
   `stop`, `failed` if the sending command saw the process fail, and else `unknown`.
-- **A turn read from the file** ends at the first assistant message on the live branch without tool
-  calls, or as `unknown` at a later user message. A failed message that pi retried or recovered from
-  stays in the file, hidden from the model by a later `context_edit` entry, and does not end the
-  turn.
+- **A turn read from the file** ends at the first assistant message on the live branch that has no
+  tool calls or was aborted or failed, because pi's loop stops at those whatever they hold (read in
+  source). It ends as `unknown` at a later user message. A failed message that pi retried or
+  recovered from stays in the file, hidden from the model by a later `context_edit` entry, and does
+  not end the turn.
 - **No `duration_ms`.** pi stamps an assistant message when its request starts, and the message's
   `durationMs` covers that one request, not the turn.
 
@@ -129,12 +132,8 @@ Grok or Claude session whose variable pi inherited
   the session's context. agent-talk cannot move a session back to its own branch: only the TUI user
   (`/resume`, then `/tree`) and extensions (`navigateTree`) can.
 - Turn ends read from the file are best effort: nothing in it separates a running turn from one
-  whose process died. A turn whose last message holds a tool call has no end that agent-talk
-  recognizes: a reply that was aborted or failed while the model wrote the call, or a batch of calls
-  an extension's tool ended (`terminate`). For a turn agent-talk did not run, `wait` times out on
-  it. Once a later prompt follows, `wait` reports `unknown`, also for a turn that `stop` had
-  reported `interrupted`.
-- Sessions of a pi process that was given `--session-dir` or `--agent-dir` are not visible to
-  agent-talk. A `sessionDir` in a project's `.pi/settings.json`, which pi applies even to an
-  untrusted project, is not detected either: a session `new` starts there cannot be found
-  afterwards.
+  whose process died. A turn that an extension's tool ended with its batch of calls (`terminate`)
+  has no end that agent-talk recognizes. For such a turn agent-talk did not run, `wait` times out;
+  once a later prompt follows, it reports `unknown`.
+- Sessions of a pi process that was given `--session-dir` or `--agent-dir`, and those the user
+  created in a project with a `sessionDir` of its own, are not visible to agent-talk.
