@@ -35,10 +35,12 @@ anything reaches the agent.
 
 - Without `--wait`, the command returns once the agent accepted the message, and the turn goes on
   in the agent's shared process or in the agent child. Grok, Devin and Vibe turns need agent-talk
-  until they end (in Grok's direct mode and on Devin the turn dies with agent-talk's child; on
-  Vibe it is left for the next process to run again; through a Grok leader only an observing
-  command declines its requests), so on them the CLI observes to the end anyway, and the MCP
-  server returns at acceptance and keeps the turn ([MCP server](#mcp-server)).
+  until they end, so on them the CLI observes to the end anyway, and the MCP server returns at
+  acceptance and keeps the turn ([MCP server](#mcp-server)). At a deadline, Ctrl-C or SIGTERM the
+  command cancels a turn in Grok's direct mode, on Devin or on Vibe. When agent-talk is killed
+  instead, a turn in Grok's direct mode or on Devin dies with its child, and a Vibe turn is left for
+  the next process that opens the session. A turn in a Grok leader goes on in every case, but nobody
+  declines its approval requests.
 - Where a shared agent process holds the session (Codex daemon, OpenCode service, Grok leader),
   a message sent during a turn is queued and runs after the current reply. With `--steer`, the
   message joins the running turn instead, and the agent reads the message at its next step. When
@@ -71,22 +73,24 @@ both follow from the source.
   the liveness checks of `send` apply. A turn still running in the source is copied only as far
   as the agent had saved it and does not go on in the fork, so a complete history needs an idle
   source. Vibe is the exception: it copies only a session that no process has open, and a held
-  source is refused like a `send` ([vibe.md](agents/vibe.md#writers-and-liveness)).
+  source is refused like a `send` ([vibe.md](agents/vibe.md#writers-and-liveness)). It also refuses
+  a source with a turn that a dead process left unfinished ([vibe.md](agents/vibe.md#limitations)).
 - The fork runs in the source's working directory. Another directory is not offered: the history
   it starts with refers to that directory's files.
 - `--model`, `--effort`, `--full-access` and `--name` are the fork's own, as on `new`. Its access
   is `new`'s too: the agent's configuration, or full access when given; the source's full access
   is not handed on. A model, effort or name not given is what the agent hands a fork: the
   source's model on every agent but Codex; the source's effort on Grok and pi, and on OpenCode
-  and Vibe when no model is given; the source's name (with `(fork #1)` appended on OpenCode,
+  and Vibe when no model is given; the source's name (with `(fork #<n>)` appended on OpenCode,
   none on Vibe).
 - Codex, Claude, Grok and pi copy turns under their ids, so one turn id can name a turn in the
   source and in the fork; `wait` and `stop` take the handle with it, and a receipt stays with the
   session its message went to. OpenCode gives the copied messages new ids, and Vibe copies
   messages without turns, which `read` lists under their own ids.
-- Antigravity and Devin have no such fork ([antigravity.md](agents/antigravity.md#limitations),
-  [devin.md](agents/devin.md#limitations)): `fork` is refused with `E_UNSUPPORTED`, and `status`
-  reports it unavailable.
+- On Antigravity and Devin `fork` is refused with `E_UNSUPPORTED`, and `status` reports it
+  unavailable. agent-talk could not read a fork's inherited history on Antigravity
+  ([antigravity.md](agents/antigravity.md#native-forks)), and does not use Devin's undocumented fork
+  method yet ([devin.md](agents/devin.md#limitations)).
 
 ## Receipts
 
@@ -127,10 +131,13 @@ when available. JSON and MCP results carry the details in `turn.error`.
 or the exit of the agent process. Codex turns omit it because only the daemon reports their end.
 
 A turn ends with its own reply. Work it leaves running in the background (an OpenCode background
-subagent, a Claude background task) reports later, in a turn of its own that `read` shows; `wait`
-on the first turn does not cover it. A canceled Antigravity reply can leave partial text in
-an interrupted turn's `final_text`. It appears as commentary in `read --all`. An Antigravity
-timeout can point to a reply already visible in `read` while the process still runs.
+subagent or shell, a Claude background command) reports later, in a turn of its own that `read`
+shows or, on OpenCode, in the turn running when it arrives; `wait` on the first turn does not cover
+it. A Claude background sub-agent is the exception:
+Claude holds back the turn's end until the sub-agent has reported
+([claude-code.md](agents/claude-code.md#limitations)). A canceled Antigravity reply can leave
+partial text in an interrupted turn's `final_text`. It appears as commentary in `read --all`. An
+Antigravity timeout can point to a reply already visible in `read` while the process still runs.
 
 ## Stopping
 
@@ -141,9 +148,7 @@ corrected request to the same session, which keeps its history and what the turn
 - `stop` ends only a turn that an agent-talk message started, as the agent's own record of the
   turn shows. A turn started in the user's client is the user's to end, even when an agent-talk
   message was steered into it, and is refused with `E_PRECONDITION`. Who started the session
-  does not matter. On Codex a turn can start before its first message appears in history.
-  For a receipt that has left the queue or already has a turn ID, `stop` waits for that
-  message within its normal deadline.
+  does not matter.
 - The result is the turn as `wait` reports it, normally `interrupted`. A turn that had already
   ended is returned as it ended. Both exit 0. On OpenCode, a new turn starting between
   the ownership check and the session interrupt can take the interrupt instead. On Vibe only a
@@ -189,34 +194,41 @@ someone else), `denied` (by the agent CLI itself) or `cancelled`.
 ## Settings
 
 `--model`, `--effort` and `--full-access` are a session's settings. Model and effort pass through
-unvalidated in the agent's own syntax, because the agent owns the set of valid values (some
-refuse a bad value only when the turn runs). They are explicit options with help text rather than
-a generic option map, so the CLI documents itself.
+unvalidated in the agent's own syntax, because the agent owns the set of valid values. Some refuse a
+bad value only when the turn runs, and Claude and pi ignore a bad effort. They are explicit options
+with help text rather than a generic option map, so the CLI documents itself.
 
 `new` and `fork` set them. `send` changes them from its message on, but only on a session agent-talk
 started and never with `--steer`, which may join a running turn; otherwise it is refused with
-`E_PRECONDITION`. Changing settings is limited to owned sessions because on every agent but
-Antigravity a model given for one turn stays with the session, so there is no per-turn override
-to offer on the user's sessions.
+`E_PRECONDITION`. Where a send can queue behind a running turn, the agents differ: on OpenCode the
+change also reaches that turn, Codex refuses it until the thread is idle, and a session the Grok
+leader holds takes no full access (`E_UNSUPPORTED`). Changing settings is limited to owned sessions
+because on every agent but Antigravity a model given for one turn stays with the session, so there
+is no per-turn override to offer on the user's sessions.
 
 agent-talk stores the settings of the sessions it started and passes again, on each send, what the
 agent does not keep between turns. Where the agent keeps a change, the user's own client sees it
 too, and the user can change the session there in turn. So a value given to `send` is applied even
 when it equals the stored one, and is refused where any change would be.
 
-agent-talk's store follows what the session took. Where a change travels with the message (Codex,
-Claude, Antigravity, pi, and full access on Grok), the store takes it unless the message is
-refused. Where each setting is a request of its own made before the message (OpenCode, Devin,
-Grok's model and effort, and full access on Vibe), the session keeps every value the agent took
-even when a later request or the message is refused, and the store takes each value with it. A
-send that waits stores its change when its turn ends and leaves a setting that a later send
-changed meanwhile.
+What agent-talk stores follows what the session took. Where a change travels with the message
+(Codex, Claude, Antigravity, pi, and full access on Grok), it is stored after the send unless the
+message is refused; a send that waits stores it when its turn ends, and leaves a setting that a
+later send changed meanwhile.
+Where each setting is a request of its own made before the message (OpenCode, Devin, Grok's model
+and effort, and full access on Vibe), the session keeps every value the agent took, even when a
+later request or the message is refused, so each is stored at once. Vibe's model and effort are set
+before the message but stored after it, so a refused message can leave them on the session unstored
+([vibe.md](agents/vibe.md#limitations)).
 
-**Full access** gives a session every permission and no approval prompts. On OpenCode it allows what
-the user's rules would ask and keeps what they deny ([opencode.md](agents/opencode.md#approvals)).
-On Grok the user's `ask` rules still ask, and agent-talk declines
-([grok.md](agents/grok.md#approvals)). Without it the session runs under the agent's own
-configuration, except on Devin, whose ACP interface starts every session in `accept-edits`
+**Full access** gives a session the agent's widest permissions, without approval prompts. On
+OpenCode it allows what the user's rules would ask and keeps what they deny
+([opencode.md](agents/opencode.md#approvals)). On Antigravity, too, the user's `deny` rules still
+hold ([antigravity.md](agents/antigravity.md#approvals)). On Grok the user's `ask` rules still ask,
+and agent-talk declines ([grok.md](agents/grok.md#approvals)). Vibe still refuses disabled tools and
+some commands that involve a password ([vibe.md](agents/vibe.md#approvals)). On pi it changes
+nothing: tools there never ask. Without it the session runs under the agent's own configuration,
+except on Devin, whose ACP interface starts every session in `accept-edits`
 ([devin.md](agents/devin.md#approvals)). Once given, full access is not taken back. Restricted
 levels (read-only, workspace write) were left out: tested in October 2026, only Claude could enforce
 one with web tools allowed; Codex loses the sandbox when a thread unloads and its queue path cannot
@@ -250,41 +262,39 @@ The sender is taken, in this order, from:
 The order exists because environments are inherited. Claude's variable reaches every shell
 command below it, so it goes last; a Codex daemon started from a Claude shell carries an unrelated
 `CLAUDE_CODE_SESSION_ID`, so `_meta` goes before the environment. pi, Devin and Vibe send no
-session in `_meta` and set none in an MCP server's environment, so their messages through the MCP
-server need `--caller`. Devin and Vibe set no session variable in shell commands either, so a CLI
+session in `_meta` and set none in an MCP server's environment. pi and Devin messages through the
+MCP server therefore need `--caller`; one Vibe MCP server serves all its sessions, so a pin cannot
+name one of them. Devin and Vibe set no session variable in shell commands either, so a CLI
 send from one of their sessions needs `--from`; without a pin it is `unknown`, or attributed to
 whichever agent's variable the agent inherited.
 
 ## MCP server
 
 `agent-talk mcp [--caller H]` is an ordinary stdio MCP server that the user registers once,
-globally. agent-talk never writes agent configuration or injects itself into a session, even
-where an agent's API allows per-session servers. It serves `models`, `ls`, `new`, `fork`, `send`,
-`read`, `wait` and `stop` with the JSON the CLI prints under `--json`; refusals are tool errors,
-not protocol errors. `new` requires `cwd`, and a `cwd` must be absolute, because the server's working
-directory is not the caller's.
-The server leaves out `ls --all` and `read --raw`.
+globally. agent-talk never writes agent configuration or injects itself into a session, even where
+an agent's API allows per-session servers. It serves `models`, `ls`, `new`, `fork`, `send`, `read`,
+`wait` and `stop` with the JSON the CLI prints under `--json`; refusals are tool errors, not
+protocol errors. `new` requires `cwd`, and a `cwd` must be absolute, because the server's working
+directory is not the caller's. The server leaves out `ls --all` and `read --raw`.
 
 Code-mode clients call tools from a script and pass results on without the model reading them,
 so every tool declares an `outputSchema` generated from the CLI's types and returns
 `structuredContent` as well as text. The server speaks both the stateless 2026-07-28 protocol and
 the `initialize` handshake of earlier versions. Logging goes to stderr only.
 
-`new` and `send` with `wait=false` return once the agent accepted the message. A Grok, Devin or
-Vibe turn needs agent-talk until it ends ([Sending](#sending)), so the server keeps the turn a
-prompt starts: the call returns the receipt at acceptance, and the server goes on observing the
-turn, declining permission requests on sessions agent-talk started, until it ends. A steer message
-that joins a running turn is observed only until it joined. A client's cancellation
-or tool timeout ends only the client's wait: the call runs on to its own end and never interrupts
-a turn, which only `stop` does. When the client closes stdin, the server exits once its running
-calls and kept turns have ended, however long that takes (a turn on the user's session may wait
-for the user to answer an approval).
+`new` and `send` with `wait=false` return once the agent accepted the message. A Grok, Devin or Vibe
+turn needs agent-talk until it ends ([Sending](#sending)), so the server keeps the turn a prompt
+starts: the call returns the receipt at acceptance, and the server goes on observing the turn,
+declining permission requests on sessions agent-talk started, until it ends. A steer message that
+joins a running turn is observed only until it joined. A client's cancellation or tool timeout ends
+only the client's wait: the call runs on to its own end. A turn is interrupted only by `stop` and,
+on Grok outside a leader, Devin and Vibe, by the call's own `timeout_s`. When the client closes
+stdin, the server exits once its running calls and kept turns have ended, however long that takes (a
+turn on the user's session may wait for the user to answer an approval).
 
-Only the CLI ends observation on Ctrl-C or SIGTERM. Once tokio listens for a signal, the default
-action is replaced for the life of the process, so the server keeps the default actions: a
-signal stops the server, its running requests and the turns it keeps: a Grok direct-mode or
-Devin turn ends with it, and a Vibe turn is left for the next process that opens the session
-([vibe.md](agents/vibe.md#sending-and-turn-end)).
+Only the CLI ends observation on Ctrl-C or SIGTERM and reports the outcome as unknown. A signal
+stops the server at once, with its running requests and the turns it keeps: what then happens to
+each is described under [Sending](#sending).
 
 ## Errors
 

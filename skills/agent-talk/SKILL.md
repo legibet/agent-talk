@@ -22,13 +22,16 @@ context it needs from this conversation.
 Sessions started by agent-talk run unattended: actions that ask for approval are denied by the agent
 or declined by agent-talk. Pass `--full-access` when the task needs file edits, shell commands or
 network access that would otherwise require approval; omit it when the agent's non-interactive
-defaults suffice, such as read-only reviews or questions. On OpenCode, tools the user's permission
-rules deny stay denied even with `--full-access`; on Grok, commands under the user's `ask` rules
-still ask and are declined.
+defaults suffice, such as read-only reviews or questions. On OpenCode and Antigravity, what the
+user's permission rules deny stays denied even with `--full-access`; on Grok, commands under the
+user's `ask` rules still ask and are declined. pi never asks: its tools run unrestricted with
+or without `--full-access`.
 
 Model and effort IDs use each agent's own format (such as `provider/model` on OpenCode and pi), and
-some agents reject an invalid value only when the turn runs. Check `agent-talk models <agent>
-[query]` when you need valid IDs or effort levels (Devin lists models with empty efforts).
+some agents reject an invalid value only when the turn runs. Claude and pi ignore an invalid effort
+without telling you, and pi can run another model for an unknown model ID. Check
+`agent-talk models <agent> [query]` when you need valid IDs or effort levels (Devin lists models
+with empty efforts).
 
 Codex requires its app-server daemon to be running. OpenCode requires its background service, which
 an open OpenCode client also provides. agent-talk connects to these services without starting them.
@@ -46,7 +49,9 @@ agent-talk. Sessions started by agent-talk keep their model, effort and `--full-
 later sends. Pass `--model` or `--effort` on `send` to change them (or to restore them after the
 user changed them in another client), and `--full-access` to enable full access on a session started
 without it; full access cannot be turned off. These options are refused on sessions created outside
-agent-talk and together with `--steer`.
+agent-talk and together with `--steer`; Codex also refuses them while a turn runs, and Grok refuses
+`--full-access` on a session its leader holds. On OpenCode they also apply to a turn already
+running.
 
 While a turn is running in the session:
 
@@ -92,9 +97,10 @@ already built without adding turns to the source session.
 
 The source session is only read, so it can belong to the user or (except on Vibe) be open or have
 a turn running; Vibe refuses a source open in any process (`E_FOREIGN_LIVE` or `E_LOCKED`) and
-copies messages without tool calls. An unfinished turn in the source is copied only up to what was
-already saved and does not continue in the fork; wait for it to finish first if the fork needs its
-result.
+copies messages without tool calls. Vibe also refuses a source whose turn a dead process left
+unfinished, although it reads as idle; a `send` to the source ends that turn, and the fork then
+works. An unfinished turn in the source is copied only up to what was already saved and does not
+continue in the fork; wait for it to finish first if the fork needs its result.
 
 The fork is an unattended session started by agent-talk in the source's working directory, on the
 same files (only the history is copied), with its own handle for `send`, `wait` and `stop`. It does
@@ -121,10 +127,10 @@ them, run each command as a separate background job with `--wait`.
 Nothing notifies you when a turn ends. Before ending your own turn, have a `wait` running or
 returned for every receipt whose result you still need. A turn that leaves background work running
 (OpenCode background subagents or shells, Claude background commands) ends at its own reply without
-waiting for that work. Once the background work finishes, its result starts a separate turn shown by
-`read` (while that reply is still running, `read --all --json` shows the runtime entry's `turn_id`
-for `wait --turn`); on Claude, the session stays `E_LOCKED` for `send` until the background work
-exits.
+waiting for that work. Once the background work finishes, its result joins the turn running at that
+moment (OpenCode) or starts a separate turn shown by `read` (while that reply is still running,
+`read --all --json` shows the runtime entry's `turn_id` for `wait --turn`); on Claude, the session
+stays `E_LOCKED` for `send` until the background work exits.
 
 Exit code 0 can still accompany a failed turn. The turn status reports `completed`, `failed`,
 `interrupted` or `unknown`; a reply from an unfinished or failed turn may be partial. Vibe keeps a

@@ -49,10 +49,10 @@ a reply in the transcript, read it before waiting again. Background work can cha
 Nothing notifies you when a turn ends: before ending your own turn, have a wait running or \
 returned for every receipt whose result you still need. A turn that leaves background work \
 running (opencode background subagents or shells, claude background commands) ends at its own \
-reply without waiting for that work. Once the background work finishes, its result starts a \
-separate turn shown by read (while that reply is still running, read with all=true shows the \
-runtime entry's turn_id for wait); on claude, the session stays E_LOCKED for send until the \
-background work exits.
+reply without waiting for that work. Once the background work finishes, its result joins the \
+turn running at that moment (opencode) or starts a separate turn shown by read (while that reply \
+is still running, read with all=true shows the runtime entry's turn_id for wait); on claude, the \
+session stays E_LOCKED for send until the background work exits.
 
 While a turn is running, plain send queues after the current reply on codex, opencode and grok \
 (when held by a live leader), and steer=true delivers into the running turn at its next step; \
@@ -135,13 +135,13 @@ struct NewParams {
     cwd: String,
     /// The first message, including any context needed from the caller's conversation.
     prompt: String,
-    /// Model ID from `models` (defaults to the agent's setting).
+    /// Model ID from `models` (`pi` can run another model for an unknown ID; defaults to the agent's setting).
     model: Option<String>,
     /// Session title shown by `ls` (unsupported on `antigravity`).
     name: Option<String>,
-    /// Effort value for the model, from `models` where listed (defaults to the agent's setting).
+    /// Effort value for the model, from `models` where listed (`claude` and `pi` silently ignore an invalid one; defaults to the agent's setting).
     effort: Option<String>,
-    /// Allow file edits, commands and network access without approval prompts (user deny rules on OpenCode and ask rules on Grok still apply). Defaults to false, which uses the agent's non-interactive permissions; unattended approval requests are denied or declined.
+    /// Allow file edits, commands and network access without approval prompts (user deny rules on OpenCode and Antigravity and ask rules on Grok still apply; pi's tools always run unrestricted). Defaults to false, which uses the agent's non-interactive permissions; unattended approval requests are denied or declined.
     full_access: Option<bool>,
     /// Wait for the first turn to end and include `turn` in the result (default false; otherwise pass `receipt.receipt_id` to `wait`).
     wait: Option<bool>,
@@ -152,17 +152,17 @@ struct NewParams {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct ForkParams {
-    /// Handle (`<agent>:<id>`) of the session to copy. Only read, so it may belong to the user or (except on `vibe`) be open or have a turn running; `vibe` refuses a source open in any process (`E_FOREIGN_LIVE` or `E_LOCKED`) and copies messages without tool calls. An unfinished turn is copied up to what was already saved and does not continue in the fork.
+    /// Handle (`<agent>:<id>`) of the session to copy. Only read, so it may belong to the user or (except on `vibe`) be open or have a turn running; `vibe` refuses a source open in any process (`E_FOREIGN_LIVE` or `E_LOCKED`) and copies messages without tool calls. `vibe` also refuses a source whose turn a dead process left unfinished, although it reads as idle; a `send` to the source ends that turn. An unfinished turn is copied up to what was already saved and does not continue in the fork.
     handle: String,
     /// The first message. The fork knows only the source session's copied history, so include whatever else the task needs.
     prompt: String,
-    /// Model ID from `models` (defaults to the source's model, or the agent's setting on `codex`).
+    /// Model ID from `models` (`pi` can run another model for an unknown ID; defaults to the source's model, or the agent's setting on `codex`).
     model: Option<String>,
     /// Session title shown by `ls` (defaults to the agent's title for a fork).
     name: Option<String>,
-    /// Effort value for the model, from `models` where listed (defaults to the source's effort on `grok` and `pi`, and on `opencode` and `vibe` without `model`; otherwise the agent's setting).
+    /// Effort value for the model, from `models` where listed (`claude` and `pi` silently ignore an invalid one; defaults to the source's effort on `grok` and `pi`, and on `opencode` and `vibe` without `model`; otherwise the agent's setting).
     effort: Option<String>,
-    /// Allow file edits, commands and network access without approval prompts (user deny rules on OpenCode and ask rules on Grok still apply). Defaults to false (not inherited from the source); unattended approval requests are denied or declined.
+    /// Allow file edits, commands and network access without approval prompts (user deny rules on OpenCode and Antigravity and ask rules on Grok still apply; pi's tools always run unrestricted). Defaults to false (not inherited from the source); unattended approval requests are denied or declined.
     full_access: Option<bool>,
     /// Wait for the first turn to end and include `turn` in the result (default false; otherwise pass `receipt.receipt_id` to `wait`).
     wait: Option<bool>,
@@ -194,11 +194,11 @@ struct SendParams {
     text: String,
     /// Deliver into the running turn at its next step instead of queuing after the current reply (`codex`, `opencode`, and `grok` in a live leader). Starts a new turn when idle, or on `opencode` when the current reply has already finished. Defaults to false.
     steer: Option<bool>,
-    /// Switch the session to this model ID (from `models`). Sessions started by `agent-talk` only.
+    /// Switch the session to this model ID (from `models`). Sessions started by `agent-talk` only. `codex` refuses a change of model, effort or full access while a turn runs; on `opencode` it also applies to the running turn.
     model: Option<String>,
     /// Switch the session to this effort value. Sessions started by `agent-talk` only.
     effort: Option<String>,
-    /// Set true to enable full access on a session started without it. Sessions started by `agent-talk` only; cannot be turned off (`false` leaves it unchanged).
+    /// Set true to enable full access on a session started without it. Sessions started by `agent-talk` only; cannot be turned off (`false` leaves it unchanged). Refused on a session a Grok leader holds.
     full_access: Option<bool>,
     /// Wait for the turn to end and include `turn` in the result (default false; otherwise pass `receipt.receipt_id` to `wait`).
     wait: Option<bool>,
