@@ -191,6 +191,7 @@ shell and Code Mode output to its start and end; add `--raw` when you need the f
   sender is known.
 - `new`, `fork`, `send`, `wait` and `stop`: `{handle, receipt, turn, approvals}` (plus `from` on
   `new`, `fork` and `send`). `receipt.receipt_id` is the ID `--receipt` takes. `turn` (`turn_id`,
-  `status`, `final_text`) is present on `wait`, `stop` and `--wait`, and null otherwise.
+  `status`, `final_text`, `error`) is present on `wait`, `stop` and `--wait`, and null otherwise.
+  Check `turn.error` for the cause of a failure even when `final_text` contains a reply.
 - A failed command (`--json` on stdout): `{error}` with `code` and `message`, plus `error.receipt`
   (`handle`, `receipt_id`), `error.state` and `error.approvals` when present.

@@ -7,7 +7,7 @@ mod store;
 use agents::history::ReadQuery;
 use agents::{Settings, TurnRef, Wait};
 use clap::{Args, Parser, Subcommand};
-use model::{Approval, Caller, CallerKind, Outcome, Receipt, Role, Turn};
+use model::{Approval, Caller, CallerKind, Outcome, Receipt, Role, Turn, TurnStatus};
 use ops::{
     DEFAULT_TIMEOUT, FirstArgs, ForkArgs, LsArgs, Models, ModelsArgs, NewArgs, Read, ReadArgs,
     SendArgs, Sessions, Status, StopArgs, WaitArgs, env_var, pinned_caller,
@@ -38,7 +38,7 @@ struct Cli {
 /// Who is sending.
 #[derive(Args)]
 struct SenderOpts {
-    /// Handle of the sending session (<agent>:<id>); default: AGENT_TALK_CALLER or the
+    /// Handle of the sending session (agent:id); default: AGENT_TALK_CALLER or the
     /// session the shell runs in, if known.
     #[arg(long)]
     from: Option<String>,
@@ -127,7 +127,8 @@ impl SendSettingsOpts {
 
 #[derive(Args)]
 struct WaitOpts {
-    /// Wait for the turn to end and print its status and reply (turn.final_text with --json).
+    /// Wait for the turn to end and print its status, reply and any failure message.
+    /// With --json, see turn.status, turn.final_text and turn.error.
     #[arg(long)]
     wait: bool,
     /// Seconds to wait with --wait. On Grok outside a leader, Devin and Vibe, this
@@ -226,7 +227,7 @@ enum Cmd {
     /// Start a session from a copy of another session's history in the same directory and
     /// send a first message, leaving the source unchanged (codex, claude, opencode, grok, pi, vibe).
     Fork {
-        /// Handle (<agent>:<id>) of the session to copy.
+        /// Handle (agent:id) of the session to copy.
         handle: String,
         /// The first message of the new session.
         prompt: String,
@@ -242,7 +243,7 @@ enum Cmd {
     },
     /// Send a message to a session; prints a receipt, or with --wait the finished turn.
     Send {
-        /// Session handle (<agent>:<id>) from ls, new or fork.
+        /// Session handle (agent:id) from ls, new or fork.
         handle: String,
         /// The message.
         text: String,
@@ -260,7 +261,7 @@ enum Cmd {
     },
     /// Read a session's newest messages, oldest first.
     Read {
-        /// Session handle (<agent>:<id>).
+        /// Session handle (agent:id).
         handle: String,
         /// Messages per page.
         #[arg(long, default_value_t = ops::READ_LIMIT)]
@@ -276,9 +277,10 @@ enum Cmd {
         #[arg(long)]
         raw: bool,
     },
-    /// Wait for a turn to finish and print its status and reply (turn.final_text with --json).
+    /// Wait for a turn to finish and print its status, reply and any failure message.
+    /// With --json, see turn.status, turn.final_text and turn.error.
     Wait {
-        /// Session handle (<agent>:<id>).
+        /// Session handle (agent:id).
         handle: String,
         #[command(flatten)]
         turn: TurnOpts,
@@ -288,7 +290,7 @@ enum Cmd {
     },
     /// Interrupt a running turn that an agent-talk message started, and print how it ended.
     Stop {
-        /// Session handle (<agent>:<id>).
+        /// Session handle (agent:id).
         handle: String,
         #[command(flatten)]
         turn: TurnOpts,
@@ -673,6 +675,19 @@ fn print_read(
     Ok(())
 }
 
+/// Some agents put the same message in both the error and the reply.
+fn turn_error(turn: &Turn) -> Option<&str> {
+    if !matches!(turn.status, TurnStatus::Failed | TurnStatus::Unknown) {
+        return None;
+    }
+    let e = turn.error.as_ref()?;
+    let reason = e["message"]
+        .as_str()
+        .or_else(|| e["error"].as_str())
+        .or_else(|| e.as_str())?;
+    (!reason.is_empty() && Some(reason) != turn.final_text.as_deref()).then_some(reason)
+}
+
 fn print_outcome(out: &mut dyn Write, o: &Outcome) -> io::Result<()> {
     writeln!(out, "handle   {}", o.handle)?;
     if let Some(from) = &o.from {
@@ -687,19 +702,15 @@ fn print_outcome(out: &mut dyn Write, o: &Outcome) -> io::Result<()> {
     if let Some(r) = &o.receipt {
         writeln!(out, "receipt  {}", receipt_line(r))?;
     }
-    if let Some(Turn {
-        turn_id,
-        status,
-        basis,
-        final_text,
-        ..
-    }) = &o.turn
-    {
-        writeln!(out, "turn     {turn_id} status={status}")?;
-        if let Some(b) = basis {
-            writeln!(out, "basis    {b}")?;
+    if let Some(turn) = &o.turn {
+        writeln!(out, "turn     {} status={}", turn.turn_id, turn.status)?;
+        if let Some(basis) = &turn.basis {
+            writeln!(out, "basis    {basis}")?;
         }
-        if let Some(text) = final_text {
+        if let Some(reason) = turn_error(turn) {
+            writeln!(out, "error    {reason}")?;
+        }
+        if let Some(text) = &turn.final_text {
             writeln!(out, "{text}")?;
         }
     }

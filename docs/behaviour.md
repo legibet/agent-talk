@@ -120,9 +120,11 @@ system messages) has `from.kind: runtime`.
 
 `wait` names one turn (`--turn`) or one receipt (`--receipt`); there is no "latest". It first
 checks what is persisted, history or the run log of an agent-talk child, since the turn may be
-over, then observes until the turn ends or the deadline passes. `turn.basis` says how the end of a
-turn was established: the agent's end event, its history or files, or the exit of the agent
-process. Codex turns have none, since they end only as the daemon reports them.
+over, then observes until the turn ends or the deadline passes. A failed turn can have partial
+text in `turn.final_text`. For failed and unknown outcomes, the CLI prints the agent's message
+when available. JSON and MCP results carry the details in `turn.error`.
+`turn.basis` identifies the evidence for the outcome, such as an end event, a history record
+or the exit of the agent process. Codex turns omit it because only the daemon reports their end.
 
 A turn ends with its own reply. Work it leaves running in the background (an OpenCode background
 subagent, a Claude background task) reports later, in a turn of its own that `read` shows; `wait`

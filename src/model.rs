@@ -302,6 +302,7 @@ pub struct Turn {
     pub handle: String,
     pub turn_id: String,
     pub status: TurnStatus,
+    /// Details for a failed, interrupted or unknown outcome. A failed turn can still have partial text.
     pub error: Option<Value>,
     pub final_text: Option<String>,
     pub duration_ms: Option<i64>,

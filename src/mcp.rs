@@ -80,9 +80,9 @@ and agy acp, grok -p and direct grok agent also hold no lock.
 If new, fork or send times out or loses its connection, the message may already have been \
 delivered, and resending can duplicate it: check with wait (using the error's receipt_id when \
 present) or ls and read first. A non-error call can still return a failed or interrupted turn in \
-turn.status, or a completed turn with final_text null when a denied or declined action in \
-approvals stopped the agent (vibe keeps a status only for a session's latest turn, so an \
-earlier turn reports unknown with its reply).";
+turn.status (see turn.error), or a completed turn with final_text null when a denied or \
+declined action in approvals stopped the agent. Vibe keeps a status only for the latest turn. \
+Earlier turns report unknown with their replies.";
 
 #[derive(Clone)]
 pub struct Server {
