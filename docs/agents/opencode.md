@@ -89,9 +89,10 @@ indicator, and a session that waits on a permission request still counts as runn
 - **Several turns in one execution.** A user message after a finished reply (`finish: stop`) starts
   a new turn, whether it was queued or is a steer that arrived too late for the reply. The previous
   turn is then `completed`, whatever happens to the next one. Rows for switched settings,
-  instructions and compaction can stand between the two. A steer delivered during tool work shares
-  the coming reply instead. `wait` therefore checks history on later deliveries as well as at the
-  end of the execution, so that the first caller does not wait for the second reply.
+  instructions and compaction, and a plugin's reminder, can stand between the two. A steer delivered
+  during tool work shares the coming reply instead. `wait` therefore checks history on later
+  deliveries as well as at the end of the execution, so that the first caller does not wait for the
+  second reply.
 - **Aborted steps without an `idle`.** The service writes no `idle` when it goes down (reason
   `shutdown`), since the turn is to continue after the restart; it closes the running step as
   aborted, unless it crashes. Before 2.4.5 a permission request rejected without a message ended a
@@ -101,12 +102,14 @@ indicator, and a session that waits on a permission request still counts as runn
 - **Restart.** At its start the service writes a `synthetic` row with `metadata.notice: restart` and
   continues the interrupted execution to its `idle`, so an aborted step before that row does not end
   the turn. If the turn completes, `turn.error` is null, and the step's error stays visible in
-  `read --all`. Before 2.4.5 a step cut off by a crash or a handoff to a new service kept neither
-  `finish` nor error. It could hold the whole answer, which the resumed step did not repeat, so the
-  last text of such a step counts as a reply.
+  `read --all`. The aborted step can hold the whole answer, which the model still sees and is told
+  not to repeat, so text the step ends with counts as a reply. Text before a tool call does not.
+- **Reminders.** A plugin (an active goal, persistent reasoning) can write a `synthetic` row before
+  a step, ahead of the prompt that step delivers. The row starts nothing, so it neither makes the
+  turn someone else's nor separates a finished reply from the next prompt (read in source).
 - **The reply** consists of the `final` messages after the turn's last input, joined in order, or of
   the last assistant text after that input if there is none. An input is a user message or a
-  `synthetic` row other than the restart notice.
+  `synthetic` row other than the restart notice or a reminder.
 - **Background results.** The result of a background job is a `synthetic` row. One that opens an
   execution is a turn of its own, whose id is the row's id: `read` shows it under that id, and
   `wait --turn` on it returns its reply. `stop` refuses it, since no agent-talk message started it.
@@ -187,14 +190,9 @@ process serves every session of a location, so its environment does not name the
   starts in between, the interrupt ends that one instead.
 - When an aborted step without an `idle` is followed by a `synthetic` row, or by a message with
   other rows in between, history may not show who started the running turn. `stop` refuses in that
-  case, which includes a turn continued after a service restart. It also refuses when a plugin's
-  reminder (an active goal, persistent reasoning) opens the turn, because the service writes that
-  row before the prompt (read in source). Such a reminder can also separate a finished reply from
-  the next queued prompt; `wait` on the earlier turn then runs to the end of the execution and
-  returns the last reply (read in source).
-- A step cut off by a restart is closed as aborted, at the shutdown or, since 2.4.5, when the turn
-  resumes after a crash (read in source). An answer it had already streamed then shows as
-  `commentary` and is missing from the reply.
+  case, which includes a turn continued after a service restart.
+- A restart can cut a step off while it writes a remark ahead of a tool call. That text then counts
+  as part of the reply (read in source).
 - When a configuration reload closes a location while a step waits on a permission request, the step
   is aborted and the turn goes on. If a steered message is delivered next, agent-talk reports the
   turn before it as `interrupted` (read in source).

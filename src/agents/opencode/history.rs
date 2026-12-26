@@ -56,23 +56,32 @@ fn fork_notice(row: &Value) -> bool {
     row["type"] == "synthetic" && id(row).starts_with("msg_fork_notice_")
 }
 
-/// A row that hands the model input: a user message, or a `synthetic` row other than the
-/// restart notice, which continues the step it follows (a background result, a fork notice).
+/// A `synthetic` row a plugin adds to the context before a step (an active goal, persistent
+/// reasoning): it starts nothing, and the prompt delivered with that step follows it
+/// (docs/agents/opencode.md#sending-and-turn-end).
+fn reminder(row: &Value) -> bool {
+    let metadata = &row["metadata"];
+    row["type"] == "synthetic"
+        && ((metadata["source"] == "goal" && metadata["reminder"] == true)
+            || !metadata["openai.persistent-reminder"].is_null())
+}
+
+/// A row that hands the model input: a user message, or a `synthetic` row (a background result,
+/// a fork notice) other than a reminder or the restart notice, which continues the step it
+/// follows.
 fn input(row: &Value) -> bool {
-    row["type"] == "user" || (row["type"] == "synthetic" && !restart_notice(row))
+    row["type"] == "user" || (row["type"] == "synthetic" && !restart_notice(row) && !reminder(row))
 }
 
 /// The index of the part `read` shows as a final reply: the last text part of a step that
-/// finished with `stop`, or of a step that a service restart cut off (no `finish`, the
-/// restart notice `next`), whose text the resumed turn does not repeat
-/// (docs/agents/opencode.md#sending-and-turn-end).
+/// finished with `stop`, or the text a service restart cut a step off at (aborted, the restart
+/// notice `next`), which the resumed turn does not repeat. Text before a tool call is not the
+/// answer (docs/agents/opencode.md#sending-and-turn-end).
 fn reply_part(row: &Value, next: Option<&Value>) -> Option<usize> {
-    let replied =
-        row["finish"] == "stop" || (row["finish"].is_null() && next.is_some_and(restart_notice));
-    if !replied {
-        return None;
-    }
-    parts(row).iter().rposition(|p| p["type"] == "text")
+    let text = parts(row).iter().rposition(|p| p["type"] == "text")?;
+    let replied = row["finish"] == "stop"
+        || (aborted(row) && next.is_some_and(restart_notice) && text + 1 == parts(row).len());
+    replied.then_some(text)
 }
 
 /// The text of `reply_part`.
@@ -106,7 +115,7 @@ enum End {
     Aborted,
 }
 
-/// Setting changes can appear between a finished reply and the next prompt. An
+/// Setting changes and reminders can appear between a finished reply and the next prompt. An
 /// aborted step needs an immediate successor to distinguish shutdown from a restart
 /// (docs/agents/opencode.md#sending-and-turn-end).
 fn turn_end<'a>(row: &Value, mut after: impl Iterator<Item = &'a Value>) -> Option<End> {
@@ -120,12 +129,17 @@ fn turn_end<'a>(row: &Value, mut after: impl Iterator<Item = &'a Value>) -> Opti
         return None;
     }
     let next = after.find(|r| {
-        !matches!(
-            r["type"].as_str(),
-            Some(
-                "model-switched" | "agent-switched" | "location-switched" | "system" | "compaction"
+        !reminder(r)
+            && !matches!(
+                r["type"].as_str(),
+                Some(
+                    "model-switched"
+                        | "agent-switched"
+                        | "location-switched"
+                        | "system"
+                        | "compaction"
+                )
             )
-        )
     })?;
     (next["type"] == "user").then_some(End::Answered)
 }
@@ -275,7 +289,7 @@ fn current_turn(rows: &[Value], whole: bool) -> Option<&[Value]> {
 }
 
 /// For stop, the named message must still be in this turn, and its first input must be
-/// a user message. A fork notice does not count. A shutdown can leave an ambiguous
+/// a user message. A fork notice or a reminder does not count. A shutdown can leave an ambiguous
 /// aborted step without an idle row (docs/agents/opencode.md#limitations).
 fn starter<'a>(turn: &'a [Value], msg_id: &str) -> Result<Option<&'a str>> {
     if !turn.iter().any(|r| id(r) == msg_id && r["type"] == "user") {
@@ -294,7 +308,7 @@ fn starter<'a>(turn: &'a [Value], msg_id: &str) -> Result<Option<&'a str>> {
     }
     let start = turn
         .iter()
-        .rfind(|r| kind(r, &["user", "synthetic", "assistant"]) && !fork_notice(r));
+        .rfind(|r| kind(r, &["user", "synthetic", "assistant"]) && !fork_notice(r) && !reminder(r));
     Ok(start.filter(|r| r["type"] == "user").map(id))
 }
 
@@ -341,7 +355,7 @@ fn turn_behind(rows: &[Value]) -> (Option<String>, bool) {
         match row["type"].as_str() {
             Some("user") => return (Some(id(row).into()), true),
             Some("idle") => return (opened, true),
-            Some("synthetic") => opened = Some(id(row).into()),
+            Some("synthetic") if !reminder(row) => opened = Some(id(row).into()),
             _ => {}
         }
     }
@@ -381,7 +395,8 @@ fn synthetic_text(row: &Value, text: &str) -> String {
 /// A user message starts a turn. So does a `synthetic` row that opens an execution, after an
 /// `idle` or at the start of history: a background result, which no agent-talk message
 /// started (docs/agents/opencode.md#sending-and-turn-end). One inside an execution (a
-/// restart notice, a result delivered while the execution ran) belongs to its turn.
+/// restart notice, a result delivered while the execution ran) belongs to its turn. A reminder
+/// ahead of the row that opens the turn belongs to none.
 pub fn messages(rows: &[Value], mut turn: Option<String>) -> Vec<(usize, Message)> {
     let mut out = Vec::new();
     for (i, row) in rows.iter().enumerate() {
@@ -389,7 +404,7 @@ pub fn messages(rows: &[Value], mut turn: Option<String>) -> Vec<(usize, Message
         let id = id(row);
         match kind {
             "user" => turn = Some(id.into()),
-            "synthetic" if turn.is_none() => turn = Some(id.into()),
+            "synthetic" if turn.is_none() && !reminder(row) => turn = Some(id.into()),
             "idle" => turn = None,
             _ => {}
         }
@@ -603,6 +618,20 @@ mod tests {
         ];
         assert_eq!(start(&rows, "first", false), "first");
 
+        // So does the first prompt after a plugin's reminder; a background result behind one
+        // still opens the turn.
+        let reminder =
+            json!({"id":"goal","type":"synthetic","metadata":{"source":"goal","reminder":true}});
+        let rows = [row("own", "user"), reminder.clone(), row("idle", "idle")];
+        assert_eq!(start(&rows, "own", false), "own");
+        let rows = [
+            row("steer", "user"),
+            row("result", "synthetic"),
+            reminder,
+            row("idle", "idle"),
+        ];
+        assert_eq!(start(&rows, "steer", false), "-");
+
         // A `shutdown` interrupt ends an execution without an `idle`: the aborted step
         // directly before a user message bounds the next one.
         let rows = [row("next", "user"), aborted.clone(), row("own", "user")];
@@ -659,19 +688,21 @@ mod tests {
     }
 
     /// A service restart cut the reply step off after its text streamed; the resumed turn
-    /// added a short follow-up. Shapes and order from a real session (opencode 2.4.x,
-    /// 2026-11-30), texts shortened.
+    /// added a short follow-up. Order and texts (shortened) from a real session (opencode
+    /// 2.4.x, 2026-11-30), the cut step closed as the source of dev-1615 does.
     #[test]
     fn a_reply_cut_off_by_a_restart_is_part_of_the_answer() {
         let rows = [
             json!({"id":"msg_u","time":{"created":1},"type":"user","text":"review this"}),
             json!({"id":"msg_a1","time":{"created":2,"completed":3},"type":"assistant","finish":"tool-calls",
                 "content":[{"type":"text","text":"Looking."},{"type":"tool","name":"execute","state":{"status":"completed","input":{"code":"x"}}}]}),
-            json!({"id":"msg_a2","time":{"created":4,"firstToken":5,"streamed":6,"completed":9},"type":"assistant",
+            json!({"id":"msg_a2","time":{"created":4,"firstToken":5,"streamed":6,"completed":9},"type":"assistant","finish":"error",
+                "error":{"type":"aborted","message":"Step interrupted"},
                 "content":[{"type":"reasoning","text":"**Refining**"},{"type":"text","text":"The full review."}]}),
             json!({"id":"msg_s","time":{"created":7},"type":"synthetic","metadata":{"notice":"restart"},
                 "text":"The server restarted while you were working. Continue from where you left off without repeating completed work."}),
             json!({"id":"msg_y","time":{"created":8},"type":"system","metadata":{"notice":"instructions"},"text":"The Code Mode tool catalog has changed."}),
+            json!({"id":"msg_r","time":{"created":8},"type":"synthetic","metadata":{"openai.persistent-reminder":{"clock":1}},"text":"The time is 08:39."}),
             json!({"id":"msg_a3","time":{"created":8,"completed":10},"type":"assistant","finish":"stop",
                 "content":[{"type":"reasoning","text":""},{"type":"text","text":"My recommendation stands."}]}),
             json!({"id":"msg_i","time":{"created":11},"type":"idle","outcome":"succeeded"}),
@@ -690,6 +721,12 @@ mod tests {
             t.final_text.as_deref(),
             Some("The full review.\n\nMy recommendation stands.")
         );
+
+        // Text the step went on from to a tool call is not the answer.
+        let mut cut = rows[2].clone();
+        let tool = json!({"type":"tool","name":"shell","state":{"status":"error"}});
+        cut["content"].as_array_mut().unwrap().push(tool);
+        assert_eq!(reply_part(&cut, Some(&rows[3])), None);
     }
 
     /// A steer delivered after a tool step joins the outstanding prompt.
@@ -744,7 +781,8 @@ mod tests {
         assert!(second.final_text.is_none());
     }
 
-    /// A settings change can reach history while the previous reply is streaming.
+    /// A settings change can reach history while the previous reply is streaming, and a
+    /// plugin's reminder before the next prompt.
     #[test]
     fn settings_between_a_reply_and_a_prompt_keep_their_turns_separate() {
         let first = json!({"type":"user","id":"first"});
@@ -755,6 +793,7 @@ mod tests {
             reply,
             json!({"type":"model-switched"}),
             json!({"type":"system"}),
+            json!({"type":"synthetic","metadata":{"openai.persistent-reminder":{"clock":1}}}),
         ];
         assert!(Span::new(first.clone(), rows.clone()).turn("s").is_none());
         rows.push(second);
@@ -762,7 +801,7 @@ mod tests {
         assert_eq!(t.final_text.as_deref(), Some("one"));
 
         rows.reverse();
-        assert!(current_turn(&rows[..3], false).is_none());
+        assert!(current_turn(&rows[..4], false).is_none());
         rows.push(first);
         let turn = current_turn(&rows, false).unwrap();
         assert_eq!(starter(turn, "second").unwrap(), Some("second"));
@@ -779,6 +818,7 @@ mod tests {
             json!({"id":"msg_a1","type":"assistant","finish":"tool-calls","content":[{"type":"tool","name":"subagent","state":{"status":"completed"}}]}),
             json!({"id":"msg_a2","type":"assistant","finish":"stop","content":[{"type":"text","text":"Launched; I will report back."}]}),
             json!({"id":"msg_i1","type":"idle","outcome":"succeeded"}),
+            json!({"id":"msg_r","type":"synthetic","metadata":{"openai.persistent-reminder":{"clock":1}},"text":"The time is 08:39."}),
             json!({"id":"msg_bg","type":"synthetic","metadata":{"source":"subagent"},"text":"<background-result kind=\"subagent\">KIWI</background-result>"}),
             json!({"id":"msg_a3","type":"assistant","finish":"stop","content":[{"type":"text","text":"KIWI"}]}),
             json!({"id":"msg_i2","type":"idle","outcome":"succeeded"}),
@@ -791,6 +831,7 @@ mod tests {
             .collect();
         let turn = |item: &str| &turns.iter().find(|(i, _)| i == item).unwrap().1;
         assert_eq!(turn("msg_a2#0"), "msg_u");
+        assert_eq!(turn("msg_r"), "");
         assert_eq!(turn("msg_bg"), "msg_bg");
         assert_eq!(turn("msg_a3#0"), "msg_bg");
         // A restart notice inside an execution keeps its turn.
@@ -803,7 +844,7 @@ mod tests {
                 .final_text
         };
         assert_eq!(reply(0).as_deref(), Some("Launched; I will report back."));
-        assert_eq!(reply(4).as_deref(), Some("KIWI"));
+        assert_eq!(reply(5).as_deref(), Some("KIWI"));
 
         // A page that starts anywhere carries the turn `messages` gives the whole history.
         let whole = messages(&rows, None);
@@ -822,7 +863,7 @@ mod tests {
             assert_eq!(page, expected, "page from row {k}");
         }
         // Rows that reach neither a user message nor an idle do not tell.
-        assert!(!turn_behind(&[rows[5].clone(), rows[4].clone()]).1);
+        assert!(!turn_behind(&[rows[6].clone(), rows[5].clone()]).1);
     }
 
     #[test]
