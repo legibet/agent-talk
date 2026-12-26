@@ -1,7 +1,7 @@
 # Mistral Vibe
 
 agent-talk drives Vibe sessions through Vibe's app server, one `vibe-app-server` child per
-command, for writes and reads alike. Verified on Vibe 3.2.7.
+command, for writes and reads alike. Verified on Vibe 3.2.7 and rechecked on 3.2.9.
 
 ## Interface
 

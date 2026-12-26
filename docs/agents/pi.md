@@ -2,8 +2,7 @@
 
 agent-talk runs one `pi --mode json` process per `new` or `send` and reads pi's session files for
 history, listings and the turns it is not running. pi has no shared process to join and no marker
-of a live one. Verified on pi 1.7.0; JSON runs, settings, stop and concurrent TUI writes
-were rechecked on 1.10.0.
+of a live one. Headless runs were rechecked on pi 1.11.0 and concurrent TUI writes on 1.10.0.
 
 ## Interface
 
@@ -28,6 +27,7 @@ the process could not outlive the command that started it.
 - `--session <path>` opens the file in place and runs in the directory its header records.
   `--session <id>` is not used: an id found only in another project's directory makes pi ask on
   stdin whether to fork, and json mode would read the prompt as the answer.
+- `--no-session` starts a new in-memory session even when `--session <path>` is also given.
 - `fork` is `new`'s command with `--fork <source file>` beside `--session-id <new id>`, run in
   the directory the source's header records. The source is named by its file because pi matches
   an id partially and across projects. pi reads that file only, whoever holds the session, and
@@ -70,7 +70,7 @@ open in a TUI cannot be told from an idle one, so a send to it is not refused
   extension can continue a run after one. The status comes from the newest assistant message's
   `stopReason`. While the process lives, `wait` reads only its run log, because the file may hold
   a failed message pi is about to retry.
-- **Stop** sends SIGTERM to the pi process. pi 1.7.0 then kills the turn's tool processes, writes
+- **Stop** sends SIGTERM to the pi process. pi then kills the turn's tool processes, writes
   the assistant message with `stopReason: aborted` to the session file and exits within tens of
   milliseconds, without `agent_settled`; `wait` reads the turn from the file as `interrupted`.
   SIGINT is not used: it leaves the tool's process running and loses the partial reply.

@@ -11,6 +11,12 @@ per `new`, `send`, `ls` and `models`, started in the session's working directory
 environment ([architecture.md](../architecture.md#local-state)). The child uses the CLI's stored
 login; no `authenticate` call is needed.
 
+On 3000.18.13, ordinary in-process ACP and `--agent-type lister` returned the same
+`session/list` pages, directory filters and lock metadata. Listing with either mode left logs
+and ran without starting configured MCP servers or discovering plugins. Both still performed
+general startup, including remote configuration with a stored login. The measured startup
+times overlapped, so agent-talk uses ordinary ACP for listing.
+
 Devin can also run local sessions in a background `devin daemon` that every client shares; a
 command's process model comes from `--process-model`, the `process_model` setting, and
 otherwise from the user's Devin account. agent-talk pins `in-process` and leaves starting and

@@ -2,7 +2,7 @@
 
 Each command connects to the shared app-server daemon's control socket, subscribes to a
 thread, submits, observes and disconnects; the turn goes on in the daemon. Verified on codex-cli
-0.179.0 with the daemon on 0.179.0. The daemon updates itself and can run another version than
+0.180.0 with the daemon on 0.180.0. The daemon updates itself and can run another version than
 the CLI; `status` reports both.
 
 ## Interface
@@ -78,7 +78,7 @@ been sent yet.
 - `codex exec` and a TUI outside the daemon are standalone; the ChatGPT desktop app and the VS Code
   extension run their own app-server. `codex exec --remote unix://` runs in the daemon, where
   agent-talk sees its thread like any other. Remote exec can resume by thread ID and override
-  the model with `--model` and effort with `-c model_reasoning_effort=...`. A process holds a
+  the model with `--model` and effort with `--effort` (since 0.180.0). A process holds a
   per-thread writer lock for as long as it has the thread loaded, idle or running, `codex exec`
   for its whole run, and `thread/resume` from another process fails with `-32600 "thread <id>
   already has an active writer"` until the holder lets go: `E_FOREIGN_LIVE`, refused before an
@@ -94,7 +94,8 @@ been sent yet.
 ## Sending and turn end
 
 Every send resumes the thread first: an add to a thread that is not loaded stays dormant until
-some client resumes, and the response's newest turn tells whether the thread is idle.
+some client resumes, and the response's newest turn tells whether the thread is idle. The native
+`codex queue` command tries to resume the thread after enqueueing when given `--resume`.
 
 - **Queue** is `thread/queue/add`, drained FIFO as separate turns. Correlation is the client's
   `clientUserMessageId`, found as `userMessage.clientId` in the containing turn.
@@ -142,6 +143,9 @@ Policy: [behaviour.md](../behaviour.md#approvals). Threads agent-talk started ru
 equivalent refusal), never `cancel`, which would also interrupt the turn. Only the command
 `decline` was exercised; the answers for other kinds follow the schema.
 
+Codex 0.180.0 defaults eligible `workspace-write` threads to `approvalsReviewer: auto_review`.
+A caller creating a thread can set `approvalsReviewer: user` to route requests to subscribers.
+
 Every subscribed connection gets the same request id, and any answer resolves it for all
 (`serverRequest/resolved`); an unanswered one can still be pending after 40 s. Closing a
 connection is not an answer; a later resume replays the request, so requests
@@ -176,6 +180,9 @@ Under approval policy `never`, Codex fails MCP tool calls unless the server entr
 
 ## Limitations
 
+- [Codex's 0.180.0 queue tests](https://github.com/openai/codex/pull/68646) show that a
+  Daybreak message stays at the head of the queue when the active account or model cannot
+  run it. agent-talk does not surface the daemon's warning.
 - A fork of a full-access source took the narrower sandbox of a `config.sandbox_mode` passed
   with `thread/fork` (0.179.0), so the source's full access is not handed on. The same under a
   daemon whose own configuration is narrower was not tried: the configuration here is full
