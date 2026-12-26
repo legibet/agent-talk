@@ -16,6 +16,11 @@ harness and headless `agy -p`, which is what agent-talk does.
 - `agy -p "" --input-format stream-json --output-format stream-json` reads one JSON line per message
   from stdin. agent-talk writes one line and closes stdin, so the process runs one turn and exits.
   Its stdout is the run log ([architecture.md](../architecture.md#local-state)).
+- A message that starts with `/` is still read as a slash command. One that print mode does not
+  offer (`/rename`) is refused before the turn, so the receipt is `rejected` with agy's error; an
+  unknown name is sent as text. agent-talk does not pass `--disable-slash-commands`, which agy's
+  error suggests, because it would also stop a message from invoking one of the user's skills.
+  Messages from an agent sender start with the provenance header and are not affected.
 - There is no cwd flag: agy makes the directory it runs in the conversation's workspace. A `send`
   therefore runs in the directory agent-talk started the conversation in, or else in the first
   workspace agy recorded for it, and is refused (`E_PRECONDITION`) when that directory is gone.
@@ -134,13 +139,13 @@ reads `running` until its status is reset.
   tool that would need a prompt is denied, which ends the turn without a reply, as `completed`.
   Nothing pends, so agent-talk has nothing to answer ([behaviour.md](../behaviour.md#approvals)).
 - Each such denial is recorded as `denied`. The `result` lists denials without naming their steps.
-  Only the step's own `ERROR` update does, and only its message (`permission check failed ...`)
-  tells it from an ordinary tool error. The two are paired in order when their numbers agree;
-  otherwise the approval names no step rather than a wrong one. Only one denial per turn has been
-  seen, so the order is an assumption.
+  Only the step's own `ERROR` update does, and only its message (`permission check failed ...: user
+  denied permission ...`) tells it from an ordinary tool error. The two are paired in order when
+  their numbers agree; otherwise the approval names no step rather than a wrong one. Only one denial
+  per turn has been seen, so the order is an assumption.
 - Full access passes `--dangerously-skip-permissions`. It runs what the user's `ask` rules cover,
-  but their `deny` rules still hold: the tool fails with a message that also starts with `permission
-  check failed`, the turn goes on, and `result` does not list it. So it is not recorded as an
+  but their `deny` rules still hold: the tool fails with `permission check failed ...: Permission
+  denied for ...`, the turn goes on, and `result` does not list it. So it is not recorded as an
   approval; `read --all` shows the failed step.
 - `--mode plan` and `--sandbox` changed nothing in headless runs when tested on 1.2.16, so there is
   no restricted level.
