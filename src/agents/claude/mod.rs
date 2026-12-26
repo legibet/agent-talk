@@ -54,7 +54,7 @@ const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 
 pub struct Claude<'a> {
     store: &'a Store,
-    /// `~/.claude/projects`
+    /// `$CLAUDE_CONFIG_DIR/projects`, default `~/.claude/projects`.
     projects: PathBuf,
     /// `~/.agent-talk/claude-runs`
     runs: Runs,
@@ -197,10 +197,13 @@ impl RunWatch {
 
 impl<'a> Claude<'a> {
     pub fn new(store: &'a Store) -> Self {
-        let home = std::env::home_dir().unwrap_or_default();
+        let config_dir = match std::env::var_os("CLAUDE_CONFIG_DIR") {
+            Some(d) if !d.is_empty() => PathBuf::from(d),
+            _ => std::env::home_dir().unwrap_or_default().join(".claude"),
+        };
         Claude {
             store,
-            projects: home.join(".claude/projects"),
+            projects: config_dir.join("projects"),
             // SIGINT ends a `claude -p` turn as Esc does in its TUI, with a `result`
             // (docs/agents/claude-code.md#sending-and-turn-end).
             runs: Runs::new("claude", "claude", "result", ended, Signal::INT),

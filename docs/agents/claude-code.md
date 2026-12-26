@@ -19,12 +19,13 @@ behaviour can change under an installation.
 
 - **The turn id is the input `uuid`.** Claude keeps it as the `uuid` of the prompt's transcript
   line, so the id is known before the run.
-- **Directory.** Transcripts are `~/.claude/projects/<folder>/<id>.jsonl`. `--resume` from another
-  directory appends to the original file but runs the turn in the other directory. Transcripts are
-  therefore found by id in every folder, and a `send` runs in the directory recorded at `new`, else
-  the first `cwd` of the transcript. When that directory is gone the send is refused
-  (`E_PRECONDITION`) rather than run elsewhere. `ls --cwd` computes the folder name by Claude's own
-  rule, which is read in its binary and not documented.
+- **Directory.** Transcripts are `<config dir>/projects/<folder>/<id>.jsonl`, the config dir being
+  `$CLAUDE_CONFIG_DIR`, else `~/.claude`. `--resume` from another directory appends to the original
+  file but runs the turn in the other directory. Transcripts are therefore found by id in every
+  folder, and a `send` runs in the directory recorded at `new`, else the first `cwd` of the
+  transcript. When that directory is gone the send is refused (`E_PRECONDITION`) rather than run
+  elsewhere. `ls --cwd` computes the folder name by Claude's own rule, which is read in its binary
+  and not documented.
 - **Forking.** `fork` is a `--resume` of the source with `--fork-session` and a new session id.
   Claude copies the messages into a new transcript under the same `uuid`s and does not write to the
   source, even while another process holds it. A turn still running in the source is closed in the
@@ -182,6 +183,7 @@ start a turn with denials of its own before Claude emits the first turn's `resul
   server with `/mcp` corrects it.
 - Claude ignores an unknown `--effort` and runs with the default. Its warning goes to stderr, which
   agent-talk does not show.
-- Transcripts are looked for in `~/.claude` only, so sessions kept elsewhere through
-  `CLAUDE_CONFIG_DIR` cannot be read, continued or forked.
+- agent-talk reads one config dir, the one its own environment names. Sessions of a `claude` started
+  with another `CLAUDE_CONFIG_DIR` are not visible to it. With `CLAUDE_CODE_PROJECT_DIR_NAME`, which
+  renames the project folder (Claude's docs), `ls --cwd` does not find the sessions; `ls` does.
 - Unverified: the end marker of a TUI turn that fails after a tool call.
