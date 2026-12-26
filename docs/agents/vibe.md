@@ -141,8 +141,8 @@ MCP servers with a minimal environment, shares them between sessions, and names 
 - A command killed outright (SIGKILL) leaves its turn for the next opener. agent-talk's next `send`
   ends it. A Vibe TUI or `vibe -p` that resumes the session carries it on without asking.
 - A session with a left turn cannot be forked, although it reads as idle and its turn as
-  `interrupted`: Vibe answers "Cannot fork yet: a turn is still running". Any `send` to it ends the
-  left turn, and the fork then works.
+  `interrupted`: Vibe answers "Cannot fork yet: a turn is still running", to which agent-talk adds
+  the way out. Any `send` to it ends the left turn, and the fork then works.
 - `send` ends any turn a process left unfinished in the session, the user's too (a TUI that crashed
   during a turn). Otherwise Vibe would run that turn on agent-talk's connection, before the message
   and without anyone to approve its tool calls. A reader can tell such a turn from an

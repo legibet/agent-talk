@@ -288,6 +288,11 @@ impl<'a> Vibe<'a> {
             if matches!(e.code, ErrorCode::Locked | ErrorCode::ForeignLive) {
                 e.message
                     .push_str("; Vibe copies only a session that no process has open");
+            } else if e.message.contains("a turn is still running") {
+                // A process left the turn behind (docs/agents/vibe.md#limitations).
+                e.message.push_str(
+                    " No process runs that turn any more: a send to the session ends it, and the fork then works.",
+                );
             }
             e
         })?;
