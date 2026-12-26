@@ -122,7 +122,8 @@ struct Summary {
 /// (docs/agents/antigravity.md#writers-and-liveness).
 const RUNNING: &str = "CASCADE_RUN_STATUS_RUNNING";
 /// docs/agents/antigravity.md#limitations
-const NO_FORK: &str = "agy -p, which agent-talk runs, cannot copy a conversation";
+const NO_FORK: &str =
+    "Antigravity forks omit inherited messages from the transcripts agent-talk reads";
 
 /// How long after a turn's process freed the presence lock the status can still say RUNNING,
 /// with a margin (docs/agents/antigravity.md#sending-and-turn-end).
@@ -340,18 +341,38 @@ impl<'a> Antigravity<'a> {
         Ok((turn, approvals))
     }
 
+    /// A live agy process can stop writing events while the transcript advances.
+    /// A reply there can still be interim (docs/agents/antigravity.md#sending-and-turn-end).
+    fn note_reply(&self, id: &str, mut e: Error) -> Error {
+        if e.code == ErrorCode::Timeout
+            && let Some(turn) = e.receipt.as_ref().and_then(|r| r.turn_id.as_deref())
+            && let Ok(lines) = load(&self.transcript_path(id))
+            && let Some(start) = user_input(&lines, turn)
+        {
+            let (end, _) = turn_span(&lines, start);
+            if let (TurnStatus::Completed, Some(_)) = turn_outcome(&lines[start..end]) {
+                e.message = format!(
+                    "{}. The transcript shows a reply for turn {turn}. Use read to inspect it now. Background work can still change the answer.",
+                    e.message
+                );
+            }
+        }
+        e
+    }
+
     /// Write the message, close stdin, and observe the run to its `result`, until `deadline`
     /// or Ctrl-C, or without a deadline until agy took the message; the process keeps
     /// running after that, tracked by its pid. Then settle the receipt. The caller holds the
     /// conversation lock.
     async fn execute(
         &self,
-        h: String,
+        id: &str,
         mut child: Child,
         mut watch: RunWatch,
         prompt: &str,
         deadline: Option<Instant>,
     ) -> Result<Outcome> {
+        let h = handle(id);
         let log = self.runs.log(&watch.receipt_id);
         if let Some(pid) = child.id() {
             self.store.insert_process(&watch.receipt_id, &h, pid)?;
@@ -383,6 +404,7 @@ impl<'a> Antigravity<'a> {
             approvals,
             Progress::Running,
         )
+        .map_err(|e| self.note_reply(id, e))
     }
 
     /// A turn agent-talk did not run (or whose run log is gone), from the transcript
@@ -680,7 +702,7 @@ impl Agent for Antigravity<'_> {
             receipt_id,
             run: Run::default(),
         };
-        self.execute(h, child, watch, req.message.delivered, deadline)
+        self.execute(&id, child, watch, req.message.delivered, deadline)
             .await
     }
 
@@ -709,7 +731,7 @@ impl Agent for Antigravity<'_> {
             receipt_id,
             run: Run::default(),
         };
-        self.execute(h, child, watch, req.message.delivered, deadline)
+        self.execute(id, child, watch, req.message.delivered, deadline)
             .await
     }
 
@@ -804,6 +826,7 @@ impl Agent for Antigravity<'_> {
             approvals,
             Progress::Running,
         )
+        .map_err(|e| self.note_reply(id, e))
     }
 
     async fn stop(&self, id: &str, target: &TurnRef) -> Result<()> {

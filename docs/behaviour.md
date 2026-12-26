@@ -127,7 +127,8 @@ process. Codex turns have none, since they end only as the daemon reports them.
 A turn ends with its own reply. Work it leaves running in the background (an OpenCode background
 subagent, a Claude background task) reports later, in a turn of its own that `read` shows; `wait`
 on the first turn does not cover it. A canceled Antigravity reply can leave partial text in
-an interrupted turn's `final_text`. It appears as commentary in `read --all`.
+an interrupted turn's `final_text`. It appears as commentary in `read --all`. An Antigravity
+timeout can point to a reply already visible in `read` while the process still runs.
 
 ## Stopping
 

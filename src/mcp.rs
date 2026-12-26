@@ -43,7 +43,8 @@ call new, fork or send with wait=false to get the handle and receipt once accept
 wait with receipt. Where the client moves a long call to the background, set timeout_s to cover \
 the whole turn and let the call return rather than starting a second wait for the same receipt; \
 where the client cancels long calls, keep timeout_s under its limit. Retry wait with the same \
-receipt after E_TIMEOUT, E_TRANSPORT or a client timeout.
+receipt after E_TIMEOUT, E_TRANSPORT or a client timeout. If an antigravity timeout reports \
+a reply in the transcript, read it before waiting again. Background work can change it.
 
 Nothing notifies you when a turn ends: before ending your own turn, have a wait running or \
 returned for every receipt whose result you still need. A turn that leaves background work \

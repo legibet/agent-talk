@@ -138,10 +138,12 @@ delivery. Resending may duplicate the message, so check the outcome first: pass 
 to `wait --receipt` when present, or use `ls --json` (`owned: true` marks sessions `new` or `fork`
 created) and `read` when no receipt was printed. When `new`, `fork` or `send` times out or is
 interrupted, Grok outside a leader, Devin and Vibe cancel the turn, whereas other agents leave it
-running; `wait` reports how it ended in both cases. An accepted Grok `--steer` receipt left before
-its joined turn was seen cannot be waited on; use `read` instead. A sandbox that blocks local
-sockets, localhost HTTP or `~/.agent-talk` can fail with `E_TRANSPORT` or `E_NO_DAEMON` even when
-the service is running.
+running. On Antigravity, if the timeout reports a reply in the transcript, use `read` to inspect
+it before waiting again. Background work can still change the answer.
+
+If an accepted Grok `--steer` receipt lacks the joined turn ID, use `read` to check the reply.
+A sandbox that blocks local sockets, localhost HTTP or `~/.agent-talk` can cause `E_TRANSPORT`
+or `E_NO_DAEMON` even when the service is running.
 
 ## Stop a turn
 

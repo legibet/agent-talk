@@ -1,8 +1,8 @@
 # Antigravity CLI
 
 agent-talk runs one `agy -p` process per `new` or `send` and reads history and liveness from
-agy's files. Headless model selection, history, presence locks, SIGINT, `agy acp` and the shared
-local server were rechecked on agy 1.6.1. The standalone TUI cases were last checked on 1.5.21.
+agy's files. Headless runs, settings, presence locks, SIGINT and native ACP forks were
+rechecked on agy 1.6.4, the shared local server on 1.6.1 and the standalone TUI on 1.5.21.
 agy updates itself in the background, so behaviour can change under an installation.
 
 ## Terms of service
@@ -70,6 +70,20 @@ checks first that the conversation's db or summary row exists (`E_PRECONDITION`)
 needs the conversation's workspace: a `send` to a conversation agent-talk did not start runs in
 the summary's first workspace and is refused when that directory is gone.
 
+### Native forks
+
+On agy 1.6.4, `agy acp` accepts `session/fork {sessionId, cwd, mcpServers: []}` for a saved
+print-mode conversation without first loading it. The new ID survives ACP exit without a
+prompt, and `agy -p --conversation <new id>` continues with the copied history. Repeated
+requests create separate conversations. Forking also succeeded while an idle print-mode
+process held the source's presence lock. Use the source workspace for the ACP request and
+the print-mode process.
+
+agy copies the inherited steps into the new conversation database but leaves them out of
+both JSONL transcripts. The first print-mode turn starts appending at the next step index
+and does not backfill the earlier steps. A fresh ACP `session/load` can replay the inherited
+messages, but gives no step IDs for user messages and does not fill the JSONL gap.
+
 ## Writers and liveness
 
 `presence/<id>.lock` is flocked by the `-p` or TUI process that has the conversation open. A `-p`
@@ -120,6 +134,10 @@ local server ([Limitations](#limitations)).
   saw an unsuccessful exit status, else `unknown`.
 - `wait --receipt` recovers acceptance, the `result` and the denials from the run log; without
   the log, a receipt that names no turn stays `unknown` (no text matching).
+- A live `-p` process can stop emitting events while the transcript continues to grow.
+  At a timeout, agent-talk checks the receipt's turn in the transcript and points to
+  `read` if it ends in a reply. A background task can still produce a later reply, so
+  the timeout stands and the session can remain locked.
 - For a turn agent-talk did not run, `wait` looks at the steps up to the next user input.
   A final response without tool calls means `completed` once the next input appears or the
   lock is free and the status is not `RUNNING`. A turn ending in a `CANCELED` response is
@@ -172,11 +190,11 @@ and inherit the variables of whoever launched agy, so it ranks before `CLAUDE_CO
 
 ## Limitations
 
-- No `fork`: `agy -p` cannot copy a conversation. `agy acp` advertises `session/fork` (since
-  1.5.23), which was not tried: whether `agy -p --conversation` can continue a conversation
-  forked there is unverified (1.6.1).
-- agent-talk drives `agy -p` and not `agy acp`. Weighed again on 1.6.1, ACP would add nothing a
-  caller can use and take away what `-p` gives:
+- agent-talk still refuses `fork` with `E_UNSUPPORTED`. The native copy and print-mode handoff
+  work on 1.6.4, but agent-talk's transcript-based `read` would omit the inherited messages
+  and `wait` would have no transcript steps for their turns. See [Native forks](#native-forks).
+- agent-talk uses `agy -p` to run turns. Moving turns to ACP would lose properties callers
+  rely on:
   - An `agy acp` process takes no presence lock and ignores one that is held, so a conversation
     agent-talk held over ACP would be invisible to a TUI or another `agy -p`, which would write
     over it; `agy -p` holds the lock that agy's TUI, its `conversations` commands and agent-talk
