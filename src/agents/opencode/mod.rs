@@ -610,8 +610,8 @@ impl Agent for OpenCode<'_> {
                     default_model(&svc, &cwd).await?
                 }
             };
-            // The session's effort (the change included), kept across a model change; without
-            // one the service selects the model's default variant.
+            // The effort stored for the session (the change included), kept across a model
+            // change; without one the service selects the model's default variant.
             let model = ModelRef {
                 variant: req.settings.and_then(|s| s.effort.clone()),
                 ..model

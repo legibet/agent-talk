@@ -1,204 +1,186 @@
 # Devin CLI
 
 agent-talk drives local Devin sessions over ACP, one `devin acp` child per command, and reads
-history from Devin's SQLite session store. In-process ACP was rechecked on Devin CLI 3000.17.16.
-Devin can update itself in the background (`auto_update`).
+history from Devin's SQLite session store. Checked on Devin CLI 3000.18.13. Devin can update itself
+in the background (`auto_update`).
 
 ## Interface
 
-ACP (line-delimited JSON-RPC over stdio) to one `devin acp --process-model in-process` child
-per `new`, `send`, `ls` and `models`, started in the session's working directory with the child
-environment ([architecture.md](../architecture.md#local-state)). The child uses the CLI's stored
-login; no `authenticate` call is needed.
+The child is `devin acp --process-model in-process`, speaking line-delimited JSON-RPC over stdio. It
+uses the CLI's stored login; no `authenticate` call is needed.
 
-On 3000.18.13, ordinary in-process ACP and `--agent-type lister` returned the same
-`session/list` pages, directory filters and lock metadata. Listing with either mode left logs
-and ran without starting configured MCP servers or discovering plugins. Both still performed
-general startup, including remote configuration with a stored login. The measured startup
-times overlapped, so agent-talk uses ordinary ACP for listing.
+Devin can also run local sessions in a background `devin daemon` that its clients share. A command's
+process model comes from `--process-model`, the `process_model` setting, and otherwise from the
+user's Devin account. agent-talk pins `in-process`: the daemon starts on demand and outlives the
+command, and starting shared processes is left to the user
+([architecture.md](../architecture.md#processes-and-connections)). What this document says about
+locks and dying turns holds for in-process sessions.
 
-Devin can also run local sessions in a background `devin daemon` that every client shares; a
-command's process model comes from `--process-model`, the `process_model` setting, and
-otherwise from the user's Devin account. agent-talk pins `in-process` and leaves starting and
-stopping the shared daemon to the user.
+Listing uses the ordinary agent too. `--agent-type lister`, the agent behind `devin ls`, returns the
+same entries and lock fields and starts no faster in practice; in both modes no MCP server or plugin
+starts before a session is opened.
 
-`devin -p` is not used: it prints assistant text without a session id, rejects every
-permission request itself, and rewrites a resumed session's `working_directory` to the
-caller's directory.
+`devin -p` is not used: it prints assistant text without a session id, rejects every permission
+request itself, and rewrites a resumed session's `working_directory` to the caller's directory.
 
 ## Sessions and history
 
-- One store for TUI, `-p` and ACP sessions: `sessions.db` (SQLite, WAL), opened read-only and
-  never written by agent-talk. The directory is `$DEVIN_SESSIONS_DIR/cli/` when the override
-  is set, otherwise `~/.local/share/devin/cli/`. Session ids are two-word names.
-- The conversation is the `parent_node_id` chain of `message_nodes` from
-  `sessions.main_chain_id`, read in one statement so that it is one snapshot. Devin copies the
-  system prefix into a new root when it changes, so one logical message can appear in several
-  chains under one `message_id`.
-- `session/prompt` takes a client message id as `_meta["cognition.ai/clientMessageId"]` (a UUID;
-  anything else is ignored silently), echoes it in the `user_message_chunk` and stores it with
-  the user node (`metadata.extensions["chisel/client-message-id"]`). The TUI sets one too; `-p`
-  sets none. A prompt's turn id is that id, else the node's `message_id`.
-- `read`: a user node with `is_user_input` is a `prompt`; the assistant node that ends a turn
-  (`finish_reason: stop`, no tool calls) is `final`, other assistant text `commentary`; each tool
-  call is one `other` message, its status from the matching tool node. Item ids are
-  `<message_id>-<phase>` and the tool call id, both stable across the copies. `--raw` gives the
-  span's `chat_message` records.
-- In the chain a turn ends at the first later `final` node, or `interrupted` at a tool node
-  Devin's cancel marked `Canceled` or the user denied in the TUI (`Rejected {interactive:
-  true}`; after a rejection over ACP or in `-p` the model goes on), or at the system node a
-  cancel leaves after a reply it cut short (`telemetry.source: response_interrupted`). A prompt
-  that comes before any of them leaves the earlier turn `unknown`: the process that took it
-  died, or Devin answered both together (a prompt sent on the holding connection mid-turn is
-  inserted after the running tool result), and the chain does not tell which.
-- `new` is `session/new`, the settings, then the prompt. Devin writes the session row only at the
-  first prompt, so a refused setting leaves just a lock file, and the error says so; the session
-  is recorded as owned at `session/new`. `--name` is `_cognition.ai/session/rename` before the
-  prompt, with the settings: Devin keeps that title over the one it generates from the prompt,
-  and a refused rename fails `new` like a refused setting.
-- `ls` is `session/list`, followed through `nextCursor`, newest `updatedAt` first; `name` is the
-  title, `preview` the chain's first prompt. `origin` is `devin` for every session agent-talk did
-  not start: TUI, `-p` and ACP sessions look the same.
+- The TUI, `-p` and ACP share one store, `sessions.db` (SQLite, WAL), which agent-talk opens
+  read-only. It is in `$DEVIN_SESSIONS_DIR/cli/` when that override is set, otherwise in
+  `~/.local/share/devin/cli/`.
+- The conversation is the `parent_node_id` chain of `message_nodes` from `sessions.main_chain_id`.
+  Devin copies the system prefix into a new root when it changes, so one logical message can appear
+  in several chains, under the same `message_id` and tool call ids. Item ids are built from those.
+- `session/prompt` takes a client message id as `_meta["cognition.ai/clientMessageId"]`. Devin
+  echoes it and stores it with the user node, so it is the turn id. It must be a UUID: Devin ignores
+  anything else without an error, and the echo that marks the prompt accepted does not come. The TUI
+  sets one too; `-p` sets none, and the turn id is then the node's `message_id`.
+- A turn starts at a user node with `is_user_input` and ends at the first of these nodes after it:
+  - the final reply: an assistant node with `finish_reason: stop` and no tool calls;
+  - a tool node marked `Canceled`, left by a cancel during a tool call or while its permission
+    request waits;
+  - a system node "[Response interrupted by user]" (`telemetry.source: response_interrupted`), left
+    by a cancel during a reply, after the partial text;
+  - a tool node the user denied in the TUI (`Rejected {interactive: true}`). After a rejection over
+    ACP or in `-p` (`interactive: false`) the model goes on.
+- A prompt that comes before any of them leaves the earlier turn `unknown`. Either the process that
+  ran it died, or Devin answered both prompts together (a prompt sent on the holding connection
+  during a turn joins it), and the chain does not tell which.
+- Devin writes the session row only at the first prompt. When `new` fails on a refused setting or
+  name, only a lock file is left, and the error says so.
+- `--name` is `_cognition.ai/session/rename`, sent before the first prompt. Devin keeps that title
+  over the one it generates.
+- `ls` reports `origin: devin` for every session agent-talk did not start: TUI, `-p` and ACP
+  sessions look the same.
 
 ## Writers and liveness
 
 A process holds `session_locks/<id>.lock` from opening a session until it exits or, in the TUI,
-moves to another session (`/clear`, `/resume`), idle or not, and a second opener is refused:
-`session/load` fails `-32015` with `data["cognition.ai/errorKind"] = "session_locked"` and
-`lockHolderPid`, before anything is written. agent-talk maps it to `E_LOCKED` when the pid is a
-child it recorded for the session, else `E_FOREIGN_LIVE`, keeping the agent's error. Since Devin
-enforces this lock, agent-talk takes none of its own. Nor does it probe the lock file: a probe takes
-Devin's lock for an instant, and a Devin process opening the session at that moment would fail.
+moves to another session (`/clear`, `/resume`), idle or not. A second opener is refused:
+`session/load` fails with `-32015`, `cognition.ai/errorKind: session_locked` and the holder's pid.
+agent-talk reports `E_LOCKED` when the pid is a child it recorded for the session, else
+`E_FOREIGN_LIVE`. A session a daemon holds is refused in the same way, with the daemon's pid
+(3000.17.20).
 
-The same lock protects a daemon-held session from an in-process client: on Devin 3000.17.20,
-`session/list` reported the daemon PID and `session/load` returned `session_locked` naming it.
+agent-talk does not probe the lock file. A probe takes Devin's lock for an instant, and a Devin
+process opening the session at that moment would fail.
 
-`session/list` reports the holder in `_meta`: `cognition.ai/isLocked` and
-`cognition.ai/lockHolderPid`, which is `null` once the holder exited while the lock file keeps
-its pid. That, not a recorded pid being alive, tells `ls` and `wait` whether
-agent-talk's child still holds the session, because pids are reused. In `ls` a session is
-`running` while the listing names a child agent-talk recorded for it as the holder and that
-child's turn has no end in the chain; otherwise `unknown` with `loaded: yes` while locked (an
-idle TUI holds the lock too), `idle` when the listing says it is not locked, and `unknown` when
-it does not say.
+`session/list` names the holder (`cognition.ai/isLocked`, `cognition.ai/lockHolderPid`), and clears
+it once the holder exited, while the lock file keeps the old pid. `ls` and `wait` rely on the
+listing rather than on a recorded pid being alive, because pids are reused. It has to come from
+another process: for its own sessions the holder reports `isLocked: false`. In `ls` a session is
+
+- `running` while the holder is a child agent-talk recorded and that child's turn has no end in the
+  chain;
+- `unknown` with `loaded: yes` while anything else holds it, an idle TUI included;
+- `idle` when the listing says that no process holds it, and `unknown` when it does not say.
 
 ## Sending and turn end
 
-- `send` checks the session row and its directory, then runs `session/load`, whose history replay
-  is discarded. A locked session fails there ([Writers and liveness](#writers-and-liveness)), so a
-  locked session of the user's reports `E_FOREIGN_LIVE` whatever its mode; only a loaded one has
-  its mode compared ([Approvals](#approvals)). It then applies a settings change, records the
-  intent and the child's pid, and prompts.
-- Devin admits one process per session, so there is no queue: a send while a turn runs is refused
-  by the lock. A second `session/prompt` on the holding connection would join the running turn,
-  but no later command can reach that connection. A steered send is therefore refused by the lock
-  like any other send.
-- The echoed `user_message_chunk` is the acceptance. The `session/prompt` response
-  (`stopReason: end_turn | cancelled`) ends the turn; the reply is the agent text after the last
-  tool call. An error response before acceptance rejects the receipt, one after it fails the
-  turn; a connection lost after acceptance leaves the outcome unknown.
-- Closing the child's stdin or SIGTERM ends it at once; the lock is released and the running turn
-  dies, leaving only its user node, or what a cancel leaves when a tool call was running. So a
-  command observes its turn to the end even without
-  `--wait`, and over MCP the server keeps it ([behaviour.md](../behaviour.md#mcp-server)). At a
-  deadline or signal agent-talk ends the turn with `session/cancel`, then answers pending
-  permission requests `cancelled`; the response comes `cancelled` at once. A cancel during a tool
-  call, or while its permission request waits, leaves the assistant node and a `Canceled` tool
-  node, and one during a reply leaves the partial text and a system node "[Response interrupted
-  by user]" (`telemetry.source: response_interrupted`). Later readers end the turn
-  `interrupted` at either. A cancel before the first step leaves only the user node.
-- `stop` cannot cancel the turn itself: `session/cancel` works only on the connection that
-  prompted, and the lock admits no second process. It records a request in agent-talk's store,
-  which the command holding the turn reads within a second. That command cancels as it does at a
-  deadline and settles the receipt with the `cancelled` response, and `stop` returns once the
-  `devin acp` child has exited and the lock is free. A signal to the child is not used: the ACP
-  cancel also answers the turn's pending permission requests, and only the holding command can
-  send it. A cancel before the turn's first step leaves no marker in the chain, so once a later
-  prompt follows, `wait` tells that turn `interrupted` by the recorded stop.
-- `wait` on a turn no command is observing polls the db once a second until the turn ends, the
-  deadline passes, or something proves nothing will write the end. For a receipt agent-talk ran,
-  that is its recorded child gone, or not holding the session as far as `session/list` says
-  (its pid may have been reused): `interrupted`, or `unknown` when its user node is missing.
-  Otherwise it is `session/list` saying explicitly that no process holds the session: `unknown`,
-  since a killed turn and one that ended without a final reply leave the same chain. The chain
-  is read once more after the proof, in case the writer finished in between. Each
-  `session/list` starts a `devin acp`, so it is asked at most every five seconds.
+- `session/load` replays the session's history before its response; agent-talk discards the replay.
+  `send` refuses a session whose directory no longer exists, since a load would run it in another
+  one.
+- There is no queue: a send while a turn runs is refused by the lock, steered or not. A second
+  `session/prompt` on the holding connection would join the running turn, but no later command can
+  reach that connection.
+- The echoed client message id is the acceptance. The `session/prompt` response ends the turn, and
+  the reply is the agent text after the last tool call.
+- The turn dies with its child, so a command observes its turn to the end even without `--wait`
+  ([behaviour.md](../behaviour.md#sending)). At a deadline or signal it ends the turn with
+  `session/cancel` instead of only closing the child. Devin answers the prompt `cancelled` at once,
+  and a cancel during a tool call or a reply leaves a marker in the chain, the `Canceled` tool node
+  or the "[Response interrupted by user]" system node ([Sessions and
+  history](#sessions-and-history)). A killed child can leave nothing but the user node.
+- A cancel before the turn's first step leaves only the user node as well. Once a later prompt
+  follows, `wait` can call that turn `interrupted` only when `stop` cancelled it, which agent-talk
+  has on record.
+- `stop` goes through the command that holds the turn
+  ([architecture.md](../architecture.md#adapters)), because `session/cancel` works only on the
+  connection that prompted. A signal to the child is not used: it would leave the turn's permission
+  requests unanswered, and after a SIGINT the chain has no marker and a running shell command lives
+  on.
+- `wait` on a turn no command is observing polls the store, since Devin offers no events for it,
+  until the turn ends or nothing can write its end any more:
+  - for a receipt agent-talk ran, when its child exited or no longer holds the session. The turn is
+    `interrupted`, or `unknown` when its user node is missing;
+  - for any other turn, when `session/list` says that no process holds the session. The turn is
+    `unknown`, since a killed turn and one that ended without a final reply leave the same chain.
+
+  A listing that does not name the lock state proves nothing. Each `session/list` starts a `devin
+  acp`, so it is asked less often than the store.
 
 ## Approvals
 
-ACP sessions start in `accept-edits` whatever the user's default mode, `DEVIN_PERMISSION_MODE` or
-configuration (`devin acp` takes no `--permission-mode`): workspace edits run, other commands and
-MCP calls ask, and the user's `permissions.allow` rules apply. Sessions agent-talk starts
-therefore run in `accept-edits` rather than the user's default.
+`session/new` opens every session in `accept-edits`, whatever the user's default mode,
+`DEVIN_PERMISSION_MODE` or configuration, and `devin acp` takes no `--permission-mode`. In that mode
+workspace edits run, other commands and MCP calls ask, and the user's `permissions.allow` rules
+apply. So sessions agent-talk starts run in `accept-edits` rather than in the user's default.
 
 ACP offers `accept-edits`, `smart`, `ask`, `plan` and `bypass`, but neither `normal`, the CLI's
-default, nor `autonomous`: a session stored in one of those two loads as `accept-edits`, and a
-prompt stores that with the session; a load alone stores nothing. So `send` prompts a session
-agent-talk did not start only when the mode `session/load` reports equals its stored
-`agent_mode`, read after the load, when the lock excludes every other writer. Otherwise it
-refuses with `E_UNSUPPORTED` before anything is recorded. `read` and `wait` work on every
-session.
+default, nor `autonomous`. It opens a session stored in one of those two as `accept-edits`. The load
+alone does not change the stored mode, but a prompt stores `accept-edits` with the session (seen for
+`normal`; a prompt to an `autonomous` session was not tried). `send` therefore prompts a session
+agent-talk did not start only when the mode `session/load` reports equals the stored one, and
+otherwise refuses with `E_UNSUPPORTED`. It compares after the load, when the lock keeps every other
+writer out. The refused load can still append Devin's own system nodes to the chain; it adds no
+message. `read` and `wait` work on every session.
+
+`session/set_mode` cannot be used to find out whether a mode exists: Devin answers an unknown one
+with success and stays in the current mode.
 
 On sessions agent-talk started it answers `session/request_permission` with `reject_once` (Devin
-offers no reject-always): the tool fails, the model goes on and the turn ends `end_turn`. On the
-user's sessions requests are recorded and left pending ([behaviour.md](../behaviour.md#approvals)).
+offers no reject-always). The tool fails, the model goes on, and the turn ends normally.
 
-When agent-talk cancels a turn, the `cancelled` answers follow the `session/cancel`, because
-Devin reads a `cancelled` answer that comes first as a skip ("User skipped this tool call") and
-the model goes on. After the cancel the turn ends the same way with or without the answer (a
-`Canceled` tool node, the response `cancelled`): Devin withdraws the request itself with
-`$/cancel_request` and ignores a later answer.
+When agent-talk cancels a turn, the `cancelled` answers ([behaviour.md](../behaviour.md#approvals))
+must follow the `session/cancel`. Devin reads one that comes first as "User skipped this tool call",
+and the model goes on. After the cancel the turn ends the same way with or without the answer: when
+none has come, Devin withdraws the request with `$/cancel_request`, and it ignores a later answer.
 
-Full access is `session/set_mode {modeId: "bypass"}`, which Devin stores with the session and
-every later load keeps, including the user's TUI.
+Full access is `session/set_mode {modeId: "bypass"}`. Devin stores it with the session, and every
+later load keeps it, including one in the user's TUI.
 
 ## Settings
 
-`session/new`, `session/load` and `session/set_config_option` return the current mode and
-`configOptions`, so a value is checked when it is set, without a prompt.
+Devin checks a value when it is set, without a prompt, and keeps model, effort and mode with the
+session, so `send` applies only the values it is given. A session whose stored model the account no
+longer offers is the exception: it loads with the default model.
 
-- Model is `set_config_option model`, which accepts exactly the values its options list (one
-  variant id per family, such as `swe-2-high`) and refuses anything else (`-32602`,
-  `E_PRECONDITION`). `devin acp --model` is not used: it applies to `session/new` only, matches
-  names loosely and ignores an unknown one.
-- Effort is `thought_level` (`medium|high|max` for swe-2), set after the model, since a model
-  change resets it to the family's default; after a model change agent-talk applies the effort
-  the session's settings hold.
-- Devin stores the resulting variant (`swe-2-medium`) and keeps model, effort and mode across loads,
-  so `send` applies only the values it is given. A refused value fails the send before anything is
-  recorded; a value applied before it stays with the session.
-- `models` lists the model options of a `session/new` in a temporary directory, with no prompt
-  (no session row, one lock file). Use this list for `--model`: `devin models list` can show
-  models that ACP does not accept. Efforts are empty in the listing. `thought_level` describes
-  the session's current model when ACP exposes that option; some models omit it.
+- The model is `set_config_option model`, which accepts exactly the values its options list, mostly
+  one variant id per family (`swe-2-high`), and refuses anything else (`E_PRECONDITION`). `devin acp
+  --model` is not used: it applies to `session/new` only, matches names loosely and ignores an
+  unknown one.
+- The effort is `thought_level`. A model change resets it to the family's default, so agent-talk
+  sets it after the model, and after a model change applies again the effort it has recorded for the
+  session.
+- `models` lists the options of a `session/new` in a temporary directory, without a prompt, which
+  leaves a lock file but no session row. `devin models list` can show models that ACP refuses, and
+  does not tell which variant stands for a family. The list depends on the user's account and can
+  shrink to a few models. Efforts are left empty: `thought_level` describes only the session's
+  current model, and some models do not offer it.
 
 ## Caller identity
 
-Devin sets no session variable in shell commands or MCP server environments and sends no session
-in `tools/call` `_meta`. It imports MCP servers from other agents' configuration
+Devin sets no variable that names the session in shell commands or MCP server environments, and
+sends no session in `tools/call` `_meta`. It imports MCP servers from other agents' configuration
 (`~/.claude.json`), so every Devin session starts `agent-talk mcp` when the user registered it
-there.
+there. Such a caller is `unknown`, or attributed to the agent whose variable Devin inherited, unless
+it is pinned ([behaviour.md](../behaviour.md#provenance-and-hops)).
 
 ## Limitations
 
-- No `fork`: Devin copies a session only up to the prompt of one of its steps
-  (`_cognition.ai/revert/forkFromStep` gives the conversation before that step), so no call
-  copies a whole conversation (3000.15.14).
-- A Devin caller is `unknown`, or attributed to the agent whose session variable Devin inherited
-  (a Devin started from a Claude shell carries `CLAUDE_CODE_SESSION_ID`), unless pinned with
-  `--from` or `--caller`.
-- Sessions agent-talk starts run in `accept-edits`, not the user's default mode, and a session
-  agent-talk did not start in a mode ACP does not offer (`normal`, `autonomous`) is refused for
-  `send`.
-- agent-talk does not join daemon-held sessions. Sending through the daemon and handling
-  turns and approvals across daemon clients are unverified.
-- A turn killed with its process before a tool call leaves no marker, so a later reader cannot
-  tell it from a running one without the lock, nor from one that ended without a final reply,
-  nor a prompt joined mid-turn from one whose process died.
-- A pending approval on the user's session cannot be answered by anyone while agent-talk's child
-  holds the lock. `send --wait` waits for its deadline and then cancels the turn; `send` without
-  `--wait` on the CLI observes until it is interrupted; an MCP call with `wait=false` keeps the
-  turn until the server exits.
-- Each `devin acp` run (also for `ls`, `models` and `wait`'s holder checks) leaves a log file
-  under `~/.local/share/devin/cli/logs/`; `models` also leaves a lock file.
+- `fork` is not offered. Devin has no documented method for it, but its ACP extension
+  `_cognition.ai/revert/forkFromStep` can copy a whole conversation when given the chain's last node
+  as `targetNodeId`, without a model call and also while another process holds the source
+  (3000.18.13). agent-talk does not use it yet. Given a `stepId` instead, the copy ends before that
+  step's prompt.
+- agent-talk does not join sessions a daemon holds. Sending, cancelling and approvals through the
+  daemon are unverified.
+- A turn killed before a cancel could mark it leaves only its user node. A reader without the lock
+  cannot tell it from a running turn, nor from one that ended without a final reply.
+- Nobody can answer a pending approval on the user's session while agent-talk's child holds the
+  lock. `send --wait` waits for its deadline and then cancels the turn; `send` without `--wait`
+  observes until it is interrupted; an MCP call with `wait=false` keeps the turn, and the lock, for
+  as long as the server runs.
+- Each `devin acp` run leaves a log file under `~/.local/share/devin/cli/logs/`, those of `ls`,
+  `models` and `wait` included; `models` also leaves a lock file.
 - Unverified: errors from the model service over ACP.

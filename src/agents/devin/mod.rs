@@ -47,8 +47,7 @@ const WIND_DOWN: Duration = Duration::from_secs(10);
 /// process still holds the session (each ask starts a `devin acp`).
 const HOLDER_POLL: Duration = Duration::from_secs(5);
 /// docs/agents/devin.md#limitations
-const NO_FORK: &str =
-    "Devin copies a session only up to one of its earlier steps, not with its whole history";
+const NO_FORK: &str = "agent-talk does not support copying a Devin session yet";
 
 pub struct Devin<'a> {
     store: &'a Store,

@@ -16,8 +16,10 @@ interface, and reads the replies.
   `claude-code.md`: macOS would load a `claude.md` as CLAUDE.md.
 - `.agents/findings/<agent>.md` (git-ignored, on the maintainer's machine only): the evidence
   behind `docs/agents/<agent>.md`, under the same headings. Reach for it when a fact in the
-  agent's doc is in doubt or the agent CLI was upgraded, and record new probe results there.
-  The public docs never cite it.
+  agent's doc is in doubt or the agent CLI was upgraded. It describes the agent's current
+  behaviour, each fact with the version it was last checked on: rewrite the fact a new probe
+  result concerns, following the rules in `.agents/findings/README.md`. The public docs never
+  cite it.
 - `tests/README.md` before running or changing the live harness.
 
 ## The machine has real sessions on it

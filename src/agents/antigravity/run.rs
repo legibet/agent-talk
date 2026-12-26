@@ -138,8 +138,10 @@ struct DeniedStep {
 }
 
 /// Whether a tool step's `ERROR` update is a permission denial. Every tool error has
-/// `type` `TOOL_ERROR`; only the message tells a denial apart (agy 1.5.5 to 1.5.21:
-/// `permission check failed for unsandboxed "<command>": user denied permission …`).
+/// `type` `TOOL_ERROR`; only the message tells a denial apart (agy 1.6.4:
+/// `permission check failed for command "<command>": user denied permission …`). A failure by
+/// a `deny` rule of the user's starts the same way and is matched too, although
+/// `denied_actions` does not list it.
 fn is_denial(tool_info: &Value) -> bool {
     tool_info["error"]["message"]
         .as_str()

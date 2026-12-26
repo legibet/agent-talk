@@ -84,9 +84,7 @@ need agent-talk's connection until they end.
 - the agent children it spawned, by pid, which is how a later command tells an agent-talk run
   from a foreign writer;
 - every approval request seen, and what happened to it;
-- the receipts whose turn `stop` interrupted through an agent-talk process: the request to the
-  command that holds the turn, or the record of a signal to an agent child
-  ([Adapters](#adapters)).
+- the stop requests and signals behind `stop` ([Adapters](#adapters)).
 
 **Session locks.** Claude, Grok in direct mode, Antigravity and pi have no lock between
 processes: a second writer forks or overwrites the conversation. agent-talk therefore takes an OS
@@ -110,20 +108,13 @@ servers, and messages from the child session would be attributed to agent-talk's
 agent-talk is a single Rust binary: agents call it many times per session, so startup time
 matters, and one artifact per platform keeps installation simple.
 
-| module                | responsibility                                                                          |
-| --------------------- | --------------------------------------------------------------------------------------- |
-| `main.rs`             | CLI front-end: arguments, sender from the shell environment, human output, exit codes   |
-| `mcp.rs`              | MCP front-end over stdio: tools, sender from `_meta` or the environment, kept turns     |
-| `ops.rs`              | the operations, independent of front-end: handles, hop limit, settings, dispatch        |
-| `model.rs`            | agent-neutral types and error codes                                                     |
-| `store.rs`            | `store.db`                                                                              |
-| `agents/mod.rs`       | the adapter interface, request types, provenance header                                 |
-| `agents/lifecycle.rs` | receipt and approval lifecycle, observation bounds (deadline, signals), stop requests   |
-| `agents/history.rs`   | read paging; remote history shared by Codex and OpenCode                                |
-| `agents/acp.rs`       | an agent child speaking JSON-RPC over its stdio: ACP for Grok and Devin, Vibe's own     |
-| `agents/child.rs`     | agent CLI children: environment, version, session lock, run logs, the stop signal       |
-| `agents/decode.rs`    | tolerant field decoders                                                                 |
-| `agents/<agent>/`     | one adapter per agent                                                                   |
+The CLI (`main.rs`) and the MCP server (`mcp.rs`) are thin front-ends over the same operations
+(`ops.rs`) with the same result and error types. They differ in where the sender comes from and in
+which turns outlive a call ([behaviour.md](behaviour.md#mcp-server)). `ops.rs` decides everything
+that does not depend on the agent, such as the hop limit and who may change settings, and dispatches
+to one adapter per agent in `agents/<agent>/`. `agents/mod.rs` defines the adapter
+interface, the request types and the provenance header. The other files in `agents/` hold what
+adapters share; each one's header says what it covers.
 
 `tests/live.py` is the regression harness against the real agents
 ([tests/README.md](../tests/README.md)); `skills/agent-talk/` is the skill that teaches agents
@@ -134,7 +125,7 @@ the CLI.
 **Shared lifecycle, separate observe loops.** The receipt and approval lifecycle is
 agent-talk's semantics, not an agent's, so it is implemented once, in `agents/lifecycle.rs`. That
 includes an agent child that failed to spawn or exited before taking the message: its receipt is
-`rejected` whatever the error, since nothing ran. An adapter supplies discovery, submission, the
+`rejected` whatever the error, since no turn ran. An adapter supplies discovery, submission, the
 event source, history lookup and message normalization, and keeps its own observe loop, because
 what proves a turn ended differs between agents: the `turn/completed` event on Codex, a re-read of
 history on OpenCode, the child and its run log on Claude, Antigravity and pi, the
@@ -157,23 +148,17 @@ agent states that have no event (each adapter's doc names them).
 interrupt that reaches the process running the turn:
 
 - a shared agent process (Codex daemon, OpenCode service, Grok leader) takes the agent's
-  interrupt request from any client, so `stop` connects and sends it;
+  interrupt request from any client;
 - a turn on an agent-talk command's own connection (Grok in direct mode, Devin, Vibe) can only
-  be cancelled on that connection. `stop` writes a request to `store.db`, which the holding
-  command polls once a second, since the store is the only channel two agent-talk processes
-  share. That command sends ACP's `session/cancel`, or Vibe's `turn/interrupt`, and settles the
-  receipt as at any end of the turn;
+  be cancelled on that connection. `stop` leaves a request in `store.db`, the only channel two
+  agent-talk processes share, and the holding command polls for it;
 - a detached agent child (Claude, Antigravity, pi) gets the signal its CLI treats as an
-  interrupt, unless its run log already shows the end of the turn. The stop is recorded in
-  `store.db` before the signal, because a CLI signalled early in a turn can exit without its end
-  event, and that run is then `interrupted` instead of `unknown`.
+  interrupt. The stop is recorded before the signal, because a CLI signalled early in a turn can
+  exit without its end event, and that run is then `interrupted` instead of `unknown`.
 
-In the last two cases the child is known by its recorded pid, which may have been reused, so
-`stop` acts only when the process has run as long as the record is old (`ps` elapsed time). It
-returns once the child has exited and the session lock is free, and takes no session lock
-itself, since it writes nothing to the session. A child whose run log already shows the end of the
-turn is not waited for: it may run on for background work
-([behaviour.md](behaviour.md#stopping)).
+In the last two cases the agent child is known by its recorded pid, which may have been reused, so
+`stop` acts only when the process has run as long as the record is old. It takes no session lock,
+since it writes nothing to the session.
 
 **History is paged to the answer.** `read` and turn lookup follow the agent's cursor, newest
 first, until the page is full, the turn is found or history ends, because the wanted turn is

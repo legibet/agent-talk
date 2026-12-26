@@ -156,7 +156,7 @@ async fn set_policy(conn: &Conn, id: &str, policy: &str) -> Result<()> {
 
 /// Visit the session's history from its newest entry back, a page at a time, until `visit`
 /// returns false or the history ends. `session/history/list` cannot filter for this: it
-/// applies a turn filter to the newest 500 entries only
+/// applies a turn filter to a window of the newest entries only, 500 at first
 /// (docs/agents/vibe.md#sessions-and-history).
 async fn walk_back(conn: &Conn, id: &str, mut visit: impl FnMut(&Value) -> bool) -> Result<()> {
     let mut cursor: Option<String> = None;

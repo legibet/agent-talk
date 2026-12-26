@@ -137,7 +137,8 @@ impl<'a> Pi<'a> {
 
     /// Refuse while pi is configured to keep its sessions in a flat custom directory, which
     /// agent-talk does not read (docs/agents/pi.md#sessions-and-history). Checked by every pi
-    /// operation but `models`; a `--session-dir` given to another pi process is not visible.
+    /// operation but `models`, by `stop` after its signal; a `--session-dir` given to another
+    /// pi process is not visible.
     fn check_layout(&self) -> Result<()> {
         let custom = match std::env::var("PI_CODING_AGENT_SESSION_DIR") {
             Ok(d) if !d.is_empty() => Some(format!("PI_CODING_AGENT_SESSION_DIR={d}")),

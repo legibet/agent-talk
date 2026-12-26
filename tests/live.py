@@ -1068,8 +1068,8 @@ def grok_yolo(session_id: str) -> list:
 def grok_tier():
     a = AGENTS["grok"]
     GROK_HOME.mkdir(exist_ok=True)
-    # Without a rule Grok resolves requests itself; this makes `touch`, which only
-    # foreign-approval runs, ask every time.
+    # Without a rule Grok runs `touch` unasked; this makes it, which only foreign-approval
+    # runs, ask every time.
     (GROK_HOME / "config.toml").write_text('[permission]\nask = ["Bash(touch *)"]\n')
     shared(a)
 

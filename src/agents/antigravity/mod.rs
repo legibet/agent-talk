@@ -499,8 +499,8 @@ fn foreign_end(mut turn: model::Turn, closed: bool, held: bool, status: &str) ->
 /// from agent-talk's own child when one runs it, else from the presence lock (`None` when it
 /// could not be checked) and whether the summary status is RUNNING. The status alone proves
 /// neither: a killed run leaves RUNNING with the lock released, until the next process that
-/// opens the conversation resets it shortly after taking the lock, and another agy process may
-/// reset a running turn's status until its next step.
+/// opens the conversation resets it shortly after taking the lock, and that reset also
+/// hits a turn another process runs in it, until its next step.
 fn session_state(own_run: bool, held: Option<bool>, running: bool) -> (SessionState, Loaded) {
     let state = match (own_run, held, running) {
         (true, ..) | (false, Some(true), true) => SessionState::Running,
@@ -1013,7 +1013,7 @@ mod tests {
         );
         assert_eq!(session_state(true, None, false), (S::Running, L::Yes));
         assert_eq!(session_state(false, Some(true), true), (S::Running, L::Yes));
-        // An idle TUI, or a running turn whose status another agy start reset.
+        // An idle TUI, or a running turn whose status another process reset on opening it.
         assert_eq!(
             session_state(false, Some(true), false),
             (S::Unknown, L::Yes)

@@ -598,9 +598,9 @@ fn timestamp(secs: Option<i64>) -> Option<String> {
         .map(|t| t.to_string())
 }
 
-/// The message Codex itself takes as a turn's reply, so that the `turn/completed` summary,
-/// `wait` and `read` agree (docs/agents/codex.md#sessions-and-history): the last non-blank
-/// `final_answer`, else the last non-blank agent message without a phase.
+/// The message taken as a turn's reply, in a `turn/completed` summary as in history: the last
+/// non-blank `final_answer`, else the last non-blank agent message without a phase
+/// (docs/agents/codex.md#sessions-and-history).
 fn reply(items: &[Item]) -> Option<&AgentMessage> {
     let last = |phase| {
         items.iter().rev().find_map(|i| match i {
