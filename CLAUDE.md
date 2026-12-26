@@ -51,11 +51,13 @@ cargo test
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 uv run tests/live.py offline <tier>  # codex claude opencode grok antigravity pi devin vibe, or all
+uv run tests/live.py <tier>/<check>  # only `start` and that check
 ```
 
-Every live tier but `offline` spends real model calls, Grok and Antigravity the most. Run the
-tier of the adapter you changed; run `all` before a release. Add a test only when it would catch
-a real regression. `tests/live.py` is formatted with `ruff format --line-length 120`.
+Every live tier but `offline` spends real model calls. Name single checks while working on one
+behaviour, run the tier of the adapter you changed before finishing, and `all` before a release.
+Add a test only when it would catch a real regression, at the cheapest layer that shows it (unit,
+`offline`, live). `tests/live.py` is formatted with `ruff format --line-length 120`.
 
 ## Keeping docs true
 

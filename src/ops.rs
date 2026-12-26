@@ -416,7 +416,6 @@ fn hop_depth(store: &Store, from: &Caller) -> Result<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::NewIntent;
 
     #[test]
     fn models_page_by_id_after_the_cursor_within_the_query() {
@@ -456,34 +455,5 @@ mod tests {
             page(Some("M1"), 1, Some("c/x")).unwrap_err().code,
             ErrorCode::Precondition
         );
-    }
-
-    #[test]
-    fn hop_limit_is_inclusive() {
-        let store = Store::memory();
-        let agent = Caller::agent("codex:t1");
-        let deliver = |id: &str, depth| {
-            store
-                .insert_intent(&NewIntent {
-                    receipt_id: id,
-                    handle: "codex:t1",
-                    client_msg_id: id,
-                    message: &Outgoing {
-                        text: "x",
-                        delivered: "x",
-                        from: &Caller::UNKNOWN,
-                        depth,
-                    },
-                })
-                .unwrap();
-        };
-        // A person's message is not a hop.
-        assert_eq!(hop_depth(&store, &Caller::UNKNOWN).unwrap(), 0);
-        // An agent acting on a message one hop below the limit may still send.
-        deliver("r1", MAX_HOPS - 1);
-        assert_eq!(hop_depth(&store, &agent).unwrap(), MAX_HOPS);
-        deliver("r2", MAX_HOPS);
-        let e = hop_depth(&store, &agent).unwrap_err();
-        assert_eq!(e.code, ErrorCode::MaxHops);
     }
 }

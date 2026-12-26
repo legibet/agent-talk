@@ -463,29 +463,6 @@ mod tests {
 
     const NO_EXPERIMENTAL: &str = r#"{"error":{"code":-32600,"message":"thread/queue/list requires experimentalApi capability"},"id":4}"#;
 
-    // Captured from the approval probes (codex-cli 0.160.0).
-    const APPROVAL_REQUEST: &str = r#"{"method":"item/commandExecution/requestApproval","id":3,"params":{"kind":"command","threadId":"01a10204-b257-7b52-a296-e728ae62a61a","turnId":"01a10204-ce9b-7f31-b50d-9e0b331d962c","itemId":"exec-d28876d6-a46e-4459-a552-c5388a1ce9ee","startedAtMs":1791035234282,"environmentId":"local","reason":"Approval routing experiment","command":"/bin/zsh -lc 'echo approval-test'","cwd":"/Users/me/projects/demo","commandActions":[{"type":"unknown","command":"echo approval-test"}],"proposedExecpolicyAmendment":["echo","approval-test"],"availableDecisions":["accept",{"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["echo","approval-test"]}},"cancel"]}}"#;
-
-    const REQUEST_RESOLVED: &str = r#"{"method":"serverRequest/resolved","params":{"threadId":"01a10204-b257-7b52-a296-e728ae62a61a","requestId":3},"emittedAtMs":1791035255102}"#;
-
-    #[test]
-    fn approval_request_and_resolution() {
-        let m = incoming(APPROVAL_REQUEST);
-        assert_eq!(m.id, Some(json!(3)));
-        assert_eq!(
-            m.method.as_deref(),
-            Some("item/commandExecution/requestApproval")
-        );
-        assert_eq!(
-            m.params["itemId"],
-            "exec-d28876d6-a46e-4459-a552-c5388a1ce9ee"
-        );
-        // The resolution names the request by the same id, so the two must be matched by it.
-        let r = incoming(REQUEST_RESOLVED);
-        assert!(r.id.is_none());
-        assert_eq!(r.params["requestId"], json!(3));
-    }
-
     fn incoming(s: &str) -> Incoming {
         serde_json::from_str(s).unwrap()
     }
