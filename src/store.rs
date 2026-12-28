@@ -1,9 +1,10 @@
-//! `~/.agent-talk/store.db`: intents, receipts, owned sessions, processes, stops, approvals.
+//! `store.db` in the state directory: intents, receipts, owned sessions, processes, stops,
+//! approvals.
 //! One connection per command, owned by the command's main task.
 
 use crate::agents::{Outgoing, Settings};
 use crate::model::{
-    AgentError, Approval, Caller, CallerKind, Error, Receipt, ReceiptState, Result,
+    AgentError, Approval, Caller, CallerKind, Error, ErrorCode, Receipt, ReceiptState, Result,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::json;
@@ -82,14 +83,30 @@ pub struct NewIntent<'a> {
     pub message: &'a Outgoing<'a>,
 }
 
-/// `~/.agent-talk`, which holds agent-talk's own state (docs/architecture.md#local-state).
+/// The directory of agent-talk's own state: `AGENT_TALK_HOME`, default `~/.agent-talk`
+/// (docs/architecture.md#local-state).
 pub fn state_dir() -> PathBuf {
-    std::env::home_dir().unwrap_or_default().join(".agent-talk")
+    match std::env::var_os("AGENT_TALK_HOME").filter(|dir| !dir.is_empty()) {
+        Some(dir) => dir.into(),
+        None => std::env::home_dir().unwrap_or_default().join(".agent-talk"),
+    }
 }
 
 impl Store {
+    /// Open the store of the state directory, creating both. Every command starts here, so
+    /// this is where a relative `AGENT_TALK_HOME` is refused: it would name another directory
+    /// in every working directory, the one of an agent child included.
     pub fn open() -> Result<Store> {
         let dir = state_dir();
+        if !dir.is_absolute() {
+            return Err(Error::new(
+                ErrorCode::Precondition,
+                format!(
+                    "the state directory {} is not an absolute path; set AGENT_TALK_HOME to one",
+                    dir.display()
+                ),
+            ));
+        }
         std::fs::create_dir_all(&dir)
             .map_err(|e| Error::transport(format!("store: create {}", dir.display()), e))?;
         let db = Connection::open(dir.join("store.db"))?;

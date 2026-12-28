@@ -247,7 +247,9 @@ not authenticated identity.
 Each intent records a hop depth: for an agent sender, one more than the depth of the intent that
 started the caller's current turn (or of the newest non-rejected intent delivered to the caller's
 session); for a person at the CLI, 0. A depth above 3 is refused with `E_MAX_HOPS`, a fixed
-backstop against agents messaging each other without end.
+backstop against agents messaging each other without end. Depth is counted from the intents in
+agent-talk's state directory, so it holds only between agents that use the same one
+([architecture.md](architecture.md#local-state)).
 
 The sender is taken, in this order, from:
 
@@ -330,3 +332,8 @@ CLI exit codes: 0 ok, 2 refused with a stable code, 3 the deadline or a signal e
 - Claude, Grok, Antigravity and pi identify a recorded agent-talk child by pid and an unfinished
   turn. After a crash and pid reuse, a session can stay `E_LOCKED` until the row ages out of the
   newest ten.
+- The run log of a Claude, Antigravity or pi child that has exited is deleted seven days after its
+  last write ([architecture.md](architecture.md#local-state)). From then on `wait` and `stop`
+  judge the turn by the agent's history alone, without what only the log held, such as the error
+  of a failed run. A receipt that still has no turn id is then refused with `E_PRECONDITION` on
+  Antigravity and pi, where the turn cannot be found without one.

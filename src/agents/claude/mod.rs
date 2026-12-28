@@ -3,7 +3,7 @@
 //! Each mutation runs one `claude -p --input-format stream-json` process (`new` with
 //! `--session-id`, `send` with `--resume`) and writes one user line carrying agent-talk's
 //! uuid, which becomes the transcript `user.uuid` and so the turn id. The process's stdout
-//! goes to a run log, `~/.agent-talk/claude-runs/<receipt>.ndjson`, which this command
+//! goes to a run log, `<state dir>/claude-runs/<receipt>.ndjson`, which this command
 //! tails; the process keeps running when the command stops observing (deadline, Ctrl-C, or
 //! the message taken without one), and its pid is recorded so later commands know the run
 //! is still alive. History, turn boundaries and listings come from the transcripts under
@@ -56,7 +56,7 @@ pub struct Claude<'a> {
     store: &'a Store,
     /// `$CLAUDE_CONFIG_DIR/projects`, default `~/.claude/projects`.
     projects: PathBuf,
-    /// `~/.agent-talk/claude-runs`
+    /// `<state dir>/claude-runs`
     runs: Runs,
 }
 
@@ -461,7 +461,7 @@ impl<'a> Claude<'a> {
         let log = self.runs.log(&watch.receipt_id);
         let mut child = self
             .runs
-            .spawn(&mut cmd, cwd, &watch.receipt_id)
+            .spawn(self.store, &mut cmd, cwd, &watch.receipt_id)
             .map_err(|e| reject_unstarted(self.store, &watch.receipt_id, e))?;
         if let Some(pid) = child.id() {
             self.store.insert_process(&watch.receipt_id, &h, pid)?;
@@ -835,8 +835,14 @@ impl Agent for Claude<'_> {
                         pid.unwrap_or_default()
                     );
                 } else {
-                    // Anything else: the transcript rule.
-                    match self.turn_in_transcript(id, &turn_id).await? {
+                    // Anything else: the transcript rule. It fails unless the transcript has
+                    // the prompt, which is the delivery of a receipt whose run log is gone.
+                    let end = self.turn_in_transcript(id, &turn_id).await?;
+                    if unaccepted && let Some(r) = receipt_id.as_deref() {
+                        self.store.accept(r, None, Some(&turn_id), Some(&turn_id))?;
+                        unaccepted = false;
+                    }
+                    match end {
                         Ok(turn) => return Ok(turn),
                         Err(w) => waiting_for = w,
                     }

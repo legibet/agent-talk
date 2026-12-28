@@ -2,7 +2,7 @@
 //!
 //! Each mutation runs one `pi --mode json` process (`new` with `--session-id`, `send` with
 //! `--session <file>`), writes the prompt to its stdin and closes it. The process's stdout
-//! goes to a run log, `~/.agent-talk/pi-runs/<receipt>.ndjson`, which this command tails;
+//! goes to a run log, `<state dir>/pi-runs/<receipt>.ndjson`, which this command tails;
 //! the process keeps running when the command stops observing (deadline, Ctrl-C, or the
 //! message taken without one), and its pid is recorded so later commands know the run is
 //! still alive. The turn id is the id of the user message's entry in the session file,
@@ -51,7 +51,7 @@ pub struct Pi<'a> {
     agent_dir: PathBuf,
     /// `<agent dir>/sessions`
     sessions: PathBuf,
-    /// `~/.agent-talk/pi-runs`
+    /// `<state dir>/pi-runs`
     runs: Runs,
 }
 
@@ -215,7 +215,7 @@ impl<'a> Pi<'a> {
         let log = self.runs.log(&receipt_id);
         let mut child = self
             .runs
-            .spawn(agent_cmd("pi").args(args), cwd, &receipt_id)
+            .spawn(self.store, agent_cmd("pi").args(args), cwd, &receipt_id)
             .map_err(|e| reject_unstarted(self.store, &receipt_id, e))?;
         if let Some(pid) = child.id() {
             self.store.insert_process(&receipt_id, &h, pid)?;

@@ -76,7 +76,9 @@ need agent-talk's connection until they end.
 
 ## Local state
 
-`~/.agent-talk/store.db` (SQLite) holds what agent-talk itself knows, and no connection state:
+agent-talk keeps its own state in one directory: `~/.agent-talk`, or the absolute path in
+`AGENT_TALK_HOME`. `store.db` (SQLite) in it holds what agent-talk itself knows, and no
+connection state:
 
 - the intent of every message, written before anything is sent, with its sender and hop depth;
 - its receipt;
@@ -86,22 +88,41 @@ need agent-talk's connection until they end.
 - every approval request seen, and what happened to it;
 - the stop requests and signals behind `stop` ([Adapters](#adapters)).
 
+Nothing is deleted from `store.db`: which sessions agent-talk started and who sent a message are
+recorded nowhere else.
+
+**One directory is one instance.** `AGENT_TALK_HOME` gives an application that drives agent-talk
+state of its own, apart from the user's. Commands on different directories share none of what is
+listed here: the sessions one started are foreign to the other, each counts hop depth from its
+own intents, and neither sees the other's locks and children, so only the agent's own liveness
+marker keeps two of them from writing to one session. Agents that message each other therefore
+need the same directory. Agent children inherit the variable; a daemon or service started without
+it runs the agent-talk commands of its sessions on the default directory.
+
 **Session locks.** Claude, Grok in direct mode, Antigravity and pi have no lock between
 processes: a second writer forks or overwrites the conversation. agent-talk therefore takes an OS
-file lock in `~/.agent-talk/locks/` for the length of a command, and refuses to write while the
-agent's own liveness marker shows another process holding the session. The lock is released at
-process exit and never inherited by an agent child; a child that outlives its command is tracked
-by pid instead. pi has no liveness marker, so only agent-talk's own children are refused there.
-Devin and Vibe each enforce a lock of their own, so agent-talk takes none and maps the agent's
-refusal to its error codes.
+file lock in `locks/` of the state directory for the length of a command, and refuses to write
+while the agent's own liveness marker shows another process holding the session. The lock is
+released at process exit and never inherited by an agent child; a child that outlives its command
+is tracked by pid instead. pi has no liveness marker, so only agent-talk's own children are
+refused there. Devin and Vibe each enforce a lock of their own, so agent-talk takes none and maps
+the agent's refusal to its error codes.
 
 **Run logs.** The children of Claude, Antigravity and pi write their stdout to a run log per
-receipt in `~/.agent-talk/<agent>-runs/`, which is how `wait` finds the outcome of a turn after
-the sending command exited.
+receipt in `<agent>-runs/` of the state directory, which is how `wait` finds the outcome of a
+turn after the sending command exited. A run log is deleted seven days after its last write, once
+its child has exited; this happens when the same agent's next child is spawned, so no separate
+clean-up runs. The log matters while a caller may still come back to the receipt. Later the
+agent's own history answers for the turn ([behaviour.md](behaviour.md#limitations)), and a
+recorded child whose log is gone does not count as running: its pid can belong to another process
+by then. A child that is still alive keeps its log however long it has been silent, since the log
+is what shows whether its turn has ended.
 
 **Child environment.** Agent children get the user's environment minus `AGENT_TALK_CALLER` and
 the agents' session variables. Otherwise the agent would pass them on to its own shells and MCP
 servers, and messages from the child session would be attributed to agent-talk's caller.
+`AGENT_TALK_HOME` is passed on, so that a child session's own agent-talk commands use the same
+state directory.
 
 ## Code structure
 

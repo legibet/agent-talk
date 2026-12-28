@@ -195,7 +195,8 @@ why it ranks before `CLAUDE_CODE_SESSION_ID` ([behaviour.md](../behaviour.md#pro
   message.
 - After a TUI rewind, `read` still shows the deleted steps, followed by the new ones.
 - After a rewind or an overwrite one turn id can stand for two turns. `wait --turn` takes the one an
-  agent-talk receipt names, else the first.
+  agent-talk receipt names while its run log exists
+  ([architecture.md](../architecture.md#local-state)), else the first.
 - A turn agent-talk did not run is `unknown` when it ended in a denial, or was killed before a
   reply. One killed after an interim reply can read as `completed`.
 - Unverified: whether Auto mode's own review, when it would ask, denies in the way described above;

@@ -97,7 +97,7 @@ files (and the lock files `models` left, once their holder is gone and no sessio
 them), Claude and pi session files and agent-talk's run logs unlinked, the temporary directory
 removed with the Grok sessions in it, Antigravity conversations with
 `agy conversations clean --yes`, which leaves their `brain/<id>/` directory. `--keep` prints what
-it left. Intents stay in `~/.agent-talk/store.db`, files the checks write stay under `target/live-work`, and Devin's own log
+it left. Intents stay in the `store.db` of agent-talk's state directory, files the checks write stay under `target/live-work`, and Devin's own log
 of each `devin acp` run stays in its `logs/`.
 
 ## Results

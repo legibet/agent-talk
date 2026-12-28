@@ -148,8 +148,9 @@ running. On Antigravity, if the timeout reports a reply in the transcript, use `
 it before waiting again. Background work can still change the answer.
 
 If an accepted Grok `--steer` receipt lacks the joined turn ID, use `read` to check the reply.
-A sandbox that blocks local sockets, localhost HTTP or `~/.agent-talk` can cause `E_TRANSPORT`
-or `E_NO_DAEMON` even when the service is running.
+A sandbox that blocks local sockets, localhost HTTP or agent-talk's state directory
+(`AGENT_TALK_HOME`, default `~/.agent-talk`) can cause `E_TRANSPORT` or `E_NO_DAEMON` even when
+the service is running.
 
 ## Stop a turn
 

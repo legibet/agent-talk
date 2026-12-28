@@ -25,7 +25,7 @@ use store::Store;
     name = "agent-talk",
     version,
     about = "Send messages to agent sessions and read the replies",
-    after_help = "Exit codes: 0 ok, 2 refused or invalid arguments, 3 timeout or signal (outcome unknown), 4 transport failure."
+    after_help = "Exit codes: 0 ok, 2 refused or invalid arguments, 3 timeout or signal (outcome unknown), 4 transport failure.\n\nEnvironment:\n  AGENT_TALK_HOME  Directory of agent-talk's own state, an absolute path [default: ~/.agent-talk]"
 )]
 struct Cli {
     /// Print JSON instead of text.

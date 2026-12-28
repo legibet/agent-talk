@@ -28,6 +28,8 @@ pub const SESSION_VARS: [(&str, &str); 6] = [
 /// `AGENT_TALK_CALLER` and the session variables: the agent would pass them on to its own
 /// shell commands and MCP servers, attributing the child session's messages to the
 /// caller of this command. Each agent sets its own variable for its children itself.
+/// `AGENT_TALK_HOME` stays, so that the child session's agent-talk commands use this
+/// command's state directory (docs/architecture.md#local-state).
 pub fn agent_cmd(program: &str) -> Command {
     let mut cmd = Command::new(program);
     cmd.env_remove("AGENT_TALK_CALLER");
@@ -119,7 +121,7 @@ fn parse_etime(etime: &str) -> Option<u64> {
 
 /// Non-blocking exclusive OS lock on a session, held for the duration of the command so
 /// two agent-talk commands never write to one session at once
-/// (docs/architecture.md#local-state): the file `~/.agent-talk/locks/<agent>-<id>`, opened
+/// (docs/architecture.md#local-state): the file `<state dir>/locks/<agent>-<id>`, opened
 /// with O_CLOEXEC so an agent child does not inherit it (a run that outlives the command is
 /// tracked by pid). `why` says what a second writer would break.
 pub fn lock(handle: &str, why: &str) -> Result<File> {
@@ -159,13 +161,18 @@ pub async fn unlocked(handle: &str) -> Result<()> {
     }
 }
 
+/// How long a run log is kept after its last write: long enough for a caller to come back to
+/// the receipt. After that the agent's own history answers for the turn
+/// (docs/architecture.md#local-state).
+const RUN_LOG_RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
 /// The children of an agent CLI that runs one child per mutation (Claude, Antigravity, pi).
-/// Each child writes its stdout to the run log `~/.agent-talk/<agent>-runs/<receipt>.ndjson`,
+/// Each child writes its stdout to the run log `<state dir>/<agent>-runs/<receipt>.ndjson`,
 /// which the command tails and later commands read to recover the receipt, and its stderr
 /// to `<receipt>.stderr` next to it (docs/architecture.md#local-state).
 pub struct Runs {
     program: &'static str,
-    /// `~/.agent-talk/<agent>-runs`
+    /// `<state dir>/<agent>-runs`
     dir: PathBuf,
     /// The run-log event that ends a turn (`result`, `agent_settled`).
     end_event: &'static str,
@@ -197,13 +204,52 @@ impl Runs {
         self.dir.join(format!("{receipt_id}.ndjson"))
     }
 
+    /// Whether the run log of `receipt_id` leaves its turn open: it has no end event yet. A
+    /// log that `prune` deleted is that of a child that had exited, whose pid can since belong
+    /// to another process.
+    fn turn_open(&self, receipt_id: &str) -> bool {
+        let log = self.log(receipt_id);
+        log.is_file() && !(self.ended)(&log)
+    }
+
+    /// Delete the run logs and stderr files last written more than `RUN_LOG_RETENTION` ago,
+    /// except those of a child still alive: silent for that long, it can still be running its
+    /// turn, and its log is what shows that (`turn_open`). Best effort: a file that cannot be
+    /// examined or removed stays for a later spawn.
+    fn prune(&self, store: &Store) {
+        let Ok(files) = std::fs::read_dir(&self.dir) else {
+            return;
+        };
+        for file in files.flatten() {
+            let path = file.path();
+            let written = file.metadata().and_then(|m| m.modified());
+            let old = written.is_ok_and(|t| t.elapsed().is_ok_and(|age| age > RUN_LOG_RETENTION));
+            // Both files of a run are named by its receipt.
+            let receipt_id = path.file_stem().unwrap_or_default().to_string_lossy();
+            let exited =
+                || matches!(store.process(&receipt_id), Ok(pid) if !pid.is_some_and(pid_alive));
+            if old && exited() {
+                // Another command pruning at the same moment can have removed it.
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+
     /// Spawn `cmd` (an `agent_cmd` of the program, arguments set) in `cwd` for `receipt_id`:
     /// stdout to its run log, stderr next to it, stdin piped for the message, and in its own
-    /// process group so that Ctrl-C on agent-talk stops observing, not the turn.
-    pub fn spawn(&self, cmd: &mut Command, cwd: &str, receipt_id: &str) -> Result<Child> {
+    /// process group so that Ctrl-C on agent-talk stops observing, not the turn. Each spawn
+    /// first prunes the old logs, so that they need no clean-up step of their own.
+    pub fn spawn(
+        &self,
+        store: &Store,
+        cmd: &mut Command,
+        cwd: &str,
+        receipt_id: &str,
+    ) -> Result<Child> {
         let log = self.log(receipt_id);
         let stderr = log.with_extension("stderr");
         std::fs::create_dir_all(&self.dir).map_err(|e| Error::transport("create run dir", e))?;
+        self.prune(store);
         let out = File::create(&log).map_err(|e| Error::transport(log.display(), e))?;
         let err = File::create(&stderr).map_err(|e| Error::transport(stderr.display(), e))?;
         cmd.current_dir(cwd)
@@ -284,7 +330,7 @@ impl Runs {
         let Some(pid) = running_child(store, id).await? else {
             return Ok(());
         };
-        if !(self.ended)(&self.log(id)) {
+        if self.turn_open(id) {
             // Recorded first: a process signalled early in its turn can exit without an end
             // event, and `exited_turn` then reads why.
             store.insert_stop(id)?;
@@ -323,7 +369,7 @@ impl Runs {
     pub fn running(&self, procs: &[(String, u32)]) -> Option<u32> {
         procs
             .iter()
-            .find(|(receipt_id, pid)| pid_alive(*pid) && !(self.ended)(&self.log(receipt_id)))
+            .find(|(receipt_id, pid)| pid_alive(*pid) && self.turn_open(receipt_id))
             .map(|(_, pid)| *pid)
     }
 }
@@ -386,14 +432,8 @@ mod tests {
     use crate::model::Caller;
     use crate::store::NewIntent;
 
-    /// A recorded child counts while its process has run at least as long as the record is
-    /// old; a process that started later holds a reused pid, and a gone one is no child.
-    #[tokio::test]
-    async fn recorded_child_is_checked_against_pid_reuse() {
-        let _children = crate::agents::acp::SPAWN_LOCK.lock().await;
-        let store = Store::memory();
-        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
-        let pid = child.id().unwrap();
+    /// Record `pid` as the child spawned for the intent `receipt_id`.
+    fn record_child(store: &Store, receipt_id: &str, pid: u32) {
         let message = Outgoing {
             text: "x",
             delivered: "x",
@@ -402,13 +442,24 @@ mod tests {
         };
         store
             .insert_intent(&NewIntent {
-                receipt_id: "r",
+                receipt_id,
                 handle: "claude:s",
-                client_msg_id: "c",
+                client_msg_id: receipt_id,
                 message: &message,
             })
             .unwrap();
-        store.insert_process("r", "claude:s", pid).unwrap();
+        store.insert_process(receipt_id, "claude:s", pid).unwrap();
+    }
+
+    /// A recorded child counts while its process has run at least as long as the record is
+    /// old; a process that started later holds a reused pid, and a gone one is no child.
+    #[tokio::test]
+    async fn recorded_child_is_checked_against_pid_reuse() {
+        let _children = crate::agents::acp::SPAWN_LOCK.lock().await;
+        let store = Store::memory();
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+        let pid = child.id().unwrap();
+        record_child(&store, "r", pid);
         assert_eq!(running_child(&store, "r").await.unwrap(), Some(pid));
         store.backdate_process("r", 3600);
         assert_eq!(running_child(&store, "r").await.unwrap(), None);
@@ -416,6 +467,38 @@ mod tests {
         store.backdate_process("r", 0);
         assert_eq!(running_child(&store, "r").await.unwrap(), None);
         assert_eq!(running_child(&store, "unknown").await.unwrap(), None);
+    }
+
+    /// Pruning deletes the logs past the retention whose child has exited, and such a child
+    /// no longer counts as running a turn, whatever process now has its pid. The old log of
+    /// a child still alive stays, and with it the turn it leaves open.
+    #[test]
+    fn old_run_logs_of_exited_children_are_pruned() {
+        let store = Store::memory();
+        let runs = Runs {
+            program: "claude",
+            dir: std::env::temp_dir().join(format!("runs-{}", uuid::Uuid::new_v4())),
+            end_event: "result",
+            ended: |_| false,
+            interrupt: Signal::INT,
+        };
+        std::fs::create_dir_all(&runs.dir).unwrap();
+        let (old, recent) = (RUN_LOG_RETENTION * 2, RUN_LOG_RETENTION / 2);
+        for (receipt_id, age) in [("exited", old), ("alive", old), ("recent", recent)] {
+            let log = File::create(runs.log(receipt_id)).unwrap();
+            log.set_modified(std::time::SystemTime::now() - age)
+                .unwrap();
+        }
+        // This process stands for a live child, and for the one that reuses a pid.
+        let pid = std::process::id();
+        record_child(&store, "alive", pid);
+        runs.prune(&store);
+        let running = ["exited", "alive", "recent"].map(|r| runs.running(&[(r.into(), pid)]));
+        let kept = ["exited", "alive", "recent"].map(|r| runs.log(r).is_file());
+        std::fs::remove_dir_all(&runs.dir).unwrap();
+
+        assert_eq!(kept, [false, true, true]);
+        assert_eq!(running, [None, Some(pid), Some(pid)]);
     }
 
     #[test]

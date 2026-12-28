@@ -2,7 +2,7 @@
 //!
 //! Each mutation runs one `agy -p "" --input-format stream-json --output-format stream-json`
 //! process in the conversation's cwd (`--conversation <id>` for `send`) and writes one user
-//! line; its stdout goes to a run log, `~/.agent-talk/antigravity-runs/<receipt>.ndjson`,
+//! line; its stdout goes to a run log, `<state dir>/antigravity-runs/<receipt>.ndjson`,
 //! which this command tails: `init` names the conversation, the `user_input` step update is
 //! the acceptance and its step index the turn id, `result` ends the turn. The process keeps
 //! running when the command stops observing, and its pid is recorded, as for Claude.
@@ -57,7 +57,7 @@ pub struct Antigravity<'a> {
     store: &'a Store,
     /// `~/.gemini/antigravity-cli`
     dir: PathBuf,
-    /// `~/.agent-talk/antigravity-runs`
+    /// `<state dir>/antigravity-runs`
     runs: Runs,
 }
 
@@ -667,9 +667,9 @@ impl Agent for Antigravity<'_> {
         let receipt_id = uuid::Uuid::new_v4().to_string();
         let args = args(None, req.settings);
         // No intent yet, so a spawn failure has no receipt to settle.
-        let mut child = self
-            .runs
-            .spawn(agent_cmd("agy").args(&args), cwd, &receipt_id)?;
+        let mut child =
+            self.runs
+                .spawn(self.store, agent_cmd("agy").args(&args), cwd, &receipt_id)?;
         // The conversation id exists only once agy reports it; the intent is written then,
         // before the message is.
         let id = match bounded(deadline, wait_init(&mut child, &self.runs, &receipt_id)).await {
@@ -725,7 +725,7 @@ impl Agent for Antigravity<'_> {
         })?;
         let child = self
             .runs
-            .spawn(agent_cmd("agy").args(&args), &cwd, &receipt_id)
+            .spawn(self.store, agent_cmd("agy").args(&args), &cwd, &receipt_id)
             .map_err(|e| reject_unstarted(self.store, &receipt_id, e))?;
         let watch = RunWatch {
             receipt_id,

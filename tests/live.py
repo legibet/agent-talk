@@ -46,6 +46,9 @@ DIR = REPO / "target/live-work"
 CMD_TIMEOUT = 900  # seconds a single agent-talk command may take before the check fails
 T = Path(tempfile.gettempdir()) / f"agent-talk-live-{os.getpid()}"  # the run's own files; cleanup removes it
 GROK_HOME = T / "grok"  # Grok runs in a GROK_HOME of its own, away from the user's settings
+# agent-talk's state directory in the live tiers: the user's, since the sessions are real ones.
+STATE = Path(os.environ.get("AGENT_TALK_HOME") or Path.home() / ".agent-talk")
+OFFLINE_STATE = T / "state"  # the offline tier's own, named by AGENT_TALK_HOME
 
 CODEX_MODEL = os.environ.get("LIVE_CODEX_MODEL", "gpt-6-luna")
 CLAUDE_MODEL = os.environ.get("LIVE_CLAUDE_MODEL", "haiku")
@@ -323,7 +326,7 @@ class Mcp:
 
 def run_init(agent: str, receipt_id: str) -> dict:
     """The init event of agent-talk's run log for a Claude or Antigravity receipt."""
-    log = Path.home() / f".agent-talk/{agent}-runs/{receipt_id}.ndjson"
+    log = STATE / f"{agent}-runs/{receipt_id}.ndjson"
     for line in log.read_text().splitlines() if log.exists() else []:
         ev = json.loads(line)
         if agent == "claude" and ev.get("type") == "system" and ev.get("subtype") == "init":
@@ -605,7 +608,7 @@ def shared(a: Agent) -> bool:
 def seed_message(handle: str, depth: int):
     """Record a message `depth` hops deep delivered to `handle` in the offline store. What
     `handle` sends next is one hop deeper, and past 3 hops refused before any agent is contacted."""
-    db = sqlite3.connect(T / ".agent-talk/store.db")
+    db = sqlite3.connect(OFFLINE_STATE / "store.db")
     with contextlib.closing(db), db:
         rid = str(uuid.uuid4())
         db.execute(
@@ -618,7 +621,7 @@ def seed_message(handle: str, depth: int):
 def offline():
     # The agents' own variables come before HOME.
     dirs = ("VIBE_HOME", "GROK_HOME", "CLAUDE_CONFIG_DIR", "PI_CODING_AGENT_DIR", "DEVIN_SESSIONS_DIR")
-    home = {"HOME": str(T), **{var: str(T / var) for var in dirs}}
+    home = {"HOME": str(T), "AGENT_TALK_HOME": str(OFFLINE_STATE), **{var: str(T / var) for var in dirs}}
     cli("ls", "--agent", "pi", env=home)  # creates the store that seed_message writes to
 
     def unreachable():
@@ -641,6 +644,8 @@ def offline():
         ):
             out = cli(*args, env=home, expect_exit=2)
             expect(code(out) == want, f"{' '.join(args)}: {want}")
+        out = cli("ls", "--agent", "pi", env={**home, "AGENT_TALK_HOME": "state"}, expect_exit=2)
+        expect(code(out) == "E_PRECONDITION", "a relative AGENT_TALK_HOME: E_PRECONDITION")
         p = subprocess.run(
             [B, "mcp", "--caller", "bogus"], stdin=subprocess.DEVNULL, capture_output=True, text=True, env=BASE_ENV
         )
@@ -1234,7 +1239,7 @@ def antigravity_tier():
         h = need("antigravity")
         # This send's run log is the one that appears after it starts: the previous check's
         # log can have been written within the same second.
-        runs = Path.home() / ".agent-talk/antigravity-runs"
+        runs = STATE / "antigravity-runs"
         before = set(runs.glob("*.ndjson"))
         p = subprocess.Popen(
             [B, "send", h, COUNT, "--wait", "--json"],
@@ -1406,7 +1411,8 @@ def devin_store_override():
             INSERT INTO message_nodes VALUES ('test-session', 'one', NULL,
                 '{"role":"user","message_id":"first","content":"hello","metadata":{"is_user_input":true}}');
             """)
-    out = cli("read", "devin:test-session", env={"HOME": str(T), "DEVIN_SESSIONS_DIR": str(root)})
+    home = {"HOME": str(T), "AGENT_TALK_HOME": str(OFFLINE_STATE), "DEVIN_SESSIONS_DIR": str(root)}
+    out = cli("read", "devin:test-session", env=home)
     expect([m["text"] for m in out["messages"]] == ["hello"], "read: history from the nested store")
 
 
@@ -1917,7 +1923,7 @@ def cleanup(tier: str):
         p = subprocess.run(["agy", "conversations", "clean", "--yes", sid], capture_output=True, text=True)
         print(f"cleanup: agy conversations clean {sid}: {(p.stdout or p.stderr).strip().splitlines()[-1:]}")
     for agent in ("claude", "antigravity", "pi"):
-        runs = Path.home() / f".agent-talk/{agent}-runs"
+        runs = STATE / f"{agent}-runs"
         for rid in set(receipts.get(agent, [])):
             for suffix in (".ndjson", ".stderr"):
                 (runs / f"{rid}{suffix}").unlink(missing_ok=True)
