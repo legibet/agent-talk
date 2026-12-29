@@ -23,6 +23,8 @@ const PAGE: u32 = 50;
 const LOAD_TIMEOUT: Duration = Duration::from_secs(10);
 /// The delay between two `plugin.list` reads while a location loads.
 const LOAD_POLL: Duration = Duration::from_millis(50);
+/// Maximum size in bytes of a single SSE line or accumulated event data payload.
+const MAX_SSE_FRAME_BYTES: usize = 1024 * 1024;
 
 #[derive(Deserialize)]
 struct Registration {
@@ -570,45 +572,138 @@ impl Service {
                     .timeout(Duration::from_secs(60 * 60 * 24)),
             )
             .await?;
-        Ok(Events {
-            body: Box::pin(resp.bytes_stream()),
-            buf: Vec::new(),
-        })
+        Ok(Events::new(Box::pin(resp.bytes_stream())))
     }
 }
 
 /// `GET /api/event`: one JSON object per `data:` line, no ids, no replay.
 pub struct Events {
     body: Pin<Box<dyn futures_util::Stream<Item = reqwest::Result<bytes::Bytes>> + Send>>,
-    buf: Vec<u8>,
+    pending: bytes::Bytes,
+    line: Vec<u8>,
+    data: Option<String>,
+    pending_cr: bool,
 }
 
 impl Events {
+    fn new(
+        body: Pin<Box<dyn futures_util::Stream<Item = reqwest::Result<bytes::Bytes>> + Send>>,
+    ) -> Self {
+        Self {
+            body,
+            pending: bytes::Bytes::new(),
+            line: Vec::new(),
+            data: None,
+            pending_cr: false,
+        }
+    }
+
+    fn process_line(&mut self) -> Result<Option<Event>> {
+        if self.line.is_empty() {
+            let Some(payload) = self.data.take() else {
+                return Ok(None);
+            };
+            return match serde_json::from_str::<Value>(&payload) {
+                // An event of an unexpected shape is one agent-talk does not act on.
+                Ok(v) => Ok(Some(Event::deserialize(&v).unwrap_or(Event::Other))),
+                Err(e) => {
+                    tracing::warn!("opencode events: undecodable frame: {e}");
+                    Ok(None)
+                }
+            };
+        }
+
+        let exceeded = {
+            let line = String::from_utf8_lossy(&self.line);
+            if let Some(rest) = line.strip_prefix("data:") {
+                let value = rest.strip_prefix(' ').unwrap_or(rest);
+                let added = usize::from(self.data.is_some()).saturating_add(value.len());
+                let current = self.data.as_ref().map_or(0, String::len);
+                if current.saturating_add(added) > MAX_SSE_FRAME_BYTES {
+                    true
+                } else {
+                    match &mut self.data {
+                        Some(buf) => {
+                            buf.push('\n');
+                            buf.push_str(value);
+                        }
+                        None => self.data = Some(value.to_owned()),
+                    }
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        self.line.clear();
+        if exceeded {
+            self.data = None;
+            return Err(Error::new(
+                ErrorCode::Transport,
+                format!("opencode events: SSE frame exceeded {MAX_SSE_FRAME_BYTES} bytes"),
+            ));
+        }
+        Ok(None)
+    }
+
     /// Next event, or `None` when the service closed the stream.
     pub async fn next(&mut self) -> Result<Option<Event>> {
         loop {
-            if let Some(pos) = self.buf.windows(2).position(|w| w == b"\n\n") {
-                let frame: Vec<u8> = self.buf.drain(..pos + 2).collect();
-                let frame = String::from_utf8_lossy(&frame);
-                let data: Vec<&str> = frame
-                    .lines()
-                    .filter_map(|l| l.strip_prefix("data:"))
-                    .map(str::trim_start)
-                    .collect();
-                if data.is_empty() {
-                    continue; // heartbeat comment
-                }
-                match serde_json::from_str::<Value>(&data.join("\n")) {
-                    // An event of an unexpected shape is one agent-talk does not act on.
-                    Ok(v) => return Ok(Some(Event::deserialize(&v).unwrap_or(Event::Other))),
-                    Err(e) => {
-                        tracing::warn!("opencode events: undecodable frame: {e}");
+            while !self.pending.is_empty() {
+                if self.pending_cr {
+                    self.pending_cr = false;
+                    if self.pending[0] == b'\n' {
+                        self.pending = self.pending.slice(1..);
                         continue;
                     }
                 }
+                if let Some(pos) = self.pending.iter().position(|&b| b == b'\r' || b == b'\n') {
+                    if self.line.len().saturating_add(pos) > MAX_SSE_FRAME_BYTES {
+                        self.line.clear();
+                        self.data = None;
+                        return Err(Error::new(
+                            ErrorCode::Transport,
+                            format!(
+                                "opencode events: SSE line exceeded {MAX_SSE_FRAME_BYTES} bytes"
+                            ),
+                        ));
+                    }
+                    self.line.extend_from_slice(&self.pending[..pos]);
+                    let delim = self.pending[pos];
+                    if delim == b'\r' {
+                        if pos + 1 < self.pending.len() {
+                            if self.pending[pos + 1] == b'\n' {
+                                self.pending = self.pending.slice(pos + 2..);
+                            } else {
+                                self.pending = self.pending.slice(pos + 1..);
+                            }
+                        } else {
+                            self.pending.clear();
+                            self.pending_cr = true;
+                        }
+                    } else {
+                        self.pending = self.pending.slice(pos + 1..);
+                    }
+                    if let Some(event) = self.process_line()? {
+                        return Ok(Some(event));
+                    }
+                } else {
+                    if self.line.len().saturating_add(self.pending.len()) > MAX_SSE_FRAME_BYTES {
+                        self.line.clear();
+                        self.data = None;
+                        return Err(Error::new(
+                            ErrorCode::Transport,
+                            format!(
+                                "opencode events: SSE line exceeded {MAX_SSE_FRAME_BYTES} bytes"
+                            ),
+                        ));
+                    }
+                    self.line.extend_from_slice(&self.pending);
+                    self.pending.clear();
+                }
             }
             match self.body.next().await {
-                Some(Ok(chunk)) => self.buf.extend_from_slice(&chunk),
+                Some(Ok(chunk)) => self.pending = chunk,
                 Some(Err(e)) => {
                     return Err(Error::transport("opencode events", e));
                 }
@@ -681,21 +776,134 @@ pub async fn connect(registration: &Path) -> Result<Service> {
 mod tests {
     use super::*;
 
+    fn events_from(chunks: Vec<bytes::Bytes>) -> Events {
+        let stream = futures_util::stream::iter(chunks.into_iter().map(Ok));
+        Events::new(Box::pin(stream))
+    }
+
     #[tokio::test]
     async fn sse_frames_are_split_on_blank_lines() {
-        let chunks: Vec<reqwest::Result<bytes::Bytes>> = vec![
-            Ok(bytes::Bytes::from_static(b"data: {\"id\":\"evt_1\",\"type\":\"server.connected\",\"data\":{}}\n\n: heart")),
-            Ok(bytes::Bytes::from_static(b"beat\n\ndata: {\"id\":\"evt_2\",\"type\":\"session.execution.interrupted\",\"data\":{\"sessionID\":\"ses_x\",\"reason\":\"user\"}}\n\n")),
-        ];
-        let mut ev = Events {
-            body: Box::pin(futures_util::stream::iter(chunks)),
-            buf: Vec::new(),
-        };
+        let mut ev = events_from(vec![
+            bytes::Bytes::from_static(
+                b"data: {\"id\":\"evt_1\",\"type\":\"server.connected\",\"data\":{}}\n\n: heart",
+            ),
+            bytes::Bytes::from_static(
+                b"beat\n\ndata: {\"id\":\"evt_2\",\"type\":\"session.execution.interrupted\",\"data\":{\"sessionID\":\"ses_x\",\"reason\":\"user\"}}\n\n",
+            ),
+        ]);
         assert!(matches!(ev.next().await.unwrap(), Some(Event::Other)));
         match ev.next().await.unwrap() {
             Some(Event::ExecutionEnded { data }) => assert_eq!(data.session_id, "ses_x"),
             _ => panic!("expected an execution end"),
         }
+        assert!(ev.next().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn sse_parses_crlf_and_cr_frame_delimiters() {
+        let mut ev = events_from(vec![
+            bytes::Bytes::from_static(
+                b"data: {\"type\":\"session.execution.succeeded\",\"data\":{\"sessionID\":\"ses_crlf\"}}\r\n\r\n",
+            ),
+            bytes::Bytes::from_static(
+                b"data: {\"type\":\"session.execution.failed\",\"data\":{\"sessionID\":\"ses_cr\"}}\r\r",
+            ),
+        ]);
+        match ev.next().await.unwrap() {
+            Some(Event::ExecutionEnded { data }) => assert_eq!(data.session_id, "ses_crlf"),
+            _ => panic!("expected CRLF execution end"),
+        }
+        match ev.next().await.unwrap() {
+            Some(Event::ExecutionEnded { data }) => assert_eq!(data.session_id, "ses_cr"),
+            _ => panic!("expected CR execution end"),
+        }
+        assert!(ev.next().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn sse_handles_crlf_split_across_chunks() {
+        let mut ev = events_from(vec![
+            bytes::Bytes::from_static(
+                b"data: {\"type\":\"session.execution.succeeded\",\"data\":{\"sessionID\":\"ses_1\"}}\r",
+            ),
+            bytes::Bytes::from_static(b"\n\r"),
+            bytes::Bytes::from_static(
+                b"\ndata: {\"type\":\"session.execution.succeeded\",\"data\":{\"sessionID\":\"ses_2\"}}\r",
+            ),
+            bytes::Bytes::from_static(b"\n\n"),
+            bytes::Bytes::from_static(
+                b"data: {\"type\":\"session.execution.succeeded\",\"data\":{\"sessionID\":\"ses_3\"}}\r",
+            ),
+            bytes::Bytes::from_static(b"\r"),
+        ]);
+        for expected in ["ses_1", "ses_2", "ses_3"] {
+            match ev.next().await.unwrap() {
+                Some(Event::ExecutionEnded { data }) => assert_eq!(data.session_id, expected),
+                _ => panic!("expected execution end for {expected}"),
+            }
+        }
+        assert!(ev.next().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn sse_joins_multiline_data_frames() {
+        let mut ev = events_from(vec![bytes::Bytes::from_static(
+            b"data: {\"type\":\"session.inbox.delivered\",\r\ndata: \"data\":{\"sessionID\":\"ses_m\",\r\ndata: \"inboxID\":\"msg_1\"}}\r\n\r\n",
+        )]);
+        match ev.next().await.unwrap() {
+            Some(Event::InboxDelivered { data }) => {
+                assert_eq!(data.session_id, "ses_m");
+                assert_eq!(data.inbox_id, "msg_1");
+            }
+            _ => panic!("expected inbox delivered event"),
+        }
+        assert!(ev.next().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn sse_discards_continuous_heartbeat_comments() {
+        let comment = bytes::Bytes::from(format!(": {}\r\n", "x".repeat(1024)));
+        let count = (MAX_SSE_FRAME_BYTES / comment.len()) + 64;
+        let mut chunks: Vec<bytes::Bytes> = std::iter::repeat_n(comment, count).collect();
+        chunks.push(bytes::Bytes::from_static(
+            b"\r\ndata: {\"type\":\"session.execution.succeeded\",\"data\":{\"sessionID\":\"ses_hb\"}}\r\n\r\n",
+        ));
+        let mut ev = events_from(chunks);
+        match ev.next().await.unwrap() {
+            Some(Event::ExecutionEnded { data }) => assert_eq!(data.session_id, "ses_hb"),
+            _ => panic!("expected execution end after heartbeats"),
+        }
+        assert!(ev.next().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn sse_rejects_oversized_line() {
+        let oversized = vec![b'a'; MAX_SSE_FRAME_BYTES + 1];
+        let mut ev = events_from(vec![bytes::Bytes::from(oversized)]);
+        let Err(err) = ev.next().await else {
+            panic!("expected transport error for oversized line");
+        };
+        assert_eq!(err.code, ErrorCode::Transport);
+    }
+
+    #[tokio::test]
+    async fn sse_rejects_oversized_multiline_frame() {
+        let line_payload = "x".repeat(64 * 1024);
+        let line = bytes::Bytes::from(format!("data: {line_payload}\r\n"));
+        let count = (MAX_SSE_FRAME_BYTES / line_payload.len()) + 2;
+        let chunks: Vec<bytes::Bytes> = std::iter::repeat_n(line, count).collect();
+        let mut ev = events_from(chunks);
+        let Err(err) = ev.next().await else {
+            panic!("expected transport error for oversized frame");
+        };
+        assert_eq!(err.code, ErrorCode::Transport);
+    }
+
+    #[tokio::test]
+    async fn sse_eof_does_not_dispatch_incomplete_trailing_frame() {
+        let mut ev = events_from(vec![bytes::Bytes::from_static(
+            b"data: {\"type\":\"session.execution.succeeded\",\"data\":{\"sessionID\":\"ses_eof\"}}\r\n",
+        )]);
         assert!(ev.next().await.unwrap().is_none());
     }
 
