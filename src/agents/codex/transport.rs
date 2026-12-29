@@ -58,6 +58,19 @@ struct Pending {
     waiters: HashMap<u64, Waiter>,
 }
 
+#[derive(Serialize)]
+struct RpcRequest<'a, P: Serialize> {
+    id: u64,
+    method: &'a str,
+    params: P,
+}
+
+#[derive(Serialize)]
+struct RpcResponse<'a> {
+    id: &'a Value,
+    result: Value,
+}
+
 pub struct Conn {
     sink: tokio::sync::Mutex<Sink>,
     pending: Arc<Mutex<Pending>>,
@@ -168,7 +181,7 @@ async fn initialize(ws: WebSocketStream<UnixStream>) -> Result<Conn> {
         }),
     )
     .await?;
-    conn.write(json!({"method": "initialized", "params": {}}))
+    conn.write(r#"{"method":"initialized","params":{}}"#.to_string())
         .await?;
     Ok(conn)
 }
@@ -176,9 +189,9 @@ async fn initialize(ws: WebSocketStream<UnixStream>) -> Result<Conn> {
 impl Conn {
     /// Send a request and wait for its response. Agent errors keep code/message/data.
     pub async fn request(&self, method: &str, params: impl Serialize) -> Result<Value> {
-        let params = serde_json::to_value(params)
-            .map_err(|e| Error::transport(format!("encode {method} params"), e))?;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let frame = serde_json::to_string(&RpcRequest { id, method, params })
+            .map_err(|e| Error::transport(format!("encode {method} params"), e))?;
         let (tx, rx) = oneshot::channel();
         {
             let mut p = self.pending.lock().expect("lock poisoned");
@@ -187,9 +200,8 @@ impl Conn {
             }
             p.waiters.insert(id, tx);
         }
-        tracing::debug!(id, method, %params, "send");
-        self.write(json!({"id": id, "method": method, "params": params}))
-            .await?;
+        tracing::debug!(id, method, %frame, "send");
+        self.write(frame).await?;
         match tokio::time::timeout(RPC_TIMEOUT, rx).await {
             Ok(Ok(Ok(v))) => Ok(v),
             Ok(Ok(Err(e))) => Err(Error::from_agent(classify_error(&e), e)),
@@ -251,7 +263,8 @@ impl Conn {
 
     /// Answer a server request.
     pub async fn respond(&self, id: &Value, result: Value) -> Result<()> {
-        self.write(json!({"id": id, "result": result})).await
+        let frame = serde_json::to_string(&RpcResponse { id, result }).expect("serializable");
+        self.write(frame).await
     }
 
     /// True once if notifications were dropped because the buffer was full.
@@ -267,11 +280,11 @@ impl Conn {
         .await;
     }
 
-    async fn write(&self, msg: Value) -> Result<()> {
+    async fn write(&self, text: String) -> Result<()> {
         self.sink
             .lock()
             .await
-            .send(WsMessage::text(msg.to_string()))
+            .send(WsMessage::text(text))
             .await
             .map_err(|e| Error::transport("write", e))
     }
@@ -391,5 +404,104 @@ mod tests {
             "{:?}",
             started.elapsed()
         );
+    }
+
+    struct FailingParams;
+
+    impl Serialize for FailingParams {
+        fn serialize<S: serde::Serializer>(
+            &self,
+            _serializer: S,
+        ) -> std::result::Result<S::Ok, S::Error> {
+            Err(serde::ser::Error::custom("cannot serialize"))
+        }
+    }
+
+    /// A serialization failure in `Conn::request` returns `E_TRANSPORT` with the
+    /// method name and does not register or leak a pending waiter.
+    #[tokio::test]
+    async fn request_encode_failure_does_not_leak_waiter() {
+        let socket = std::env::temp_dir().join(format!("agent-talk-{}.sock", uuid::Uuid::new_v4()));
+        let listener = tokio::net::UnixListener::bind(&socket).expect("bind test socket");
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept client");
+            let mut ws = tokio_tungstenite::accept_async(stream)
+                .await
+                .expect("websocket handshake");
+            let init = match ws.next().await.expect("initialize frame").expect("ws text") {
+                WsMessage::Text(t) => serde_json::from_str::<Value>(t.as_str()).expect("json"),
+                other => panic!("unexpected frame: {other:?}"),
+            };
+            assert_eq!(init["method"], "initialize");
+            ws.send(WsMessage::text(
+                json!({"id": init["id"], "result": {}}).to_string(),
+            ))
+            .await
+            .expect("send initialize response");
+            let initialized = match ws
+                .next()
+                .await
+                .expect("initialized frame")
+                .expect("ws text")
+            {
+                WsMessage::Text(t) => serde_json::from_str::<Value>(t.as_str()).expect("json"),
+                other => panic!("unexpected frame: {other:?}"),
+            };
+            assert_eq!(initialized, json!({"method": "initialized", "params": {}}));
+            // Keep the connection open while the client tests a failing request and a valid one.
+            let ok_req = match ws.next().await.expect("echo frame").expect("ws text") {
+                WsMessage::Text(t) => serde_json::from_str::<Value>(t.as_str()).expect("json"),
+                other => panic!("unexpected frame: {other:?}"),
+            };
+            assert_eq!(ok_req["method"], "thread/read");
+            assert_eq!(ok_req["params"], json!({"id": "t1"}));
+            ws.send(WsMessage::text(
+                json!({"id": ok_req["id"], "result": {"ok": true}}).to_string(),
+            ))
+            .await
+            .expect("send echo response");
+            let resp = match ws.next().await.expect("response frame").expect("ws text") {
+                WsMessage::Text(t) => serde_json::from_str::<Value>(t.as_str()).expect("json"),
+                other => panic!("unexpected frame: {other:?}"),
+            };
+            assert_eq!(resp, json!({"id": 99, "result": {"decision": "decline"}}));
+        });
+
+        let conn = connect(&socket, Some(Instant::now() + Duration::from_secs(5)))
+            .await
+            .expect("connect to test daemon");
+        std::fs::remove_file(&socket).expect("remove test socket");
+
+        let err = conn
+            .request("thread/start", FailingParams)
+            .await
+            .expect_err("unserializable params must fail");
+        assert_eq!(err.code, ErrorCode::Transport);
+        assert!(
+            err.message.contains("encode thread/start params"),
+            "{}",
+            err.message
+        );
+        assert!(
+            conn.pending
+                .lock()
+                .expect("lock poisoned")
+                .waiters
+                .is_empty(),
+            "encoding failure must not leak a pending waiter"
+        );
+
+        let ok = conn
+            .request("thread/read", json!({"id": "t1"}))
+            .await
+            .expect("valid request succeeds after encoding failure");
+        assert_eq!(ok, json!({"ok": true}));
+
+        conn.respond(&json!(99), json!({"decision": "decline"}))
+            .await
+            .expect("respond succeeds");
+
+        server.await.expect("server task completed");
+        conn.close().await;
     }
 }

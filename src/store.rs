@@ -7,7 +7,6 @@ use crate::model::{
     AgentError, Approval, Caller, CallerKind, Error, ErrorCode, Receipt, ReceiptState, Result,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
-use serde_json::json;
 use std::path::PathBuf;
 
 const SCHEMA: &str = r#"
@@ -320,7 +319,11 @@ impl Store {
     pub fn insert_owned(&self, handle: &str, cwd: &str, settings: &Settings) -> Result<()> {
         self.db.execute(
             "INSERT OR REPLACE INTO owned (handle, cwd, args) VALUES (?1, ?2, ?3)",
-            params![handle, cwd, json!(settings).to_string()],
+            params![
+                handle,
+                cwd,
+                serde_json::to_string(settings).expect("serializable")
+            ],
         )?;
         Ok(())
     }
@@ -353,7 +356,7 @@ impl Store {
         if new != old {
             tx.execute(
                 "UPDATE owned SET args = ?2 WHERE handle = ?1",
-                params![handle, json!(new).to_string()],
+                params![handle, serde_json::to_string(&new).expect("serializable")],
             )?;
         }
         tx.commit()?;

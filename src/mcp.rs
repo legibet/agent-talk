@@ -7,7 +7,7 @@
 
 use crate::agents::history::ReadQuery;
 use crate::agents::{Settings, TurnRef, Wait};
-use crate::model::{self, Caller, Error, ErrorCode, Outcome};
+use crate::model::{self, Caller, Error, ErrorCode, ErrorEnvelope, Outcome};
 use crate::ops::{
     self, DEFAULT_TIMEOUT, FirstArgs, ForkArgs, LS_LIMIT, LsArgs, MODELS_LIMIT, Models, ModelsArgs,
     NewArgs, READ_LIMIT, Read, ReadArgs, SendArgs, Sessions, StopArgs, WaitArgs, env_var,
@@ -23,7 +23,6 @@ use rmcp::model::{
 use rmcp::{ServerHandler, ServiceExt, tool, tool_handler, tool_router};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use std::path::PathBuf;
 use std::time::Duration;
 use tokio::sync::oneshot;
@@ -268,7 +267,9 @@ fn absolute(cwd: String) -> Result<PathBuf, CallToolResult> {
 }
 
 fn tool_error(e: &Error) -> CallToolResult {
-    CallToolResult::error(vec![ContentBlock::text(json!({ "error": e }).to_string())])
+    CallToolResult::error(vec![ContentBlock::text(
+        serde_json::to_string(&ErrorEnvelope { error: e }).expect("serializable"),
+    )])
 }
 
 fn tool_result<T: Serialize>(
