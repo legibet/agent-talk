@@ -106,6 +106,45 @@ impl RunWatch {
     }
 }
 
+/// Guards an `agy` child spawned during `Antigravity::start` before `execute` records its
+/// pid in `store.db`. Because `Runs::spawn` disables `kill_on_drop` so detached runs survive
+/// Ctrl-C, any error or cancellation before `execute` must terminate the child explicitly.
+struct StartupChild(Option<Child>);
+
+impl StartupChild {
+    fn new(child: Child) -> Self {
+        Self(Some(child))
+    }
+
+    fn child_mut(&mut self) -> &mut Child {
+        self.0.as_mut().expect("startup child already taken")
+    }
+
+    /// Close stdin, terminate the child, and reap it. Safe to call after `try_wait` already
+    /// observed the child's exit.
+    async fn kill(mut self) {
+        if let Some(child) = self.0.as_mut() {
+            drop(child.stdin.take());
+            let _ = child.kill().await;
+        }
+        self.0 = None;
+    }
+
+    /// Disarm the guard and hand the child to `Antigravity::execute`.
+    fn into_inner(mut self) -> Child {
+        self.0.take().expect("startup child already taken")
+    }
+}
+
+impl Drop for StartupChild {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            drop(child.stdin.take());
+            let _ = child.start_kill();
+        }
+    }
+}
+
 /// One row of `conversation_summaries.db`.
 struct Summary {
     id: String,
@@ -667,16 +706,23 @@ impl Agent for Antigravity<'_> {
         let receipt_id = uuid::Uuid::new_v4().to_string();
         let args = args(None, req.settings);
         // No intent yet, so a spawn failure has no receipt to settle.
-        let mut child =
-            self.runs
-                .spawn(self.store, agent_cmd("agy").args(&args), cwd, &receipt_id)?;
+        let mut child = StartupChild::new(self.runs.spawn(
+            self.store,
+            agent_cmd("agy").args(&args),
+            cwd,
+            &receipt_id,
+        )?);
         // The conversation id exists only once agy reports it; the intent is written then,
         // before the message is.
-        let id = match bounded(deadline, wait_init(&mut child, &self.runs, &receipt_id)).await {
+        let id = match bounded(
+            deadline,
+            wait_init(child.child_mut(), &self.runs, &receipt_id),
+        )
+        .await
+        {
             Ok(id) => id,
             Err(mut e) => {
-                // Closing stdin unsent makes agy exit without a turn.
-                drop(child.stdin.take());
+                child.kill().await;
                 if matches!(e.code, ErrorCode::Timeout | ErrorCode::Interrupted) {
                     e.message = format!(
                         "agy did not report a conversation id before the deadline; no message was sent (agy may leave an empty conversation; run log {})",
@@ -687,23 +733,38 @@ impl Agent for Antigravity<'_> {
             }
         };
         // The id reaches the lock and brain paths.
-        check_id(&id)?;
-        let h = handle(&id);
-        let _lock = lock(&h, SECOND_WRITER)?;
-        self.store.insert_owned(&h, cwd, req.settings)?;
-        self.store.insert_intent(&NewIntent {
-            receipt_id: &receipt_id,
-            handle: &h,
-            // No client message id reaches agy; the receipt id stands in.
-            client_msg_id: &receipt_id,
-            message: &req.message,
-        })?;
+        let _lock = match (|| -> Result<_> {
+            check_id(&id)?;
+            let h = handle(&id);
+            let lock = lock(&h, SECOND_WRITER)?;
+            self.store.insert_owned(&h, cwd, req.settings)?;
+            self.store.insert_intent(&NewIntent {
+                receipt_id: &receipt_id,
+                handle: &h,
+                // No client message id reaches agy; the receipt id stands in.
+                client_msg_id: &receipt_id,
+                message: &req.message,
+            })?;
+            Ok(lock)
+        })() {
+            Ok(lock) => lock,
+            Err(e) => {
+                child.kill().await;
+                return Err(e);
+            }
+        };
         let watch = RunWatch {
             receipt_id,
             run: Run::default(),
         };
-        self.execute(&id, child, watch, req.message.delivered, deadline)
-            .await
+        self.execute(
+            &id,
+            child.into_inner(),
+            watch,
+            req.message.delivered,
+            deadline,
+        )
+        .await
     }
 
     async fn send(&self, id: &str, req: &SendRequest<'_>, wait: Wait) -> Result<Outcome> {
@@ -1060,5 +1121,82 @@ mod tests {
             Some("/Users/me/projects/dir with space")
         );
         assert_eq!(uri_path("/no/scheme"), None);
+    }
+
+    /// Explicit cleanup terminates and reaps a live startup child, and is a safe no-op if
+    /// the child already exited and was reaped by `try_wait`.
+    #[tokio::test]
+    async fn startup_child_kill_terminates_and_reaps() {
+        use std::process::Stdio;
+        use tokio::process::Command;
+
+        let _children = crate::agents::acp::SPAWN_LOCK.lock().await;
+        let child = Command::new("sleep")
+            .arg("30")
+            .stdin(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap();
+        assert!(pid_alive(pid));
+        let guard = StartupChild::new(child);
+        guard.kill().await;
+        assert!(!pid_alive(pid));
+
+        // Already-exited child reaped before cleanup must not error or panic.
+        let mut exited_child = Command::new("true")
+            .stdin(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        exited_child.wait().await.unwrap();
+        let guard = StartupChild::new(exited_child);
+        guard.kill().await;
+    }
+
+    /// Dropping an armed startup guard (e.g. when `Antigravity::start` is cancelled) kills
+    /// the spawned child instead of leaving it running untracked.
+    #[tokio::test]
+    async fn startup_child_drop_kills_child() {
+        use std::process::Stdio;
+        use tokio::process::Command;
+
+        let _children = crate::agents::acp::SPAWN_LOCK.lock().await;
+        let child = Command::new("sleep")
+            .arg("30")
+            .stdin(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap();
+        assert!(pid_alive(pid));
+        let guard = StartupChild::new(child);
+        drop(guard);
+        tokio::time::timeout(Duration::from_secs(5), crate::agents::child::exited(pid))
+            .await
+            .expect("dropped startup child should exit");
+        assert!(!pid_alive(pid));
+    }
+
+    /// Disarming the guard with `into_inner` leaves the child alive for `execute`.
+    #[tokio::test]
+    async fn startup_child_into_inner_leaves_child_alive() {
+        use std::process::Stdio;
+        use tokio::process::Command;
+
+        let _children = crate::agents::acp::SPAWN_LOCK.lock().await;
+        let child = Command::new("sleep")
+            .arg("30")
+            .stdin(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap();
+        let guard = StartupChild::new(child);
+        let mut child = guard.into_inner();
+        assert!(child.try_wait().unwrap().is_none());
+        assert!(pid_alive(pid));
+        child.kill().await.unwrap();
+        assert!(!pid_alive(pid));
     }
 }
