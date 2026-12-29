@@ -7,13 +7,14 @@ mod store;
 use agents::history::ReadQuery;
 use agents::{Settings, TurnRef, Wait};
 use clap::{Args, Parser, Subcommand};
-use model::{Approval, Caller, CallerKind, Outcome, Receipt, Role, Turn, TurnStatus};
+use model::{
+    Approval, Caller, CallerKind, ErrorEnvelope, Outcome, Receipt, Role, Turn, TurnStatus,
+};
 use ops::{
     DEFAULT_TIMEOUT, FirstArgs, ForkArgs, LsArgs, Models, ModelsArgs, NewArgs, Read, ReadArgs,
     SendArgs, Sessions, Status, StopArgs, WaitArgs, env_var, pinned_caller,
 };
 use serde::Serialize;
-use serde_json::json;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -337,7 +338,7 @@ fn main() -> ExitCode {
         Err(e) => {
             if json {
                 // Nothing more can be reported when this write fails.
-                let _ = emit(|out| writeln!(out, "{}", pretty(&json!({ "error": e }))));
+                let _ = emit(|out| writeln!(out, "{}", pretty(&ErrorEnvelope { error: &e })));
             } else {
                 eprintln!("error: {e}");
                 if let Some(state) = e.state {

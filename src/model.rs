@@ -175,6 +175,12 @@ impl From<rusqlite::Error> for Error {
     }
 }
 
+/// Wire envelope for CLI `--json` and MCP tool error output: `{"error": ...}`.
+#[derive(Debug, Serialize)]
+pub struct ErrorEnvelope<'a> {
+    pub error: &'a Error,
+}
+
 string_enum! {
     /// How far an intent whose outcome is unknown got (`Error::state`).
     pub enum Progress {
@@ -450,5 +456,37 @@ mod tests {
         let odd = json!({"code": -32000});
         let e = AgentError::from_value(odd.clone());
         assert_eq!((e.code, e.message), (-32000, odd.to_string()));
+    }
+
+    #[test]
+    fn error_envelope_serializes_expected_shape() {
+        let mut e = Error::new(ErrorCode::Precondition, "bad input");
+        let plain: Value =
+            serde_json::from_str(&serde_json::to_string(&ErrorEnvelope { error: &e }).unwrap())
+                .unwrap();
+        assert_eq!(
+            plain,
+            json!({
+                "error": {
+                    "code": "E_PRECONDITION",
+                    "message": "bad input",
+                }
+            })
+        );
+
+        e.state = Some(Progress::Running);
+        let with_state: Value =
+            serde_json::from_str(&serde_json::to_string(&ErrorEnvelope { error: &e }).unwrap())
+                .unwrap();
+        assert_eq!(
+            with_state,
+            json!({
+                "error": {
+                    "code": "E_PRECONDITION",
+                    "message": "bad input",
+                    "state": "running",
+                }
+            })
+        );
     }
 }
