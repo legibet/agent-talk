@@ -274,7 +274,7 @@ impl Runs {
                 Error::transport(format!("write the message to {}", self.program), e)
             })?,
         }
-        // Dropping the handle closes the pipe; `shutdown` does not (a no-op on tokio 1.53.2).
+        // Dropping the handle closes the pipe so the child sees EOF.
         drop(stdin);
         Ok(())
     }
