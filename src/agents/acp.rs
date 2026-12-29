@@ -10,6 +10,7 @@
 //! requests; the adapter decides.
 
 use crate::model::{AgentError, Error, ErrorCode, Result};
+use rustix::process::{Pid, Signal};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
@@ -139,6 +140,10 @@ pub struct Conn {
     /// The ACP `initialize` response (Grok: `_meta.modelState` lists the account's models).
     pub init: Value,
     child: Child,
+    /// Process group ID of `child` (set with `.process_group(0)`), recorded at spawn
+    /// because `child.id()` becomes `None` after reaping. Cleared once signaled so
+    /// `Drop` never signals the same group twice.
+    pgid: Option<Pid>,
     stdin: tokio::sync::Mutex<Option<ChildStdin>>,
     shared: Arc<Shared>,
     next_id: AtomicU64,
@@ -146,11 +151,14 @@ pub struct Conn {
     /// Server requests `discard_notifications` set aside: delivered before newer events.
     held: VecDeque<ServerRequest>,
     reader: JoinHandle<()>,
+    stderr_reader: JoinHandle<()>,
 }
 
 impl Drop for Conn {
     fn drop(&mut self) {
         self.reader.abort();
+        self.stderr_reader.abort();
+        self.kill_group();
     }
 }
 
@@ -159,7 +167,8 @@ impl Drop for Conn {
 /// stdio. `agent` names it in errors.
 pub async fn spawn(mut cmd: Command, agent: &'static str) -> Result<Conn> {
     // Its own process group, so that Ctrl-C reaches agent-talk, which then ends the
-    // turn itself; kill_on_drop for a command that unwinds without closing.
+    // turn itself, and teardown can signal the whole group; kill_on_drop for a command
+    // that unwinds without closing.
     let mut child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -168,6 +177,10 @@ pub async fn spawn(mut cmd: Command, agent: &'static str) -> Result<Conn> {
         .kill_on_drop(true)
         .spawn()
         .map_err(|e| Error::transport(format!("spawn {agent}"), e))?;
+    let pgid = child
+        .id()
+        .and_then(|id| i32::try_from(id).ok())
+        .and_then(Pid::from_raw);
     let stdout = child.stdout.take().expect("stdout is piped");
     let mut err_pipe = child.stderr.take().expect("stderr is piped");
     let shared = Arc::new(Shared {
@@ -176,7 +189,7 @@ pub async fn spawn(mut cmd: Command, agent: &'static str) -> Result<Conn> {
         stderr: Mutex::default(),
     });
     let tail = Arc::clone(&shared);
-    tokio::spawn(async move {
+    let stderr_reader = tokio::spawn(async move {
         let mut buf = [0u8; 1024];
         while let Ok(n) = err_pipe.read(&mut buf).await
             && n > 0
@@ -196,11 +209,13 @@ pub async fn spawn(mut cmd: Command, agent: &'static str) -> Result<Conn> {
         init: Value::Null,
         stdin: tokio::sync::Mutex::new(child.stdin.take()),
         child,
+        pgid,
         shared,
         next_id: AtomicU64::new(1),
         events,
         held: VecDeque::new(),
         reader,
+        stderr_reader,
     };
     conn.init = conn
         .request(
@@ -305,14 +320,32 @@ impl Conn {
 
     /// Close stdin, which ends the child (Grok in direct mode exits within about two
     /// seconds; what becomes of a running turn is in docs/agents/grok.md#sending-and-turn-end),
-    /// and reap it; killed after 10 s.
+    /// wait up to 10 s for it to exit, then kill its process group and stop the stdio tasks.
     pub async fn close(mut self) {
         drop(self.stdin.lock().await.take());
-        if tokio::time::timeout(Duration::from_secs(10), self.child.wait())
+        let timed_out = tokio::time::timeout(Duration::from_secs(10), self.child.wait())
             .await
-            .is_err()
-        {
+            .is_err();
+        self.kill_group();
+        if timed_out {
             let _ = self.child.kill().await;
+        }
+        self.reader.abort();
+        self.stderr_reader.abort();
+        let _ = (&mut self.reader).await;
+        let _ = (&mut self.stderr_reader).await;
+    }
+
+    fn kill_group(&mut self) {
+        if let Some(pgid) = self.pgid.take()
+            && let Err(e) = rustix::process::kill_process_group(pgid, Signal::KILL)
+            && e != rustix::io::Errno::SRCH
+        {
+            tracing::debug!(
+                pgid = pgid.as_raw_nonzero().get(),
+                error = %e,
+                "kill process group"
+            );
         }
     }
 
@@ -491,5 +524,93 @@ mod tests {
             .collect();
         assert_eq!(order, ["request 7", "notification c"]);
         conn.close().await;
+    }
+
+    async fn wait_for(timeout: Duration, mut cond: impl FnMut() -> bool) -> bool {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            if cond() {
+                return true;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    async fn spawn_with_grandchild() -> (Conn, u32) {
+        // Spawn a background `sleep` grandchild that inherits stderr while closing stdin/stdout,
+        // report its PID in the `initialize` response, then wait for stdin EOF.
+        let script = [
+            "sleep 30 </dev/null >/dev/null &",
+            "gpid=$!",
+            "read l",
+            r#"echo "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"grandchild\":$gpid}}""#,
+            "read l",
+        ]
+        .join("\n");
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", &script]);
+        let conn = spawn(cmd, "test agent").await.unwrap();
+        let grandchild = u32::try_from(conn.init["grandchild"].as_u64().unwrap()).unwrap();
+        (conn, grandchild)
+    }
+
+    #[tokio::test]
+    async fn close_kills_grandchild_and_stops_stderr_reader() {
+        let _children = SPAWN_LOCK.lock().await;
+        let (conn, grandchild) = spawn_with_grandchild().await;
+        let shared = Arc::downgrade(&conn.shared);
+        assert!(crate::agents::child::pid_alive(grandchild));
+        assert_eq!(shared.strong_count(), 3);
+
+        conn.close().await;
+
+        assert!(
+            wait_for(Duration::from_secs(2), || {
+                !crate::agents::child::pid_alive(grandchild)
+            })
+            .await,
+            "grandchild {grandchild} still alive after Conn::close"
+        );
+        assert!(
+            wait_for(Duration::from_secs(2), || shared.strong_count() == 0).await,
+            "stderr/stdout reader task still holding Shared (strong_count={})",
+            shared.strong_count()
+        );
+    }
+
+    #[tokio::test]
+    async fn drop_kills_child_grandchild_and_stops_stderr_reader() {
+        let _children = SPAWN_LOCK.lock().await;
+        let (conn, grandchild) = spawn_with_grandchild().await;
+        let child_pid = conn.pid().unwrap();
+        let shared = Arc::downgrade(&conn.shared);
+        assert!(crate::agents::child::pid_alive(child_pid));
+        assert!(crate::agents::child::pid_alive(grandchild));
+        assert_eq!(shared.strong_count(), 3);
+
+        drop(conn);
+
+        assert!(
+            wait_for(Duration::from_secs(2), || {
+                !crate::agents::child::pid_alive(child_pid)
+            })
+            .await,
+            "direct child {child_pid} still alive after drop(conn)"
+        );
+        assert!(
+            wait_for(Duration::from_secs(2), || {
+                !crate::agents::child::pid_alive(grandchild)
+            })
+            .await,
+            "grandchild {grandchild} still alive after drop(conn)"
+        );
+        assert!(
+            wait_for(Duration::from_secs(2), || shared.strong_count() == 0).await,
+            "stderr/stdout reader task still holding Shared (strong_count={})",
+            shared.strong_count()
+        );
     }
 }
