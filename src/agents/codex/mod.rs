@@ -11,7 +11,7 @@ use self::protocol::{
     turns_newest_first,
 };
 use self::transport::{Conn, Event, ServerRequest, decode};
-use crate::agents::child::{cli_version, probe};
+use crate::agents::child::{cli_version, query};
 use crate::agents::history::{ReadPage, ReadQuery, RemoteHistory, first_line};
 use crate::agents::lifecycle::{
     ApprovalPolicy, approval_policy, bounded, not_started_here, record, resolve, settle,
@@ -662,43 +662,40 @@ impl Agent for Codex<'_> {
     }
 
     async fn status(&self) -> AgentStatus {
-        let daemon_status = async {
-            match self.connect(None).await {
-                Ok(conn) => {
-                    let queue = self
-                        .probe(
-                            &conn,
-                            "thread/queue/list",
-                            json!({"threadId": DUMMY_THREAD}),
-                        )
-                        .await;
-                    conn.close().await;
-                    // The daemon's version can differ from the CLI's: it updates itself, and a
-                    // running daemon keeps its version until restarted.
-                    let server = probe("codex", &["app-server", "daemon", "version"], None)
-                        .await
-                        .ok()
-                        .filter(|out| out.status.success())
-                        .and_then(|out| serde_json::from_slice::<Value>(&out.stdout).ok())
-                        .and_then(|v| v["appServerVersion"].as_str().map(String::from));
-                    let shared = match server {
-                        Some(v) => format!("daemon running (app-server {v})"),
-                        None => "daemon running".into(),
-                    };
-                    (shared, Ok(()), queue)
-                }
-                Err(e) => {
-                    let shared = match e.code {
-                        ErrorCode::NoDaemon => "daemon not running",
-                        _ => "daemon not reachable",
-                    };
-                    let daemon: Check = Err(e.message);
-                    (shared.into(), daemon.clone(), daemon)
-                }
+        let version = cli_version("codex").await.ok();
+        let (shared, daemon, queue) = match self.connect(None).await {
+            Ok(conn) => {
+                let queue = self
+                    .probe(
+                        &conn,
+                        "thread/queue/list",
+                        json!({"threadId": DUMMY_THREAD}),
+                    )
+                    .await;
+                conn.close().await;
+                // The daemon's version can differ from the CLI's: it updates itself, and a
+                // running daemon keeps its version until restarted.
+                let server = query("codex", &["app-server", "daemon", "version"])
+                    .await
+                    .ok()
+                    .filter(|out| out.status.success())
+                    .and_then(|out| serde_json::from_slice::<Value>(&out.stdout).ok())
+                    .and_then(|v| v["appServerVersion"].as_str().map(String::from));
+                let shared = match server {
+                    Some(v) => format!("daemon running (app-server {v})"),
+                    None => "daemon running".into(),
+                };
+                (shared, Ok(()), queue)
+            }
+            Err(e) => {
+                let shared = match e.code {
+                    ErrorCode::NoDaemon => "daemon not running",
+                    _ => "daemon not reachable",
+                };
+                let daemon: Check = Err(e.message);
+                (shared.into(), daemon.clone(), daemon)
             }
         };
-        let (version, (shared, daemon, queue)) = tokio::join!(cli_version("codex"), daemon_status);
-        let version = version.ok();
         AgentStatus {
             agent: "codex",
             version,

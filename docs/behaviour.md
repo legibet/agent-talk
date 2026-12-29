@@ -297,7 +297,7 @@ Every refusal has a stable code; the agent's `code`, `message` and `data` are ke
 | `E_MAX_HOPS`     | hop depth exceeded                                                                            |
 | `E_TIMEOUT`      | the deadline passed before the turn ended; the outcome is unknown until `wait` reports it     |
 | `E_INTERRUPTED`  | Ctrl-C or SIGTERM while observing; the outcome is unknown until `wait` reports it             |
-| `E_TRANSPORT`    | the connection failed or dropped, or a live service was unreachable (a sandbox, for instance); the outcome is unknown if an intent was sent |
+| `E_TRANSPORT`    | the connection failed or dropped, or a live service was unreachable (a sandbox, for instance), or an agent CLI did not answer a query within 30 seconds; the outcome is unknown if an intent was sent |
 | `E_UNSUPPORTED`  | the option or operation does not exist on this agent or for this session                      |
 
 CLI exit codes: 0 ok, 2 refused with a stable code, 3 the deadline or a signal ended the command

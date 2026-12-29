@@ -1,12 +1,11 @@
 //! The `claude` CLI as a child process: command line and `claude agents --json --all`.
 //! Spawning into a run log and reading it are `agents::child`.
 
-use crate::agents::child::{ProbeError, agent_cmd, probe};
+use crate::agents::child::{agent_cmd, query};
 use crate::agents::decode::or_default;
 use crate::agents::lifecycle::ApprovalPolicy;
 use serde::Deserialize;
 use tokio::process::Command;
-use tokio::time::Instant;
 
 /// What one `claude -p` turn runs with.
 pub struct TurnArgs<'a> {
@@ -94,8 +93,6 @@ pub struct AgentEntry {
 pub enum AgentsError {
     /// `claude` is not on PATH: Claude Code is not installed for agent-talk.
     Missing,
-    /// The caller's deadline passed while running `claude agents`.
-    Deadline,
     Failed(String),
 }
 
@@ -103,22 +100,16 @@ impl std::fmt::Display for AgentsError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             AgentsError::Missing => f.write_str("`claude` is not on PATH"),
-            AgentsError::Deadline => f.write_str("deadline passed while running `claude agents`"),
             AgentsError::Failed(e) => f.write_str(e),
         }
     }
 }
 
 /// `claude agents --json --all`, each entry decoded.
-pub async fn agents(
-    deadline: Option<Instant>,
-) -> std::result::Result<Vec<AgentEntry>, AgentsError> {
-    let out = match probe("claude", &["agents", "--json", "--all"], deadline).await {
+pub async fn agents() -> std::result::Result<Vec<AgentEntry>, AgentsError> {
+    let out = match query("claude", &["agents", "--json", "--all"]).await {
         Ok(out) => out,
-        Err(ProbeError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err(AgentsError::Missing);
-        }
-        Err(ProbeError::Deadline) => return Err(AgentsError::Deadline),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(AgentsError::Missing),
         Err(e) => return Err(AgentsError::Failed(format!("claude agents: {e}"))),
     };
     if !out.status.success() {

@@ -219,7 +219,7 @@ impl<'a> Claude<'a> {
 
     /// Any process running this session, classified by agent-talk's pid records,
     /// never by `kind`.
-    async fn live(&self, id: &str, deadline: Option<Instant>) -> Result<Option<Live>> {
+    async fn live(&self, id: &str) -> Result<Option<Live>> {
         let procs = self.store.processes(&handle(id))?;
         if let Some(pid) = self.runs.running(&procs) {
             return Ok(Some(Live::Own {
@@ -227,13 +227,9 @@ impl<'a> Claude<'a> {
                 turn_ended: false,
             }));
         }
-        let agents = agents(deadline).await.map_err(|e| {
-            let code = match e {
-                AgentsError::Deadline => ErrorCode::Timeout,
-                _ => ErrorCode::CapMissing,
-            };
+        let agents = agents().await.map_err(|e| {
             Error::new(
-                code,
+                ErrorCode::CapMissing,
                 format!("cannot check whether the session is live: {e}"),
             )
         })?;
@@ -253,20 +249,15 @@ impl<'a> Claude<'a> {
     /// Refuse when anything else runs the session: the agent has no lock and a
     /// second writer forks the transcript. `wait` and `send --wait` return at the turn's
     /// `result`, so a process that is only exiting is waited for.
-    async fn refuse_live(&self, id: &str, deadline: Option<Instant>) -> Result<()> {
-        let mut live = self.live(id, deadline).await?;
+    async fn refuse_live(&self, id: &str) -> Result<()> {
+        let mut live = self.live(id).await?;
         if let Some(Live::Own {
             pid,
             turn_ended: true,
         }) = live
+            && timeout(EXIT_GRACE, exited(pid)).await.is_ok()
         {
-            let grace = match deadline {
-                Some(d) => EXIT_GRACE.min(d.saturating_duration_since(Instant::now())),
-                None => EXIT_GRACE,
-            };
-            if timeout(grace, exited(pid)).await.is_ok() {
-                live = self.live(id, deadline).await?;
-            }
+            live = self.live(id).await?;
         }
         match live {
             None => Ok(()),
@@ -540,7 +531,6 @@ impl<'a> Claude<'a> {
                 &watch.turn_id,
                 &watch.run,
                 exit,
-                deadline,
             )
             .await
             .map(Some)
@@ -569,7 +559,6 @@ impl<'a> Claude<'a> {
         turn_id: &str,
         run: &Run,
         status: Option<ExitStatus>,
-        deadline: Option<Instant>,
     ) -> Result<model::Turn> {
         if let Some(r) = &run.result {
             return Ok(r.turn(handle(id), turn_id.into()));
@@ -593,7 +582,7 @@ impl<'a> Claude<'a> {
             self.store
                 .accept(receipt_id, None, Some(turn_id), Some(turn_id))?;
         }
-        if let Ok(Ok(turn)) = self.turn_in_transcript(id, turn_id, deadline).await
+        if let Ok(Ok(turn)) = self.turn_in_transcript(id, turn_id).await
             && turn.status != TurnStatus::Unknown
         {
             return Ok(turn);
@@ -608,11 +597,10 @@ impl<'a> Claude<'a> {
         &self,
         id: &str,
         turn_id: &str,
-        deadline: Option<Instant>,
     ) -> Result<std::result::Result<model::Turn, String>> {
         // Liveness before the transcript: a transcript read after every writer is gone
         // is complete.
-        let live = self.live(id, deadline).await;
+        let live = self.live(id).await;
         let entries = load(&self.require_transcript(id)?)?;
         let branch = live_branch(&entries);
         // Only the live branch is read: a prompt superseded by a resume from an earlier
@@ -683,10 +671,10 @@ impl Agent for Claude<'_> {
     }
 
     async fn status(&self) -> AgentStatus {
-        let (version, agents_res) = tokio::join!(cli_version("claude"), agents(None));
+        let version = cli_version("claude").await;
         let cli: Check = version.as_ref().map(|_| ()).map_err(String::clone);
         // `send` refuses unless `claude agents` can tell whether the session is open elsewhere.
-        let agents: Check = match agents_res {
+        let agents: Check = match agents().await {
             Ok(_) => Ok(()),
             Err(e) => Err(format!("cannot check whether the session is live: {e}")),
         };
@@ -725,7 +713,7 @@ impl Agent for Claude<'_> {
         limit: u32,
         cursor: Option<&str>,
     ) -> Result<Page<Session>> {
-        let (agents, agents_ok) = match agents(None).await {
+        let (agents, agents_ok) = match agents().await {
             Ok(a) => (a, true),
             // Without Claude Code `ls` lists its transcripts quietly, as for the other agents.
             Err(AgentsError::Missing) => (Vec::new(), false),
@@ -785,7 +773,7 @@ impl Agent for Claude<'_> {
         let _lock = lock(&h, SECOND_WRITER)?;
         // Liveness first: a session an agent-talk child still runs is `E_LOCKED`, also before
         // its transcript is found.
-        self.refuse_live(id, deadline).await?;
+        self.refuse_live(id).await?;
         let path = self.require_transcript(id)?;
         let cwd = self.session_cwd(&h, &path)?;
         let watch = self.intent(id, &req.message)?;
@@ -870,9 +858,7 @@ impl Agent for Claude<'_> {
                     }
                     if run.result.is_some() || pid.is_none() {
                         // This command did not start the process: no exit status.
-                        return self
-                            .finished(id, r, &turn_id, &run, None, Some(deadline))
-                            .await;
+                        return self.finished(id, r, &turn_id, &run, None).await;
                     }
                     waiting_for = format!(
                         "waiting for the result event of the claude process agent-talk started (pid {})",
@@ -881,9 +867,7 @@ impl Agent for Claude<'_> {
                 } else {
                     // Anything else: the transcript rule. It fails unless the transcript has
                     // the prompt, which is the delivery of a receipt whose run log is gone.
-                    let end = self
-                        .turn_in_transcript(id, &turn_id, Some(deadline))
-                        .await?;
+                    let end = self.turn_in_transcript(id, &turn_id).await?;
                     if unaccepted && let Some(r) = receipt_id.as_deref() {
                         self.store.accept(r, None, Some(&turn_id), Some(&turn_id))?;
                         unaccepted = false;
