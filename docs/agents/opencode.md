@@ -104,12 +104,21 @@ indicator, and a session that waits on a permission request still counts as runn
   the turn. If the turn completes, `turn.error` is null, and the step's error stays visible in
   `read --all`. The aborted step can hold the whole answer, which the model still sees and is told
   not to repeat, so text the step ends with counts as a reply. Text before a tool call does not.
+- **Reload.** When a configuration reload closes a location while a step waits on a permission
+  request, the service closes the step as aborted, writes a `synthetic` row with
+  `metadata.notice: reload` and goes on with the turn (dev-1625, read in source). It is read like a
+  restart. Rows for settings changed while the step ran can stand before either notice.
+- **Output limit.** When a step reaches the model's output limit (`finish: length`), the service asks
+  the model in a `synthetic` row to go on without repeating itself, and does the same after a step
+  without visible output (dev-1625, read in source). These rows have no metadata, so agent-talk
+  knows them by their text. Text a step at the limit ends with counts as a reply.
 - **Reminders.** A plugin (an active goal, persistent reasoning) can write a `synthetic` row before
   a step, ahead of the prompt that step delivers. The row starts nothing, so it neither makes the
   turn someone else's nor separates a finished reply from the next prompt (read in source).
 - **The reply** consists of the `final` messages after the turn's last input, joined in order, or of
-  the last assistant text after that input if there is none. An input is a user message or a
-  `synthetic` row other than the restart notice or a reminder.
+  the last assistant text after that input if there is none. In a turn that did not complete, that
+  text also follows the `final` messages. An input is a user message or a `synthetic` row other than
+  a restart or reload notice, a request to go on, or a reminder.
 - **Background results.** The result of a background job is a `synthetic` row. One that opens an
   execution is a turn of its own, whose id is the row's id: `read` shows it under that id, and
   `wait --turn` on it returns its reply. `stop` refuses it, since no agent-talk message started it.
@@ -190,14 +199,9 @@ process serves every session of a location, so its environment does not name the
   starts in between, the interrupt ends that one instead.
 - When an aborted step without an `idle` is followed by a `synthetic` row, or by a message with
   other rows in between, history may not show who started the running turn. `stop` refuses in that
-  case, which includes a turn continued after a service restart.
+  case, unless a restart or reload notice shows that the turn went on.
 - A restart can cut a step off while it writes a remark ahead of a tool call. That text then counts
   as part of the reply (read in source).
-- When a configuration reload closes a location while a step waits on a permission request, the step
-  is aborted and the turn goes on. If a steered message is delivered next, agent-talk reports the
-  turn before it as `interrupted` (read in source).
-- When a reply reaches the model's output limit, the service asks the model to go on, in a
-  `synthetic` row, and the reply is only what follows that row (read in source).
 - History alone cannot tell a crash in the middle of a step from a running step, a shutdown before
   the first step from steer items answered together, or, before 2.4.5, a reject without a message
   from a shutdown.

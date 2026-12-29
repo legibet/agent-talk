@@ -45,9 +45,26 @@ fn texts(row: &Value) -> impl Iterator<Item = &str> {
         .filter_map(|p| p["text"].as_str())
 }
 
-/// The `synthetic` row a service restart writes before the turn it resumes.
-fn restart_notice(row: &Value) -> bool {
-    row["type"] == "synthetic" && row["metadata"]["notice"] == "restart"
+/// The `synthetic` row the service writes after a step that its restart or a configuration
+/// reload cut off, before it goes on with the turn
+/// (docs/agents/opencode.md#sending-and-turn-end).
+fn resume_notice(row: &Value) -> bool {
+    row["type"] == "synthetic"
+        && matches!(
+            row["metadata"]["notice"].as_str(),
+            Some("restart" | "reload")
+        )
+}
+
+/// The `synthetic` row that has the model go on after a step that reached the output limit or
+/// had no visible output. Only its text tells it from other input: it has no metadata, and
+/// rows written while the step ran can stand between the two (opencode dev-1625).
+fn continue_request(row: &Value) -> bool {
+    row["type"] == "synthetic"
+        && row["text"].as_str().is_some_and(|t| {
+            t.starts_with("Your last response hit the output token limit")
+                || t.starts_with("Your previous response had no visible output")
+        })
 }
 
 /// The `synthetic` row the service puts into a fork, read with the fork's first prompt
@@ -67,26 +84,46 @@ fn reminder(row: &Value) -> bool {
 }
 
 /// A row that hands the model input: a user message, or a `synthetic` row (a background result,
-/// a fork notice) other than a reminder or the restart notice, which continues the step it
-/// follows.
+/// a fork notice) other than a reminder or one that has the model go on with its reply.
 fn input(row: &Value) -> bool {
-    row["type"] == "user" || (row["type"] == "synthetic" && !restart_notice(row) && !reminder(row))
+    row["type"] == "user"
+        || (row["type"] == "synthetic"
+            && !reminder(row)
+            && !resume_notice(row)
+            && !continue_request(row))
+}
+
+/// A row that can stand between a step and the row that shows how the turn went on: a changed
+/// setting, a compaction or a reminder.
+fn aside(row: &Value) -> bool {
+    reminder(row)
+        || matches!(
+            row["type"].as_str(),
+            Some(
+                "model-switched" | "agent-switched" | "location-switched" | "system" | "compaction"
+            )
+        )
+}
+
+/// Whether the turn went on after an aborted step, given the rows `after` it, oldest first.
+fn resumed<'a>(mut after: impl Iterator<Item = &'a Value>) -> bool {
+    after.find(|r| !aside(r)).is_some_and(resume_notice)
 }
 
 /// The index of the part `read` shows as a final reply: the last text part of a step that
-/// finished with `stop`, or the text a service restart cut a step off at (aborted, the restart
-/// notice `next`), which the resumed turn does not repeat. Text before a tool call is not the
-/// answer (docs/agents/opencode.md#sending-and-turn-end).
-fn reply_part(row: &Value, next: Option<&Value>) -> Option<usize> {
+/// finished with `stop`, or the text a step was cut off at, which the model is told not to
+/// repeat: at the output limit, or aborted in a turn that went on in the rows `after` it. Text
+/// before a tool call is not the answer (docs/agents/opencode.md#sending-and-turn-end).
+fn reply_part(row: &Value, after: &[Value]) -> Option<usize> {
     let text = parts(row).iter().rposition(|p| p["type"] == "text")?;
-    let replied = row["finish"] == "stop"
-        || (aborted(row) && next.is_some_and(restart_notice) && text + 1 == parts(row).len());
+    let cut_off = row["finish"] == "length" || (aborted(row) && resumed(after.iter()));
+    let replied = row["finish"] == "stop" || (cut_off && text + 1 == parts(row).len());
     replied.then_some(text)
 }
 
 /// The text of `reply_part`.
-fn reply<'r>(row: &'r Value, next: Option<&Value>) -> Option<&'r str> {
-    let part = &parts(row)[reply_part(row, next)?];
+fn reply<'r>(row: &'r Value, after: &[Value]) -> Option<&'r str> {
+    let part = &parts(row)[reply_part(row, after)?];
     Some(part["text"].as_str().unwrap_or_default())
 }
 
@@ -128,19 +165,7 @@ fn turn_end<'a>(row: &Value, mut after: impl Iterator<Item = &'a Value>) -> Opti
     if row["type"] != "assistant" || row["finish"] != "stop" {
         return None;
     }
-    let next = after.find(|r| {
-        !reminder(r)
-            && !matches!(
-                r["type"].as_str(),
-                Some(
-                    "model-switched"
-                        | "agent-switched"
-                        | "location-switched"
-                        | "system"
-                        | "compaction"
-                )
-            )
-    })?;
+    let next = after.find(|r| !aside(r))?;
     (next["type"] == "user").then_some(End::Answered)
 }
 
@@ -192,25 +217,23 @@ impl Span {
                 "history: an interrupted step with no idle row after it",
             ),
         };
-        // Joined inputs share the reply to the last one. A restart can split the reply
-        // across two steps; a failed or interrupted turn may have only partial text.
+        // Joined inputs share the reply to the last one. A restart or the output limit can
+        // split the reply across steps; a failed or interrupted turn can end in partial text.
         let last_input = self.after.iter().rposition(input);
         let batch = &self.after[last_input.map_or(0, |i| i + 1)..];
         let assistants = batch.iter().filter(|r| r["type"] == "assistant");
-        let replies: Vec<&str> = batch
+        let mut replies: Vec<&str> = batch
             .iter()
             .enumerate()
-            .filter_map(|(i, r)| reply(r, batch.get(i + 1)))
+            .filter_map(|(i, r)| reply(r, &batch[i + 1..]))
             .collect();
-        let final_text = if replies.is_empty() {
-            assistants
-                .clone()
-                .rev()
-                .find_map(|r| texts(r).last())
-                .map(String::from)
-        } else {
-            Some(replies.join("\n\n"))
-        };
+        let last_text = assistants.clone().rev().find_map(|r| texts(r).last());
+        if (replies.is_empty() || status != TurnStatus::Completed)
+            && replies.last().copied() != last_text
+        {
+            replies.extend(last_text);
+        }
+        let final_text = (!replies.is_empty()).then(|| replies.join("\n\n"));
         // A successful restart can leave an aborted step in history. A failure can
         // have only an idle row (docs/agents/opencode.md#sending-and-turn-end).
         let error = match status {
@@ -290,16 +313,18 @@ fn current_turn(rows: &[Value], whole: bool) -> Option<&[Value]> {
 
 /// For stop, the named message must still be in this turn, and its first input must be
 /// a user message. A fork notice or a reminder does not count. A shutdown can leave an ambiguous
-/// aborted step without an idle row (docs/agents/opencode.md#limitations).
+/// aborted step without an idle row, unless a resume notice shows that the turn went on
+/// (docs/agents/opencode.md#limitations).
 fn starter<'a>(turn: &'a [Value], msg_id: &str) -> Result<Option<&'a str>> {
     if !turn.iter().any(|r| id(r) == msg_id && r["type"] == "user") {
         return Ok(None);
     }
     let kind = |r: &Value, kinds: &[&str]| r["type"].as_str().is_some_and(|k| kinds.contains(&k));
-    let cut_short = turn
-        .iter()
-        .rposition(aborted)
-        .is_some_and(|step| turn[..step].iter().any(|r| kind(r, &["user", "synthetic"])));
+    let cut_short = (1..turn.len()).any(|step| {
+        aborted(&turn[step])
+            && !resumed(turn[..step].iter().rev())
+            && turn[..step].iter().any(|r| kind(r, &["user", "synthetic"]))
+    });
     if cut_short {
         return Err(Error::new(
             ErrorCode::Precondition,
@@ -437,7 +462,7 @@ pub fn messages(rows: &[Value], mut turn: Option<String>) -> Vec<(usize, Message
             ),
             "assistant" => {
                 let at = timestamp(row["time"]["completed"].as_i64()).or(created);
-                let reply = reply_part(row, rows.get(i + 1));
+                let reply = reply_part(row, &rows[i + 1..]);
                 for (p, part) in parts(row).iter().enumerate() {
                     let (phase, text) = match part["type"].as_str() {
                         Some("text") => (
@@ -649,6 +674,18 @@ mod tests {
                 assert!(starter(current_turn(&rows, true).unwrap(), msg).is_err());
             }
         }
+        // The service's notice shows that the turn went on, also behind a setting changed while
+        // the step ran.
+        for notice in ["restart", "reload"] {
+            let rows = [
+                row("steer", "user"),
+                json!({"id":"notice","type":"synthetic","metadata":{"notice":notice}}),
+                row("switched", "model-switched"),
+                aborted.clone(),
+                row("own", "user"),
+            ];
+            assert_eq!(start(&rows, "steer", true), "own");
+        }
         // An aborted step with no input after it is the running execution's own.
         let rows = [row("more", "assistant"), aborted, row("own", "user")];
         assert_eq!(start(&rows, "own", true), "own");
@@ -726,7 +763,37 @@ mod tests {
         let mut cut = rows[2].clone();
         let tool = json!({"type":"tool","name":"shell","state":{"status":"error"}});
         cut["content"].as_array_mut().unwrap().push(tool);
-        assert_eq!(reply_part(&cut, Some(&rows[3])), None);
+        assert_eq!(reply_part(&cut, &rows[3..]), None);
+    }
+
+    /// The service asks the model to go on when a step reaches the output limit or shows nothing.
+    /// A setting changed while a step ran stands before the request. Rows as the source of
+    /// dev-1625 writes them.
+    #[test]
+    fn a_reply_cut_off_at_the_output_limit_is_part_of_the_answer() {
+        let mut rows = [
+            json!({"id":"msg_u","type":"user","text":"explain"}),
+            json!({"id":"msg_a1","type":"assistant","finish":"length","content":[{"type":"text","text":"Part one"}]}),
+            json!({"id":"msg_m","type":"model-switched"}),
+            json!({"id":"msg_s1","type":"synthetic","text":"Your last response hit the output token limit (stop reason: length). Do not apologize, recap, or repeat yourself."}),
+            json!({"id":"msg_e","type":"assistant","finish":"stop","content":[{"type":"reasoning","text":"…"}]}),
+            json!({"id":"msg_s2","type":"synthetic","text":"Your previous response had no visible output. Continue and produce a visible response."}),
+            json!({"id":"msg_a2","type":"assistant","finish":"stop","content":[{"type":"text","text":"Part two"}]}),
+            json!({"id":"msg_i","type":"idle","outcome":"succeeded"}),
+        ];
+        let reply = |rows: &[Value]| {
+            Span::new(rows[0].clone(), rows[1..].to_vec())
+                .turn("ses_x")
+                .unwrap()
+                .final_text
+        };
+        assert_eq!(reply(&rows).as_deref(), Some("Part one\n\nPart two"));
+
+        // Interrupted while it went on: the partial text follows what it had replied.
+        rows[6]["finish"] = json!("error");
+        rows[6]["error"] = json!({"type": "aborted"});
+        rows[7]["outcome"] = json!("interrupted");
+        assert_eq!(reply(&rows).as_deref(), Some("Part one\n\nPart two"));
     }
 
     /// A steer delivered after a tool step joins the outstanding prompt.
