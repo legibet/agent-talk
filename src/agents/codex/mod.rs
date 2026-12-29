@@ -952,10 +952,9 @@ impl Agent for Codex<'_> {
             };
             Ok((page.data, page.next_cursor))
         };
-        let history = RemoteHistory::fetch(q, fetch, |turns| Ok(messages(turns).0)).await?;
+        let history = RemoteHistory::fetch(q, fetch, |turns| Ok(messages(turns))).await?;
         conn.close().await;
-        let (messages, client_ids) = messages(history.records());
-        let mut page = history.page(q, messages)?;
+        let (mut page, client_ids) = history.into_page();
         // Senders only for the prompts the page returns.
         for m in &mut page.messages.items {
             if let Some(c) = client_ids.get(&m.item_id) {

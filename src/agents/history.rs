@@ -112,7 +112,7 @@ struct Boundary {
 
 /// A remote history (Codex turns, OpenCode message rows) fetched newest first, page by
 /// page, until it holds the page `read` asks for.
-pub struct RemoteHistory {
+pub struct RemoteHistory<M = ()> {
     /// Records oldest first.
     records: Vec<Value>,
     /// For each record, the agent cursor that fetched its page.
@@ -121,17 +121,22 @@ pub struct RemoteHistory {
     older: Option<String>,
     /// The item the page ends before, from the `Boundary` the caller passed.
     before: Option<String>,
+    /// The page cut on the final fetch iteration.
+    cut: Cut,
+    /// Metadata returned by `normalize` on the final fetch iteration.
+    meta: M,
 }
 
-impl RemoteHistory {
+impl<M> RemoteHistory<M> {
     /// `fetch` returns the page an agent cursor names (the newest without one), records
     /// newest first, and the cursor of the next older page. `normalize` turns records,
-    /// oldest first, into messages tagged with their record's index.
+    /// oldest first, into messages tagged with their record's index and caller metadata
+    /// retained from the final iteration.
     pub async fn fetch(
         q: &ReadQuery,
         mut fetch: impl AsyncFnMut(Option<&str>) -> Result<(Vec<Value>, Option<String>)>,
-        normalize: impl Fn(&[Value]) -> Result<Vec<(usize, Message)>>,
-    ) -> Result<RemoteHistory> {
+        mut normalize: impl FnMut(&[Value]) -> Result<(Vec<(usize, Message)>, M)>,
+    ) -> Result<RemoteHistory<M>> {
         let (before, mut cursor) = match &q.cursor {
             Some(c) => {
                 let b: Boundary = serde_json::from_str(c).map_err(|_| {
@@ -141,30 +146,31 @@ impl RemoteHistory {
             }
             None => (None, None),
         };
-        let mut h = RemoteHistory {
-            records: Vec::new(),
-            fetched_with: Vec::new(),
-            older: None,
-            before,
-        };
+        let mut records = Vec::new();
+        let mut fetched_with = Vec::new();
         loop {
             let (page, next) = fetch(cursor.as_deref()).await?;
-            h.fetched_with
-                .splice(0..0, std::iter::repeat_n(cursor.clone(), page.len()));
-            h.records.splice(0..0, page.into_iter().rev());
-            let messages = normalize(&h.records)?;
+            fetched_with.splice(0..0, std::iter::repeat_n(cursor.clone(), page.len()));
+            records.splice(0..0, page.into_iter().rev());
+            let (messages, meta) = normalize(&records)?;
             let cut = cut(
                 q,
-                h.before.as_deref(),
+                before.as_deref(),
                 messages,
-                h.records.len(),
+                records.len(),
                 next.is_some(),
             )?;
             match next {
                 Some(c) if cut.messages.len() < q.limit => cursor = Some(c),
                 older => {
-                    h.older = older;
-                    return Ok(h);
+                    return Ok(RemoteHistory {
+                        records,
+                        fetched_with,
+                        older,
+                        before,
+                        cut,
+                        meta,
+                    });
                 }
             }
         }
@@ -180,8 +186,20 @@ impl RemoteHistory {
         self.older.as_deref()
     }
 
-    /// The page `q` asks for, out of `messages` normalized from `records()`.
-    pub fn page(mut self, q: &ReadQuery, messages: Vec<(usize, Message)>) -> Result<ReadPage> {
+    /// Turns the retained cut and metadata from `fetch` into a `ReadPage` without re-cutting.
+    pub fn into_page(self) -> (ReadPage, M) {
+        let Self {
+            records,
+            fetched_with,
+            cut,
+            meta,
+            ..
+        } = self;
+        (finish_page(records, &fetched_with, cut), meta)
+    }
+
+    /// Re-cuts the page `q` asks for out of freshly normalized `messages` from `records()`.
+    pub fn page_with(self, q: &ReadQuery, messages: Vec<(usize, Message)>) -> Result<ReadPage> {
         let cut = cut(
             q,
             self.before.as_deref(),
@@ -189,20 +207,24 @@ impl RemoteHistory {
             self.records.len(),
             self.older.is_some(),
         )?;
-        let next_cursor = cut.cursor_item().map(|(i, m)| {
-            let b = Boundary {
-                item: m.item_id.clone(),
-                page: self.fetched_with[*i].clone(),
-            };
-            serde_json::to_string(&b).expect("serializable")
-        });
-        Ok(ReadPage {
-            messages: Page {
-                next_cursor,
-                items: cut.messages.into_iter().map(|(_, m)| m).collect(),
-            },
-            raw: self.records.drain(cut.records).collect(),
-        })
+        Ok(finish_page(self.records, &self.fetched_with, cut))
+    }
+}
+
+fn finish_page(mut records: Vec<Value>, fetched_with: &[Option<String>], cut: Cut) -> ReadPage {
+    let next_cursor = cut.cursor_item().map(|(i, m)| {
+        let b = Boundary {
+            item: m.item_id.clone(),
+            page: fetched_with[*i].clone(),
+        };
+        serde_json::to_string(&b).expect("serializable")
+    });
+    ReadPage {
+        messages: Page {
+            next_cursor,
+            items: cut.messages.into_iter().map(|(_, m)| m).collect(),
+        },
+        raw: records.drain(cut.records).collect(),
     }
 }
 
@@ -301,13 +323,16 @@ mod tests {
             Some("p4") => (vec![1, 0], None),
             Some(c) => panic!("unknown agent cursor {c}"),
         };
-        let normalize = |records: &[Value]| {
-            let messages = records.iter().enumerate().map(|(i, r)| {
-                let (_, mut m) = tagged(&[(i, Role::User, Phase::Prompt)]).remove(0);
-                m.item_id = r["n"].to_string();
-                (i, m)
-            });
-            Ok(messages.collect())
+        let normalize = |records: &[Value]| -> Vec<(usize, Message)> {
+            records
+                .iter()
+                .enumerate()
+                .map(|(i, r)| {
+                    let (_, mut m) = tagged(&[(i, Role::User, Phase::Prompt)]).remove(0);
+                    m.item_id = r["n"].to_string();
+                    (i, m)
+                })
+                .collect()
         };
         let mut q = ReadQuery {
             limit: 3,
@@ -317,6 +342,7 @@ mod tests {
         let mut pages = Vec::new();
         loop {
             let mut fetched = Vec::new();
+            let mut normalize_calls = 0usize;
             let h = RemoteHistory::fetch(
                 &q,
                 async |c: Option<&str>| {
@@ -325,12 +351,17 @@ mod tests {
                     let records = records.into_iter().map(|n| serde_json::json!({"n": n}));
                     Ok((records.collect(), next.map(String::from)))
                 },
-                normalize,
+                |records| {
+                    normalize_calls += 1;
+                    Ok((normalize(records), records.len()))
+                },
             )
             .await
             .unwrap();
-            let messages = normalize(h.records()).unwrap();
-            let page = h.page(&q, messages).unwrap();
+            let record_count = h.records().len();
+            let (page, meta) = h.into_page();
+            assert_eq!(normalize_calls, fetched.len());
+            assert_eq!(meta, record_count);
             let ids: Vec<String> = page
                 .messages
                 .items
@@ -351,5 +382,99 @@ mod tests {
         assert_eq!(pages[0].1, [None, some("p2")]);
         assert_eq!(pages[1].0, ["0", "1", "2"]);
         assert_eq!(pages[1].1, [some("p2"), some("p4")]);
+    }
+
+    #[tokio::test]
+    async fn remote_history_page_with_preserves_cursors_and_raw_slices() {
+        let agent_page = |cursor: Option<&str>| match cursor {
+            None => (vec![5, 4], Some("p2")),
+            Some("p2") => (vec![3, 2], Some("p4")),
+            Some("p4") => (vec![1, 0], None),
+            Some(c) => panic!("unknown agent cursor {c}"),
+        };
+        let normalize = |records: &[Value], turn: &str| {
+            let messages = records.iter().enumerate().map(|(i, r)| {
+                let (_, mut m) = tagged(&[(i, Role::User, Phase::Prompt)]).remove(0);
+                m.item_id = r["n"].to_string();
+                m.turn_id = turn.to_owned();
+                (i, m)
+            });
+            messages.collect::<Vec<_>>()
+        };
+
+        let mut q = ReadQuery {
+            limit: 3,
+            cursor: None,
+            all: false,
+        };
+        let h = RemoteHistory::fetch(
+            &q,
+            async |c: Option<&str>| {
+                let (records, next) = agent_page(c);
+                let records = records.into_iter().map(|n| serde_json::json!({"n": n}));
+                Ok((records.collect(), next.map(String::from)))
+            },
+            |records| Ok((normalize(records, ""), ())),
+        )
+        .await
+        .unwrap();
+        let replaced = normalize(h.records(), "turn-prior");
+        let page = h.page_with(&q, replaced).unwrap();
+        assert_eq!(
+            page.messages
+                .items
+                .iter()
+                .map(|m| (m.item_id.as_str(), m.turn_id.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("3", "turn-prior"),
+                ("4", "turn-prior"),
+                ("5", "turn-prior")
+            ]
+        );
+        assert_eq!(
+            page.raw
+                .iter()
+                .map(|r| r["n"].to_string())
+                .collect::<Vec<_>>(),
+            ["3", "4", "5"]
+        );
+
+        q.cursor = page.messages.next_cursor;
+        assert!(q.cursor.is_some());
+        let mut fetched = Vec::new();
+        let h2 = RemoteHistory::fetch(
+            &q,
+            async |c: Option<&str>| {
+                fetched.push(c.map(String::from));
+                let (records, next) = agent_page(c);
+                let records = records.into_iter().map(|n| serde_json::json!({"n": n}));
+                Ok((records.collect(), next.map(String::from)))
+            },
+            |records| Ok((normalize(records, ""), ())),
+        )
+        .await
+        .unwrap();
+        let replaced2 = normalize(h2.records(), "turn-root");
+        let page2 = h2.page_with(&q, replaced2).unwrap();
+        assert_eq!(fetched, [Some("p2".to_string()), Some("p4".to_string())]);
+        assert_eq!(
+            page2
+                .messages
+                .items
+                .iter()
+                .map(|m| (m.item_id.as_str(), m.turn_id.as_str()))
+                .collect::<Vec<_>>(),
+            [("0", "turn-root"), ("1", "turn-root"), ("2", "turn-root")]
+        );
+        assert_eq!(
+            page2
+                .raw
+                .iter()
+                .map(|r| r["n"].to_string())
+                .collect::<Vec<_>>(),
+            ["0", "1", "2"]
+        );
+        assert_eq!(page2.messages.next_cursor, None);
     }
 }
