@@ -1,14 +1,15 @@
 //! `store.db` in the state directory: intents, receipts, owned sessions, processes, stops,
 //! approvals.
-//! One connection per command, owned by the command's main task.
+//! One connection per command (shared across tasks in the MCP server).
 
 use crate::agents::{Outgoing, Settings};
 use crate::model::{
     AgentError, Approval, Caller, CallerKind, Error, ErrorCode, Receipt, ReceiptState, Result,
 };
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::json;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS intents (
@@ -72,7 +73,7 @@ CREATE TABLE IF NOT EXISTS approvals (
 "#;
 
 pub struct Store {
-    db: Connection,
+    db: Mutex<Connection>,
 }
 
 pub struct NewIntent<'a> {
@@ -96,7 +97,10 @@ impl Store {
     /// this is where a relative `AGENT_TALK_HOME` is refused: it would name another directory
     /// in every working directory, the one of an agent child included.
     pub fn open() -> Result<Store> {
-        let dir = state_dir();
+        Store::open_in(&state_dir())
+    }
+
+    fn open_in(dir: &Path) -> Result<Store> {
         if !dir.is_absolute() {
             return Err(Error::new(
                 ErrorCode::Precondition,
@@ -106,17 +110,22 @@ impl Store {
                 ),
             ));
         }
-        std::fs::create_dir_all(&dir)
+        std::fs::create_dir_all(dir)
             .map_err(|e| Error::transport(format!("store: create {}", dir.display()), e))?;
         let db = Connection::open(dir.join("store.db"))?;
         db.busy_timeout(std::time::Duration::from_secs(5))?;
         db.pragma_update(None, "journal_mode", "WAL")?;
+        db.pragma_update(None, "synchronous", "NORMAL")?;
         Store::init(db)
     }
 
     fn init(db: Connection) -> Result<Store> {
         db.execute_batch(SCHEMA)?;
-        Ok(Store { db })
+        Ok(Store { db: Mutex::new(db) })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Connection> {
+        self.db.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     #[cfg(test)]
@@ -127,7 +136,8 @@ impl Store {
     /// Persist an intent and its pending receipt. Called before anything is sent.
     pub fn insert_intent(&self, i: &NewIntent<'_>) -> Result<()> {
         let m = i.message;
-        let tx = self.db.unchecked_transaction()?;
+        let mut db = self.lock();
+        let tx = db.transaction()?;
         tx.execute(
             r#"INSERT INTO intents (receipt_id, handle, client_msg_id, text, "from", depth)
                VALUES (?1, ?2, ?3, ?4, ?5, ?6)"#,
@@ -159,7 +169,7 @@ impl Store {
         turn_id: Option<&str>,
         item_id: Option<&str>,
     ) -> Result<()> {
-        self.db.execute(
+        self.lock().execute(
             "UPDATE receipts SET state = 'accepted', queue_id = COALESCE(?2, queue_id),
              turn_id = COALESCE(?3, turn_id), item_id = COALESCE(?4, item_id),
              updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE receipt_id = ?1",
@@ -180,7 +190,7 @@ impl Store {
         agent_error: Option<&AgentError>,
     ) -> Result<()> {
         let agent_error = agent_error.map(|v| serde_json::to_string(v).expect("serializable"));
-        self.db.execute(
+        self.lock().execute(
             "UPDATE receipts SET state = ?2, agent_error = COALESCE(?3, agent_error),
              updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
              WHERE receipt_id = ?1 AND state IN ('pending', 'unknown')",
@@ -191,7 +201,7 @@ impl Store {
 
     pub fn receipt(&self, receipt_id: &str) -> Result<Option<Receipt>> {
         let r = self
-            .db
+            .lock()
             .query_row(
                 "SELECT i.receipt_id, i.handle, i.client_msg_id, r.state, r.queue_id, r.turn_id,
                         r.item_id, r.agent_error
@@ -218,7 +228,7 @@ impl Store {
     /// The newest receipt on `handle` whose intent became `turn_id`.
     pub fn receipt_by_turn(&self, handle: &str, turn_id: &str) -> Result<Option<Receipt>> {
         let id: Option<String> = self
-            .db
+            .lock()
             .query_row(
                 "SELECT i.receipt_id FROM intents i JOIN receipts r USING (receipt_id)
                  WHERE i.handle = ?1 AND r.turn_id = ?2
@@ -247,8 +257,9 @@ impl Store {
         else {
             return Ok((0, "the sender is not an agent".into()));
         };
+        let db = self.lock();
         if let Some(t) = turn {
-            let parent: Option<u32> = self.db.query_row(
+            let parent: Option<u32> = db.query_row(
                 "SELECT MAX(i.depth) FROM intents i JOIN receipts r USING (receipt_id)
                  WHERE i.handle = ?1 AND r.turn_id = ?2",
                 params![session, t],
@@ -261,8 +272,7 @@ impl Store {
                 ));
             }
         }
-        let parent: Option<u32> = self
-            .db
+        let parent: Option<u32> = db
             .query_row(
                 "SELECT i.depth FROM intents i JOIN receipts r USING (receipt_id)
                  WHERE i.handle = ?1 AND r.state != 'rejected'
@@ -283,7 +293,7 @@ impl Store {
     /// Caller recorded for the intent with this client message id or user item id, if any.
     pub fn sender_of(&self, id: &str) -> Result<Option<Caller>> {
         let from: Option<String> = self
-            .db
+            .lock()
             .query_row(
                 // Two indexed lookups: an `OR` across the join scans every intent.
                 r#"SELECT "from" FROM intents WHERE client_msg_id = ?1
@@ -303,7 +313,7 @@ impl Store {
     /// agents whose turn ids are per session (Antigravity step indices).
     pub fn sender_by_turn(&self, handle: &str, turn_id: &str) -> Result<Option<Caller>> {
         let from: Option<String> = self
-            .db
+            .lock()
             .query_row(
                 r#"SELECT i."from" FROM intents i JOIN receipts r USING (receipt_id)
                    WHERE i.handle = ?1 AND r.turn_id = ?2
@@ -318,19 +328,15 @@ impl Store {
 
     /// agent-talk started this session: its working directory and settings.
     pub fn insert_owned(&self, handle: &str, cwd: &str, settings: &Settings) -> Result<()> {
-        self.db.execute(
+        self.lock().execute(
             "INSERT OR REPLACE INTO owned (handle, cwd, args) VALUES (?1, ?2, ?3)",
             params![handle, cwd, json!(settings).to_string()],
         )?;
         Ok(())
     }
 
-    /// The settings of a session agent-talk started, as `new` chose or a `send` changed them;
-    /// `None` for any other session. A row stored in another shape (0.1.0 kept OpenCode's
-    /// request body) reads as the default settings.
-    pub fn settings(&self, handle: &str) -> Result<Option<Settings>> {
-        let args: Option<String> = self
-            .db
+    fn settings_on(db: &Connection, handle: &str) -> Result<Option<Settings>> {
+        let args: Option<String> = db
             .query_row(
                 "SELECT args FROM owned WHERE handle = ?1",
                 params![handle],
@@ -340,12 +346,20 @@ impl Store {
         Ok(args.map(|a| serde_json::from_str(&a).unwrap_or_default()))
     }
 
+    /// The settings of a session agent-talk started, as `new` chose or a `send` changed them;
+    /// `None` for any other session. A row stored in another shape (0.1.0 kept OpenCode's
+    /// request body) reads as the default settings.
+    pub fn settings(&self, handle: &str) -> Result<Option<Settings>> {
+        Self::settings_on(&self.lock(), handle)
+    }
+
     /// Apply `change` to the stored settings of `handle`; nothing for a session agent-talk did
     /// not start. The read and the write are one transaction, so concurrent changes to other
     /// fields are not undone.
     pub fn update_settings(&self, handle: &str, change: impl FnOnce(&mut Settings)) -> Result<()> {
-        let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
-        let Some(old) = self.settings(handle)? else {
+        let mut db = self.lock();
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let Some(old) = Self::settings_on(&tx, handle)? else {
             return Ok(());
         };
         let mut new = old.clone();
@@ -363,7 +377,7 @@ impl Store {
     /// Working directory recorded when agent-talk started this session.
     pub fn owned_cwd(&self, handle: &str) -> Result<Option<String>> {
         let cwd = self
-            .db
+            .lock()
             .query_row(
                 "SELECT cwd FROM owned WHERE handle = ?1",
                 params![handle],
@@ -374,7 +388,7 @@ impl Store {
     }
 
     pub fn is_owned(&self, handle: &str) -> Result<bool> {
-        let n: i64 = self.db.query_row(
+        let n: i64 = self.lock().query_row(
             "SELECT COUNT(*) FROM owned WHERE handle = ?1",
             params![handle],
             |row| row.get(0),
@@ -383,7 +397,7 @@ impl Store {
     }
 
     pub fn insert_process(&self, receipt_id: &str, handle: &str, pid: u32) -> Result<()> {
-        self.db.execute(
+        self.lock().execute(
             "INSERT OR REPLACE INTO processes (receipt_id, handle, pid) VALUES (?1, ?2, ?3)",
             params![receipt_id, handle, pid],
         )?;
@@ -394,7 +408,8 @@ impl Store {
     /// the liveness scan. While a run is alive, agent-talk refuses further sends to the
     /// handle, so a live run is always among the newest ten.
     pub fn processes(&self, handle: &str) -> Result<Vec<(String, u32)>> {
-        let mut stmt = self.db.prepare(
+        let db = self.lock();
+        let mut stmt = db.prepare(
             "SELECT receipt_id, pid FROM processes WHERE handle = ?1
              ORDER BY started_at DESC LIMIT 10",
         )?;
@@ -407,7 +422,7 @@ impl Store {
     /// The pid of the process spawned for `receipt_id`.
     pub fn process(&self, receipt_id: &str) -> Result<Option<u32>> {
         Ok(self
-            .db
+            .lock()
             .query_row(
                 "SELECT pid FROM processes WHERE receipt_id = ?1",
                 params![receipt_id],
@@ -421,7 +436,7 @@ impl Store {
     /// pid.
     pub fn process_age(&self, receipt_id: &str) -> Result<Option<(u32, u64)>> {
         Ok(self
-            .db
+            .lock()
             .query_row(
                 "SELECT pid, MAX(0, unixepoch('now') - unixepoch(started_at)) FROM processes
                  WHERE receipt_id = ?1",
@@ -434,7 +449,7 @@ impl Store {
     /// Moves the record of the process spawned for `receipt_id` `secs` into the past.
     #[cfg(test)]
     pub fn backdate_process(&self, receipt_id: &str, secs: u32) {
-        self.db
+        self.lock()
             .execute(
                 "UPDATE processes
                  SET started_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?2)
@@ -447,7 +462,7 @@ impl Store {
     /// `agent-talk stop` interrupts the turn of `receipt_id`: asks the command that holds it
     /// to cancel it, or is about to signal its agent child.
     pub fn insert_stop(&self, receipt_id: &str) -> Result<()> {
-        self.db.execute(
+        self.lock().execute(
             "INSERT OR IGNORE INTO stops (receipt_id) VALUES (?1)",
             params![receipt_id],
         )?;
@@ -455,7 +470,7 @@ impl Store {
     }
 
     pub fn stopped(&self, receipt_id: &str) -> Result<bool> {
-        Ok(self.db.query_row(
+        Ok(self.lock().query_row(
             "SELECT EXISTS (SELECT 1 FROM stops WHERE receipt_id = ?1)",
             params![receipt_id],
             |row| row.get(0),
@@ -463,7 +478,7 @@ impl Store {
     }
 
     pub fn insert_approval(&self, a: &Approval) -> Result<()> {
-        self.db.execute(
+        self.lock().execute(
             "INSERT INTO approvals (handle, turn_id, item_id, request_id, kind, summary, outcome, raw)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT (handle, request_id, item_id) DO UPDATE SET outcome = excluded.outcome,
@@ -565,5 +580,64 @@ mod tests {
             assert_eq!(s.sender_of(id).unwrap(), Some(Caller::agent("claude:a")));
         }
         assert_eq!(s.sender_of("nope").unwrap(), None);
+    }
+
+    #[test]
+    fn store_is_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<Store>();
+    }
+
+    #[test]
+    fn open_sets_wal_and_normal_synchronous() {
+        let dir = std::env::temp_dir().join(format!("agent-talk-store-{}", uuid::Uuid::new_v4()));
+        let store = Store::open_in(&dir).unwrap();
+        let db = store.lock();
+        let journal_mode: String = db
+            .pragma_query_value(None, "journal_mode", |row| row.get(0))
+            .unwrap();
+        let synchronous: i64 = db
+            .pragma_query_value(None, "synchronous", |row| row.get(0))
+            .unwrap();
+        assert_eq!(journal_mode, "wal");
+        assert_eq!(synchronous, 1); // NORMAL
+        drop(db);
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_wal_writes_succeed_without_busy_errors() {
+        let dir = std::env::temp_dir().join(format!("agent-talk-wal-{}", uuid::Uuid::new_v4()));
+        let store = std::sync::Arc::new(Store::open_in(&dir).unwrap());
+        let handles: Vec<_> = (0..8)
+            .map(|t| {
+                let s = std::sync::Arc::clone(&store);
+                std::thread::spawn(move || {
+                    for i in 0..50 {
+                        let id = format!("r-{t}-{i}");
+                        let c = format!("c-{t}-{i}");
+                        s.insert_intent(&NewIntent {
+                            receipt_id: &id,
+                            handle: "codex:s",
+                            client_msg_id: &c,
+                            message: &Outgoing {
+                                text: "hi",
+                                delivered: "hi",
+                                from: &Caller::UNKNOWN,
+                                depth: 0,
+                            },
+                        })
+                        .unwrap();
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert!(store.receipt("r-7-49").unwrap().is_some());
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

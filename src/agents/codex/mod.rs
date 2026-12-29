@@ -940,19 +940,22 @@ impl Agent for Codex<'_> {
 
     async fn read(&self, thread_id: &str, q: &ReadQuery) -> Result<ReadPage> {
         let conn = self.connect(None).await?;
-        let fetch = async |cursor: Option<&str>| {
-            let mut params = turns_newest_first(thread_id);
-            if let Some(c) = cursor {
-                params["cursor"] = json!(c);
+        let fetch = |cursor: Option<String>| {
+            let conn = &conn;
+            async move {
+                let mut params = turns_newest_first(thread_id);
+                if let Some(c) = cursor {
+                    params["cursor"] = json!(c);
+                }
+                // In the window after a thread's first turn history is not readable yet
+                // (docs/agents/codex.md#sessions-and-history): an empty page, as `lookup`
+                // treats it.
+                let page: CursorPage<Value> = match conn.call("thread/turns/list", params).await {
+                    Err(e) if history_not_ready(&e) => return Ok((Vec::new(), None)),
+                    r => r?,
+                };
+                Ok((page.data, page.next_cursor))
             }
-            // In the window after a thread's first turn history is not readable yet
-            // (docs/agents/codex.md#sessions-and-history): an empty page, as `lookup`
-            // treats it.
-            let page: CursorPage<Value> = match conn.call("thread/turns/list", params).await {
-                Err(e) if history_not_ready(&e) => return Ok((Vec::new(), None)),
-                r => r?,
-            };
-            Ok((page.data, page.next_cursor))
         };
         let history = RemoteHistory::fetch(q, fetch, |turns| Ok(messages(turns).0)).await?;
         conn.close().await;

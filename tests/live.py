@@ -621,6 +621,20 @@ def offline():
             cmd="agent-talk mcp --caller bogus", exit=p.returncode, out={"stdout": p.stdout, "stderr": p.stderr}
         )
         expect(p.returncode == 2 and "E_PRECONDITION" in p.stdout + p.stderr, "mcp --caller bogus: exit 2")
+        p = subprocess.run(
+            [B, "mcp"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            env={**home, "AGENT_TALK_HOME": "state"},
+        )
+        LAST.update(
+            cmd="AGENT_TALK_HOME=state agent-talk mcp", exit=p.returncode, out={"stdout": p.stdout, "stderr": p.stderr}
+        )
+        expect(
+            p.returncode == 2 and "E_PRECONDITION" in p.stdout + p.stderr,
+            "mcp with relative AGENT_TALK_HOME: exit 2",
+        )
 
     def hop_limit():
         for depth, want in ((2, "E_NO_DAEMON"), (3, "E_MAX_HOPS")):

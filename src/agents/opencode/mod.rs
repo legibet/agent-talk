@@ -647,7 +647,10 @@ impl Agent for OpenCode<'_> {
 
     async fn read(&self, session_id: &str, q: &ReadQuery) -> Result<ReadPage> {
         let svc = self.connect().await?;
-        let fetch = async |cursor: Option<&str>| svc.history(session_id, cursor).await;
+        let fetch = |cursor: Option<String>| {
+            let svc = &svc;
+            async move { svc.history(session_id, cursor.as_deref()).await }
+        };
         // Which messages the page shows does not depend on their turn.
         let history = RemoteHistory::fetch(q, fetch, |rows| Ok(messages(rows, None))).await?;
         let turn = turn_before(&svc, session_id, &history).await?;

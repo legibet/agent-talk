@@ -127,11 +127,14 @@ impl RemoteHistory {
     /// `fetch` returns the page an agent cursor names (the newest without one), records
     /// newest first, and the cursor of the next older page. `normalize` turns records,
     /// oldest first, into messages tagged with their record's index.
-    pub async fn fetch(
+    pub async fn fetch<F>(
         q: &ReadQuery,
-        mut fetch: impl AsyncFnMut(Option<&str>) -> Result<(Vec<Value>, Option<String>)>,
+        mut fetch: impl FnMut(Option<String>) -> F,
         normalize: impl Fn(&[Value]) -> Result<Vec<(usize, Message)>>,
-    ) -> Result<RemoteHistory> {
+    ) -> Result<RemoteHistory>
+    where
+        F: Future<Output = Result<(Vec<Value>, Option<String>)>>,
+    {
         let (before, mut cursor) = match &q.cursor {
             Some(c) => {
                 let b: Boundary = serde_json::from_str(c).map_err(|_| {
@@ -148,7 +151,7 @@ impl RemoteHistory {
             before,
         };
         loop {
-            let (page, next) = fetch(cursor.as_deref()).await?;
+            let (page, next) = fetch(cursor.clone()).await?;
             h.fetched_with
                 .splice(0..0, std::iter::repeat_n(cursor.clone(), page.len()));
             h.records.splice(0..0, page.into_iter().rev());
@@ -319,11 +322,11 @@ mod tests {
             let mut fetched = Vec::new();
             let h = RemoteHistory::fetch(
                 &q,
-                async |c: Option<&str>| {
-                    fetched.push(c.map(String::from));
-                    let (records, next) = agent_page(c);
+                |c: Option<String>| {
+                    fetched.push(c.clone());
+                    let (records, next) = agent_page(c.as_deref());
                     let records = records.into_iter().map(|n| serde_json::json!({"n": n}));
-                    Ok((records.collect(), next.map(String::from)))
+                    std::future::ready(Ok((records.collect(), next.map(String::from))))
                 },
                 normalize,
             )

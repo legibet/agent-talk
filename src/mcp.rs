@@ -25,6 +25,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -92,6 +93,8 @@ pub struct Server {
     /// `_meta` (docs/behaviour.md#provenance-and-hops). Grok's goes first because Claude's
     /// is also inherited by every shell command.
     env: Option<Caller>,
+    /// Shared SQLite store opened once when the server starts.
+    store: Arc<Store>,
     /// The operations running, including the Grok turns kept after their call
     /// returned; the server exits once they have ended (docs/behaviour.md#mcp-server).
     tasks: TaskTracker,
@@ -284,10 +287,11 @@ fn tool_result<T: Serialize>(
 }
 
 impl Server {
-    fn new(pinned: Option<Caller>, env: Option<Caller>) -> Self {
+    fn new(pinned: Option<Caller>, env: Option<Caller>, store: Arc<Store>) -> Self {
         Server {
             pinned,
             env,
+            store,
             tasks: TaskTracker::new(),
             tool_router: Self::tool_router(),
         }
@@ -344,37 +348,35 @@ impl Server {
     }
 
     /// Start one operation.
-    fn spawn<T: Send + 'static>(
-        &self,
-        op: impl AsyncFnOnce(&Store) -> model::Result<T> + Send + 'static,
-    ) -> JoinHandle<model::Result<T>> {
-        // Agent futures hold the store's rusqlite connection (Send, not Sync), so they
-        // are not Send; run each operation on a blocking thread of the same runtime.
-        let rt = tokio::runtime::Handle::current();
-        self.tasks.spawn_blocking(move || {
-            rt.block_on(async {
-                let store = Store::open()?;
-                op(&store).await
-            })
-        })
+    fn spawn<T, F>(&self, op: impl FnOnce(Arc<Store>) -> F) -> JoinHandle<model::Result<T>>
+    where
+        T: Send + 'static,
+        F: Future<Output = model::Result<T>> + Send + 'static,
+    {
+        let store = Arc::clone(&self.store);
+        self.tasks.spawn(op(store))
     }
 
     /// Run one operation and return what `--json` would print.
-    async fn exec<T: Serialize + Send + 'static>(
-        &self,
-        op: impl AsyncFnOnce(&Store) -> model::Result<T> + Send + 'static,
-    ) -> CallToolResult {
+    async fn exec<T, F>(&self, op: impl FnOnce(Arc<Store>) -> F) -> CallToolResult
+    where
+        T: Serialize + Send + 'static,
+        F: Future<Output = model::Result<T>> + Send + 'static,
+    {
         tool_result(self.spawn(op).await)
     }
 
     /// Run `new` or `send`: the outcome a kept turn hands over at acceptance, while the
     /// operation goes on, else the operation's own (`from` is what `ops` would set).
-    async fn mutate(
+    async fn mutate<F>(
         &self,
         kept: oneshot::Receiver<Outcome>,
         from: Caller,
-        op: impl AsyncFnOnce(&Store) -> model::Result<Outcome> + Send + 'static,
-    ) -> CallToolResult {
+        op: impl FnOnce(Arc<Store>) -> F,
+    ) -> CallToolResult
+    where
+        F: Future<Output = model::Result<Outcome>> + Send + 'static,
+    {
         let task = self.spawn(op);
         match kept.await {
             Ok(o) => {
@@ -409,7 +411,7 @@ impl Server {
             limit: p.limit.unwrap_or(MODELS_LIMIT),
             cursor: p.cursor,
         };
-        self.exec(async move |store| ops::models(store, args).await)
+        self.exec(|store| async move { ops::models(&store, args).await })
             .await
     }
 
@@ -431,7 +433,7 @@ impl Server {
             limit: p.limit.unwrap_or(LS_LIMIT),
             cursor: p.cursor,
         };
-        self.exec(async move |store| ops::ls(store, args).await)
+        self.exec(|store| async move { ops::ls(&store, args).await })
             .await
     }
 
@@ -469,8 +471,12 @@ impl Server {
             cwd,
             first,
         };
-        self.mutate(kept, from, async move |store| ops::new(store, args).await)
-            .await
+        self.mutate(
+            kept,
+            from,
+            |store| async move { ops::new(&store, args).await },
+        )
+        .await
     }
 
     #[tool(
@@ -501,8 +507,12 @@ impl Server {
             handle: p.handle,
             first,
         };
-        self.mutate(kept, from, async move |store| ops::fork(store, args).await)
-            .await
+        self.mutate(
+            kept,
+            from,
+            |store| async move { ops::fork(&store, args).await },
+        )
+        .await
     }
 
     #[tool(
@@ -530,8 +540,12 @@ impl Server {
             wait,
             from: from.clone(),
         };
-        self.mutate(kept, from, async move |store| ops::send(store, args).await)
-            .await
+        self.mutate(
+            kept,
+            from,
+            |store| async move { ops::send(&store, args).await },
+        )
+        .await
     }
 
     #[tool(
@@ -550,7 +564,7 @@ impl Server {
             },
             raw: false,
         };
-        self.exec(async move |store| ops::read(store, args).await)
+        self.exec(|store| async move { ops::read(&store, args).await })
             .await
     }
 
@@ -570,7 +584,7 @@ impl Server {
             target,
             timeout: p.timeout_s.map_or(DEFAULT_TIMEOUT, Duration::from_secs),
         };
-        self.exec(async move |store| ops::wait(store, args).await)
+        self.exec(|store| async move { ops::wait(&store, args).await })
             .await
     }
 
@@ -589,7 +603,7 @@ impl Server {
             handle: p.handle,
             target,
         };
-        self.exec(async move |store| ops::stop(store, args).await)
+        self.exec(|store| async move { ops::stop(&store, args).await })
             .await
     }
 }
@@ -606,8 +620,9 @@ impl ServerHandler for Server {
 /// Serve until the client closes stdin, then exit once the operations still running,
 /// kept turns included, have ended (docs/behaviour.md#mcp-server).
 pub async fn serve(caller_arg: Option<String>) -> model::Result<()> {
-    // Reject a malformed handle before accepting requests.
+    // Reject a malformed handle or relative AGENT_TALK_HOME before accepting requests.
     let pinned = pinned_caller(caller_arg)?;
+    let store = Arc::new(Store::open()?);
     let env = [
         ("GROK_SESSION_ID", "grok"),
         ("CLAUDE_CODE_SESSION_ID", "claude"),
@@ -615,7 +630,7 @@ pub async fn serve(caller_arg: Option<String>) -> model::Result<()> {
     .into_iter()
     .find_map(|(var, agent)| env_var(var).map(|s| Caller::agent(&format!("{agent}:{s}"))));
     tracing::info!("agent-talk mcp: pinned {pinned:?}, env {env:?}");
-    let server = Server::new(pinned, env);
+    let server = Server::new(pinned, env, store);
     let tasks = server.tasks.clone();
     let running = server
         .serve(rmcp::transport::stdio())
@@ -656,13 +671,15 @@ mod tests {
         let pin = Caller::agent("claude:pinned");
         let env = Caller::agent("claude:env");
 
+        let store = Arc::new(Store::memory());
+
         // 1. A pin wins over _meta and the environment, and carries no turn hint.
-        let pinned = Server::new(Some(pin.clone()), Some(env.clone()));
+        let pinned = Server::new(Some(pin.clone()), Some(env.clone()), Arc::clone(&store));
         assert_eq!(pinned.sender(&codex), pin);
         assert_eq!(pinned.sender(&claude), pin);
 
         // 2. Codex _meta wins over CLAUDE_CODE_SESSION_ID (a daemon may inherit an unrelated one).
-        let b = Server::new(None, Some(env.clone()));
+        let b = Server::new(None, Some(env.clone()), Arc::clone(&store));
         let c = b.sender(&codex);
         assert_eq!(c.session.as_deref(), Some("codex:01a10287-b62c"));
         assert_eq!(c.turn.as_deref(), Some("01a10287-f47a"));
@@ -687,7 +704,50 @@ mod tests {
         assert_eq!(b.sender(&meta(serde_json::json!({}))), env);
 
         // 6. Nothing: unknown.
-        let bare = Server::new(None, None);
+        let bare = Server::new(None, None, store);
         assert_eq!(bare.sender(&claude), Caller::UNKNOWN);
+    }
+
+    #[tokio::test]
+    async fn mutate_tracks_kept_turn_until_shutdown_drains() {
+        let store = Arc::new(Store::memory());
+        let server = Server::new(None, None, store);
+        let (keeper, kept) = oneshot::channel();
+        let (release, released) = oneshot::channel::<()>();
+        let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let finished_flag = Arc::clone(&finished);
+
+        let result = server
+            .mutate(
+                kept,
+                Caller::agent("claude:caller"),
+                move |_store| async move {
+                    let outcome = Outcome {
+                        handle: "grok:s1".into(),
+                        from: None,
+                        receipt: None,
+                        turn: None,
+                        approvals: vec![],
+                    };
+                    let _ = keeper.send(outcome.clone());
+                    let _ = released.await;
+                    finished_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                    Ok(outcome)
+                },
+            )
+            .await;
+
+        assert_ne!(result.is_error, Some(true));
+        assert!(!finished.load(std::sync::atomic::Ordering::SeqCst));
+
+        // Closing the TaskTracker waits for the kept turn to complete.
+        server.tasks.close();
+        let wait = tokio::spawn({
+            let tasks = server.tasks.clone();
+            async move { tasks.wait().await }
+        });
+        let _ = release.send(());
+        wait.await.unwrap();
+        assert!(finished.load(std::sync::atomic::Ordering::SeqCst));
     }
 }
