@@ -279,15 +279,14 @@ pub fn load(path: &Path) -> Result<Vec<Entry>> {
 }
 
 /// Indices of `idx` and its ancestors, following `parentUuid` (or `logicalParentUuid`).
-fn ancestry(entries: &[Entry], by_uuid: &HashMap<&str, usize>, idx: usize) -> Vec<usize> {
-    let mut out = Vec::new();
+fn ancestry(entries: &[Entry], by_uuid: &HashMap<&str, usize>, idx: usize) -> HashSet<usize> {
+    let mut out = HashSet::new();
     let mut cur = Some(idx);
     while let Some(i) = cur {
         // A parent cycle would loop forever.
-        if out.len() > entries.len() {
+        if !out.insert(i) {
             break;
         }
-        out.push(i);
         cur = entries[i]
             .line
             .as_ref()
@@ -320,13 +319,18 @@ pub fn live_branch(entries: &[Entry]) -> HashSet<usize> {
         .find(|l| l.kind == "last-prompt")
         .and_then(|l| l.leaf_uuid.as_deref())
         .and_then(|u| by_uuid.get(u).copied());
-    let leaf = match (newest, leaf_prompt) {
-        (Some(n), Some(l)) if !ancestry(entries, &by_uuid, n).contains(&l) => Some(l),
-        (n, l) => n.or(l),
+    let mut live: HashSet<usize> = match (newest, leaf_prompt) {
+        (Some(n), Some(l)) => {
+            let chain = ancestry(entries, &by_uuid, n);
+            if chain.contains(&l) {
+                chain
+            } else {
+                ancestry(entries, &by_uuid, l)
+            }
+        }
+        (Some(i), None) | (None, Some(i)) => ancestry(entries, &by_uuid, i),
+        (None, None) => HashSet::new(),
     };
-    let mut live: HashSet<usize> = leaf
-        .map(|l| ancestry(entries, &by_uuid, l).into_iter().collect())
-        .unwrap_or_default();
     // Parallel tool calls: each tool_result hangs off its own tool_use line and only
     // one of them is on the chain. Keep the siblings that belong to a live turn
     // (same promptId); a concurrent resume's synthesized tool_result carries that
@@ -842,6 +846,65 @@ mod tests {
         let uuids: HashSet<&str> = live.iter().filter_map(|&i| entries[i].uuid()).collect();
         assert_eq!(uuids, HashSet::from(["a1", "a2", "a3", "a3b", "a4"]));
         assert_eq!(turn_end(&entries, &live, 0), None);
+    }
+
+    /// When `newest` descends from `last-prompt.leafUuid`, `live_branch` keeps `newest`
+    /// and its full ancestry (including lines written after `leafUuid`).
+    #[test]
+    fn live_branch_keeps_newest_descending_from_leaf_prompt() {
+        let lines = [
+            r#"{"type":"user","uuid":"u1","parentUuid":null,"message":{"role":"user","content":"one"}}"#,
+            r#"{"type":"assistant","uuid":"a1","parentUuid":"u1","message":{"role":"assistant","content":[{"type":"text","text":"r1"}],"stop_reason":"end_turn"}}"#,
+            r#"{"type":"last-prompt","leafUuid":"a1"}"#,
+            r#"{"type":"user","uuid":"u2","parentUuid":"a1","message":{"role":"user","content":"two"}}"#,
+            r#"{"type":"assistant","uuid":"a2","parentUuid":"u2","message":{"role":"assistant","content":[{"type":"text","text":"r2"}],"stop_reason":"end_turn"}}"#,
+        ];
+        let entries = parse_entries(&lines.join("\n"));
+        let live = live_branch(&entries);
+        let uuids: HashSet<&str> = live.iter().filter_map(|&i| entries[i].uuid()).collect();
+        assert_eq!(uuids, HashSet::from(["u1", "a1", "u2", "a2"]));
+    }
+
+    /// When `newest` is on a diverged branch that does not descend from `last-prompt.leafUuid`,
+    /// `live_branch` falls back to `leafUuid` and its ancestry.
+    #[test]
+    fn live_branch_falls_back_to_leaf_prompt_on_diverged_newest() {
+        let lines = [
+            r#"{"type":"user","uuid":"u1","parentUuid":null,"message":{"role":"user","content":"one"}}"#,
+            r#"{"type":"assistant","uuid":"a1","parentUuid":"u1","message":{"role":"assistant","content":[{"type":"text","text":"r1"}],"stop_reason":"end_turn"}}"#,
+            r#"{"type":"user","uuid":"b1","parentUuid":"a1","message":{"role":"user","content":"main"}}"#,
+            r#"{"type":"assistant","uuid":"b2","parentUuid":"b1","message":{"role":"assistant","content":[{"type":"text","text":"main reply"}],"stop_reason":"end_turn"}}"#,
+            r#"{"type":"last-prompt","leafUuid":"b2"}"#,
+            r#"{"type":"user","uuid":"c1","parentUuid":"a1","message":{"role":"user","content":"orphan"}}"#,
+            r#"{"type":"assistant","uuid":"c2","parentUuid":"c1","message":{"role":"assistant","content":[{"type":"text","text":"orphan reply"}],"stop_reason":"end_turn"}}"#,
+        ];
+        let entries = parse_entries(&lines.join("\n"));
+        let live = live_branch(&entries);
+        let uuids: HashSet<&str> = live.iter().filter_map(|&i| entries[i].uuid()).collect();
+        assert_eq!(uuids, HashSet::from(["u1", "a1", "b1", "b2"]));
+    }
+
+    /// Parent cycles (via `parentUuid` or `logicalParentUuid`) terminate without looping.
+    #[test]
+    fn live_branch_terminates_on_parent_cycle() {
+        let parent_cycle = [
+            r#"{"type":"user","uuid":"u1","parentUuid":"a1","message":{"role":"user","content":"one"}}"#,
+            r#"{"type":"assistant","uuid":"a1","parentUuid":"u1","message":{"role":"assistant","content":[{"type":"text","text":"r1"}],"stop_reason":"end_turn"}}"#,
+            r#"{"type":"user","uuid":"u2","parentUuid":"a1","message":{"role":"user","content":"two"}}"#,
+        ];
+        let entries = parse_entries(&parent_cycle.join("\n"));
+        let live = live_branch(&entries);
+        let uuids: HashSet<&str> = live.iter().filter_map(|&i| entries[i].uuid()).collect();
+        assert_eq!(uuids, HashSet::from(["u1", "a1", "u2"]));
+
+        let logical_cycle = [
+            r#"{"type":"system","subtype":"compact_boundary","uuid":"c1","parentUuid":null,"logicalParentUuid":"c2"}"#,
+            r#"{"type":"system","subtype":"compact_boundary","uuid":"c2","parentUuid":null,"logicalParentUuid":"c1"}"#,
+        ];
+        let entries = parse_entries(&logical_cycle.join("\n"));
+        let live = live_branch(&entries);
+        let uuids: HashSet<&str> = live.iter().filter_map(|&i| entries[i].uuid()).collect();
+        assert_eq!(uuids, HashSet::from(["c1", "c2"]));
     }
 
     /// After a compaction the boundary line has `parentUuid: null` and points back
