@@ -1,9 +1,10 @@
 //! The `claude` CLI as a child process: command line and `claude agents --json --all`.
 //! Spawning into a run log and reading it are `agents::child`.
 
-use crate::agents::child::agent_cmd;
+use crate::agents::child::{agent_cmd, check_flag_value};
 use crate::agents::decode::or_default;
 use crate::agents::lifecycle::ApprovalPolicy;
+use crate::model::Result;
 use serde::Deserialize;
 use std::process::Stdio;
 use tokio::process::Command;
@@ -24,7 +25,7 @@ pub struct TurnArgs<'a> {
 /// `claude -p` for one turn. `--resume` restores the model from the transcript but neither the
 /// effort nor the permission mode (docs/agents/claude-code.md#settings), so those pass again on
 /// every turn.
-pub fn command(a: &TurnArgs<'_>) -> Command {
+pub fn command(a: &TurnArgs<'_>) -> Result<Command> {
     // A nested `claude -p` with the inherited CLAUDECODE=1 runs normally (observed on
     // claude 2.1.333).
     let mut cmd = agent_cmd("claude");
@@ -38,9 +39,11 @@ pub fn command(a: &TurnArgs<'_>) -> Command {
     ])
     .args(a.session);
     if let Some(m) = a.model {
+        check_flag_value("--model", m)?;
         cmd.args(["--model", m]);
     }
     if let Some(e) = a.effort {
+        check_flag_value("--effort", e)?;
         // CLAUDE_CODE_EFFORT_LEVEL silently overrides --effort (docs/agents/claude-code.md#settings).
         cmd.args(["--effort", e])
             .env_remove("CLAUDE_CODE_EFFORT_LEVEL");
@@ -58,9 +61,10 @@ pub fn command(a: &TurnArgs<'_>) -> Command {
         }
     }
     if let Some(n) = a.name {
+        check_flag_value("--name", n)?;
         cmd.args(["--name", n]);
     }
-    cmd
+    Ok(cmd)
 }
 
 /// One entry of `claude agents --json --all` (docs/agents/claude-code.md#writers-and-liveness).
@@ -148,5 +152,78 @@ mod tests {
         assert_eq!((entries[1].pid, entries[1].cwd.as_deref()), (None, None));
         let odd_pid = live.replace("49025", "\"49025\"");
         assert!(serde_json::from_str::<Vec<AgentEntry>>(&format!("[{odd_pid},{ended}]")).is_err());
+    }
+
+    #[test]
+    fn command_validates_option_values() {
+        use crate::model::ErrorCode;
+
+        let base = TurnArgs {
+            session: &["--session-id", "id"],
+            name: Some("my-session"),
+            model: Some("gemini-3.8-flash"),
+            effort: Some("high"),
+            full_access: false,
+            policy: ApprovalPolicy::Observe,
+        };
+        let cmd = command(&base).unwrap();
+        let argv: Vec<&str> = cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_str().unwrap())
+            .collect();
+        assert_eq!(
+            argv,
+            [
+                "-p",
+                "--verbose",
+                "--input-format",
+                "stream-json",
+                "--output-format",
+                "stream-json",
+                "--session-id",
+                "id",
+                "--model",
+                "gemini-3.8-flash",
+                "--effort",
+                "high",
+                "--name",
+                "my-session",
+            ]
+        );
+
+        let empty = TurnArgs {
+            name: Some(""),
+            model: Some(""),
+            effort: Some(""),
+            ..base
+        };
+        assert!(command(&empty).is_ok());
+
+        for bad in ["-", "--dangerously-skip-permissions"] {
+            let err = command(&TurnArgs {
+                model: Some(bad),
+                ..base
+            })
+            .unwrap_err();
+            assert_eq!(err.code, ErrorCode::Precondition);
+            assert!(err.message.contains("--model"), "{}", err.message);
+
+            let err = command(&TurnArgs {
+                effort: Some(bad),
+                ..base
+            })
+            .unwrap_err();
+            assert_eq!(err.code, ErrorCode::Precondition);
+            assert!(err.message.contains("--effort"), "{}", err.message);
+
+            let err = command(&TurnArgs {
+                name: Some(bad),
+                ..base
+            })
+            .unwrap_err();
+            assert_eq!(err.code, ErrorCode::Precondition);
+            assert!(err.message.contains("--name"), "{}", err.message);
+        }
     }
 }

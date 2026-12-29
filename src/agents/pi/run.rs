@@ -2,7 +2,8 @@
 //! the turn. Spawning into the run log and reading it are `agents::child`.
 
 use super::session::{self, Body, Entry};
-use crate::model;
+use crate::agents::child::check_flag_value;
+use crate::model::{self, Result};
 use serde::Deserialize;
 use serde_json::Value;
 use std::path::Path;
@@ -16,7 +17,7 @@ pub fn args(
     model: Option<&str>,
     effort: Option<&str>,
     name: Option<&str>,
-) -> Vec<String> {
+) -> Result<Vec<String>> {
     let mut args: Vec<String> = ["--mode", "json"]
         .iter()
         .chain(session)
@@ -24,15 +25,18 @@ pub fn args(
         .map(String::from)
         .collect();
     if let Some(m) = model {
+        check_flag_value("--model", m)?;
         args.extend(["--model".into(), m.into()]);
     }
     if let Some(e) = effort {
+        check_flag_value("--effort", e)?;
         args.extend(["--thinking".into(), e.into()]);
     }
     if let Some(n) = name {
+        check_flag_value("--name", n)?;
         args.extend(["--name".into(), n.into()]);
     }
-    args
+    Ok(args)
 }
 
 #[derive(Debug, Deserialize)]
@@ -177,7 +181,7 @@ mod tests {
     #[test]
     fn args_pass_only_what_is_given() {
         assert_eq!(
-            args(&["--session", "/s.jsonl"], None, None, None),
+            args(&["--session", "/s.jsonl"], None, None, None).unwrap(),
             ["--mode", "json", "--session", "/s.jsonl"]
         );
         assert_eq!(
@@ -186,7 +190,8 @@ mod tests {
                 Some("deepseek/deepseek-flash"),
                 Some("low"),
                 Some("n")
-            ),
+            )
+            .unwrap(),
             [
                 "--mode",
                 "json",
@@ -200,5 +205,35 @@ mod tests {
                 "n"
             ]
         );
+    }
+
+    #[test]
+    fn args_reject_leading_dash_values() {
+        use crate::model::ErrorCode;
+
+        assert!(args(&["--session-id", "id"], Some(""), Some(""), Some("")).is_ok());
+        assert!(
+            args(
+                &["--session-id", "id"],
+                Some("gemini-3.8-flash"),
+                Some("low"),
+                Some("my-session")
+            )
+            .is_ok()
+        );
+
+        for bad in ["-", "--dangerously-skip-permissions"] {
+            let err = args(&["--session-id", "id"], Some(bad), None, None).unwrap_err();
+            assert_eq!(err.code, ErrorCode::Precondition);
+            assert!(err.message.contains("--model"), "{}", err.message);
+
+            let err = args(&["--session-id", "id"], None, Some(bad), None).unwrap_err();
+            assert_eq!(err.code, ErrorCode::Precondition);
+            assert!(err.message.contains("--effort"), "{}", err.message);
+
+            let err = args(&["--session-id", "id"], None, None, Some(bad)).unwrap_err();
+            assert_eq!(err.code, ErrorCode::Precondition);
+            assert!(err.message.contains("--name"), "{}", err.message);
+        }
     }
 }

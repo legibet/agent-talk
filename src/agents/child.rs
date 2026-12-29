@@ -39,6 +39,18 @@ pub fn agent_cmd(program: &str) -> Command {
     cmd
 }
 
+/// Refuse a caller-supplied CLI option value that starts with `-`, which the child CLI would
+/// parse as a flag of its own (`docs/behaviour.md#settings`).
+pub fn check_flag_value(flag: &str, value: &str) -> Result<()> {
+    if value.starts_with('-') {
+        return Err(Error::new(
+            ErrorCode::Precondition,
+            format!("{flag} value must not start with '-': {value:?}"),
+        ));
+    }
+    Ok(())
+}
+
 /// `<program> --version`, or why it cannot run.
 pub async fn cli_version(program: &str) -> std::result::Result<String, String> {
     match agent_cmd(program)

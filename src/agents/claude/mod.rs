@@ -751,9 +751,6 @@ impl Agent for Claude<'_> {
                 (cwd, session)
             }
         };
-        let _lock = lock(&h, SECOND_WRITER)?;
-        self.store.insert_owned(&h, &cwd, req.settings)?;
-        let watch = self.intent(&id, &req.message)?;
         let cmd = process::command(&TurnArgs {
             session: &session,
             name: req.name,
@@ -761,7 +758,10 @@ impl Agent for Claude<'_> {
             effort: req.settings.effort.as_deref(),
             full_access: req.settings.full_access,
             policy: ApprovalPolicy::Deny,
-        });
+        })?;
+        let _lock = lock(&h, SECOND_WRITER)?;
+        self.store.insert_owned(&h, &cwd, req.settings)?;
+        let watch = self.intent(&id, &req.message)?;
         self.execute(&cwd, cmd, watch, req.message.delivered, deadline)
             .await
     }
@@ -776,7 +776,6 @@ impl Agent for Claude<'_> {
         self.refuse_live(id).await?;
         let path = self.require_transcript(id)?;
         let cwd = self.session_cwd(&h, &path)?;
-        let watch = self.intent(id, &req.message)?;
         // Claude restores the model from the transcript, so only a send given one passes it;
         // effort and permission mode are per process and come from the session's settings
         // (docs/agents/claude-code.md#settings). Only a session agent-talk started has settings,
@@ -794,7 +793,8 @@ impl Agent for Claude<'_> {
             } else {
                 ApprovalPolicy::Observe
             },
-        });
+        })?;
+        let watch = self.intent(id, &req.message)?;
         self.execute(&cwd, cmd, watch, req.message.delivered, deadline)
             .await
     }

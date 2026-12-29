@@ -513,15 +513,15 @@ impl Agent for Pi<'_> {
         };
         // A project's settings move only the sessions created in it: `--session` names its file.
         check_settings(&Path::new(&cwd).join(".pi/settings.json"))?;
-        let _lock = lock(&h, SECOND_WRITER)?;
-        // pi has no permission prompts, so full access changes nothing; recorded as given.
-        self.store.insert_owned(&h, &cwd, req.settings)?;
         let args = run::args(
             &session,
             req.settings.model.as_deref(),
             req.settings.effort.as_deref(),
             req.name,
-        );
+        )?;
+        let _lock = lock(&h, SECOND_WRITER)?;
+        // pi has no permission prompts, so full access changes nothing; recorded as given.
+        self.store.insert_owned(&h, &cwd, req.settings)?;
         self.execute(id, None, &cwd, &args, &req.message, deadline)
             .await
     }
@@ -545,7 +545,7 @@ impl Agent for Pi<'_> {
             req.change.model.as_deref(),
             req.change.effort.as_deref(),
             None,
-        );
+        )?;
         self.execute(id.into(), Some(path), &cwd, &args, &req.message, deadline)
             .await
     }

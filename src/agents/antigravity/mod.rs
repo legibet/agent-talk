@@ -665,7 +665,7 @@ impl Agent for Antigravity<'_> {
             ));
         }
         let receipt_id = uuid::Uuid::new_v4().to_string();
-        let args = args(None, req.settings);
+        let args = args(None, req.settings)?;
         // No intent yet, so a spawn failure has no receipt to settle.
         let mut child =
             self.runs
@@ -715,7 +715,7 @@ impl Agent for Antigravity<'_> {
         self.refuse_live(id)?;
         let cwd = self.conversation_cwd(&h, summary)?;
         // A resumed conversation keeps none of its settings, so they all pass again.
-        let args = args(Some(id), req.settings.unwrap_or(&Settings::default()));
+        let args = args(Some(id), req.settings.unwrap_or(&Settings::default()))?;
         let receipt_id = uuid::Uuid::new_v4().to_string();
         self.store.insert_intent(&NewIntent {
             receipt_id: &receipt_id,

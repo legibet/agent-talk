@@ -3,7 +3,7 @@
 //! events are tolerated. Spawning into the run log and reading it are `agents::child`.
 
 use crate::agents::Settings;
-use crate::agents::child::Runs;
+use crate::agents::child::{Runs, check_flag_value};
 use crate::agents::decode::or_default;
 use crate::agents::history::first_line;
 use crate::model::{
@@ -20,7 +20,7 @@ use tokio::process::Child;
 /// default effort, so a model alias without one runs at agy's default for it. Nothing here
 /// persists across runs (docs/agents/antigravity.md#settings), so every turn passes all of
 /// it again.
-pub fn args(conversation: Option<&str>, settings: &Settings) -> Vec<String> {
+pub fn args(conversation: Option<&str>, settings: &Settings) -> Result<Vec<String>> {
     let mut args: Vec<String> = [
         "-p",
         "",
@@ -32,9 +32,11 @@ pub fn args(conversation: Option<&str>, settings: &Settings) -> Vec<String> {
     .map(String::from)
     .to_vec();
     if let Some(m) = &settings.model {
+        check_flag_value("--model", m)?;
         args.extend(["--model".into(), m.clone()]);
     }
     if let Some(e) = &settings.effort {
+        check_flag_value("--effort", e)?;
         args.extend(["--effort".into(), e.clone()]);
     }
     if settings.full_access {
@@ -43,7 +45,7 @@ pub fn args(conversation: Option<&str>, settings: &Settings) -> Vec<String> {
     if let Some(c) = conversation {
         args.extend(["--conversation".into(), c.into()]);
     }
-    args
+    Ok(args)
 }
 
 #[derive(Debug, Deserialize)]
@@ -417,7 +419,7 @@ mod tests {
     #[test]
     fn args_pass_only_what_is_given() {
         assert_eq!(
-            args(Some("c"), &Settings::default()),
+            args(Some("c"), &Settings::default()).unwrap(),
             [
                 "-p",
                 "",
@@ -435,7 +437,7 @@ mod tests {
             full_access: true,
         };
         assert_eq!(
-            args(None, &settings)[6..],
+            args(None, &settings).unwrap()[6..],
             [
                 "--model",
                 "gemini-3.8-flash",
@@ -444,5 +446,39 @@ mod tests {
                 "--dangerously-skip-permissions"
             ]
         );
+    }
+
+    #[test]
+    fn args_reject_leading_dash_values() {
+        let empty = Settings {
+            model: Some(String::new()),
+            effort: Some(String::new()),
+            full_access: false,
+        };
+        assert!(args(None, &empty).is_ok());
+
+        for bad in ["-", "--dangerously-skip-permissions"] {
+            let err = args(
+                None,
+                &Settings {
+                    model: Some(bad.into()),
+                    ..Settings::default()
+                },
+            )
+            .unwrap_err();
+            assert_eq!(err.code, ErrorCode::Precondition);
+            assert!(err.message.contains("--model"), "{}", err.message);
+
+            let err = args(
+                None,
+                &Settings {
+                    effort: Some(bad.into()),
+                    ..Settings::default()
+                },
+            )
+            .unwrap_err();
+            assert_eq!(err.code, ErrorCode::Precondition);
+            assert!(err.message.contains("--effort"), "{}", err.message);
+        }
     }
 }

@@ -185,9 +185,11 @@ someone else), `denied` (by the agent CLI itself) or `cancelled`.
 ## Settings
 
 `--model`, `--effort` and `--full-access` are a session's settings. Model and effort pass through
-unvalidated in the agent's own syntax, because the agent owns the set of valid values. Some refuse a
-bad value only when the turn runs, and Claude and pi ignore a bad effort. They are explicit options
-with help text rather than a generic option map, so the CLI documents itself.
+unvalidated in the agent's own syntax, because the agent owns the set of valid values, except that
+CLI-backed adapters refuse values starting with `-` (for `--model`, `--effort` and `--name`) with
+`E_PRECONDITION`. Some refuse a bad value only when the turn runs, and Claude and pi ignore a bad
+effort. They are explicit options with help text rather than a generic option map, so the CLI
+documents itself.
 
 `new` and `fork` set them. `send` changes them from its message on, but only on a session agent-talk
 started and never with `--steer`, which may join a running turn; otherwise it is refused with
