@@ -7,10 +7,13 @@ use rustix::process::{Pid, Signal};
 use serde_json::json;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
-use std::process::{ExitStatus, Stdio};
+use std::process::{ExitStatus, Output, Stdio};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
+
+/// How long a one-shot query of an agent CLI may take; `agy models` took up to 7 s (agy 1.6.5).
+const QUERY_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The environment variables naming the session an agent-talk command runs in, with
 /// the agent each one belongs to, in the order the CLI derives its sender from them
@@ -39,14 +42,25 @@ pub fn agent_cmd(program: &str) -> Command {
     cmd
 }
 
+/// The output of a one-shot query such as `--version` or a model listing. The child is killed at
+/// `QUERY_TIMEOUT`, so that a stuck CLI fails its own query instead of holding up the command, and
+/// when the caller stops waiting.
+pub async fn query(program: &str, args: &[&str]) -> std::io::Result<Output> {
+    let mut cmd = agent_cmd(program);
+    cmd.args(args).stdin(Stdio::null()).kill_on_drop(true);
+    tokio::time::timeout(QUERY_TIMEOUT, cmd.output())
+        .await
+        .unwrap_or_else(|_| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("no answer within {} s", QUERY_TIMEOUT.as_secs()),
+            ))
+        })
+}
+
 /// `<program> --version`, or why it cannot run.
 pub async fn cli_version(program: &str) -> std::result::Result<String, String> {
-    match agent_cmd(program)
-        .arg("--version")
-        .stdin(std::process::Stdio::null())
-        .output()
-        .await
-    {
+    match query(program, &["--version"]).await {
         Ok(o) if o.status.success() => Ok(String::from_utf8_lossy(&o.stdout).trim().into()),
         Ok(o) => Err(format!(
             "`{program} --version` failed: {}",

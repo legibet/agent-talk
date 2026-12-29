@@ -18,7 +18,7 @@ mod session;
 
 use self::run::Run;
 use self::session::{Entry, check_id, live_branch, load, transcript_turn, turn_end};
-use crate::agents::child::{Runs, agent_cmd, cli_version, lock, pid_alive, tail};
+use crate::agents::child::{Runs, agent_cmd, cli_version, lock, pid_alive, query, tail};
 use crate::agents::history::{Cut, ReadPage, ReadQuery};
 use crate::agents::lifecycle::{
     bounded, note_waiting, reject_unstarted, settle, stop_receipt, wait_receipt,
@@ -378,10 +378,7 @@ impl Agent for Pi<'_> {
     /// `pi --list-models`: the models of every provider with credentials, one padded table
     /// row each (`provider model context max-out thinking images`), as `provider/model`.
     async fn models(&self) -> Result<Vec<Model>> {
-        let out = agent_cmd("pi")
-            .arg("--list-models")
-            .stdin(std::process::Stdio::null())
-            .output()
+        let out = query("pi", &["--list-models"])
             .await
             .map_err(|e| Error::transport("run pi --list-models", e))?;
         if !out.status.success() {

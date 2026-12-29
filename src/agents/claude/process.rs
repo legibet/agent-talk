@@ -1,11 +1,10 @@
 //! The `claude` CLI as a child process: command line and `claude agents --json --all`.
 //! Spawning into a run log and reading it are `agents::child`.
 
-use crate::agents::child::agent_cmd;
+use crate::agents::child::{agent_cmd, query};
 use crate::agents::decode::or_default;
 use crate::agents::lifecycle::ApprovalPolicy;
 use serde::Deserialize;
-use std::process::Stdio;
 use tokio::process::Command;
 
 /// What one `claude -p` turn runs with.
@@ -108,12 +107,7 @@ impl std::fmt::Display for AgentsError {
 
 /// `claude agents --json --all`, each entry decoded.
 pub async fn agents() -> std::result::Result<Vec<AgentEntry>, AgentsError> {
-    let out = match agent_cmd("claude")
-        .args(["agents", "--json", "--all"])
-        .stdin(Stdio::null())
-        .output()
-        .await
-    {
+    let out = match query("claude", &["agents", "--json", "--all"]).await {
         Ok(out) => out,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(AgentsError::Missing),
         Err(e) => return Err(AgentsError::Failed(format!("claude agents: {e}"))),

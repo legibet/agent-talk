@@ -11,7 +11,7 @@ use self::protocol::{
     turns_newest_first,
 };
 use self::transport::{Conn, Event, ServerRequest, decode};
-use crate::agents::child::{agent_cmd, cli_version};
+use crate::agents::child::{cli_version, query};
 use crate::agents::history::{ReadPage, ReadQuery, RemoteHistory, first_line};
 use crate::agents::lifecycle::{
     ApprovalPolicy, approval_policy, bounded, not_started_here, record, resolve, settle,
@@ -675,9 +675,7 @@ impl Agent for Codex<'_> {
                 conn.close().await;
                 // The daemon's version can differ from the CLI's: it updates itself, and a
                 // running daemon keeps its version until restarted.
-                let server = agent_cmd("codex")
-                    .args(["app-server", "daemon", "version"])
-                    .output()
+                let server = query("codex", &["app-server", "daemon", "version"])
                     .await
                     .ok()
                     .filter(|out| out.status.success())
