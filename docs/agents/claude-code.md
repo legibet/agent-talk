@@ -95,7 +95,9 @@ The run log decides them. One process can run several turns, so events are match
 the turn's `result`, until the command ends. Claude then runs a turn of its own on the notification,
 which `read --all` shows as input from the runtime. agent-talk stops observing at the `result` of
 its own turn, so `send --wait`, `wait` and `read` report the same one. The process holds the session
-until it exits, and `stop` on the ended turn leaves it running. A background sub-agent is different:
+until it exits, and `stop` on the ended turn leaves it running. Without background work the process
+exits about a second after the `result`, so a `send` that finds a process whose turn has ended waits
+up to three seconds for the exit before it refuses. A background sub-agent is different:
 Claude holds back the turn's `result` until the sub-agent has finished and the turn on its report is
 over ([Limitations](#limitations)).
 

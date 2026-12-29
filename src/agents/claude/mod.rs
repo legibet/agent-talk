@@ -19,7 +19,7 @@ mod transcript;
 use self::process::{AgentEntry, AgentsError, TurnArgs, agents};
 use self::stream::{Run, StreamEvent};
 use self::transcript::{TurnEnd, head, live_branch, load, slug, transcript_turn, turn_end};
-use crate::agents::child::{Runs, cli_version, lock, pid_alive, tail};
+use crate::agents::child::{Runs, cli_version, exited, lock, pid_alive, tail};
 use crate::agents::history::{Cut, ReadPage, ReadQuery};
 use crate::agents::lifecycle::{
     ApprovalPolicy, bounded, note_waiting, record, reject_unstarted, settle, stop_receipt,
@@ -41,10 +41,15 @@ use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 use std::time::{Duration, UNIX_EPOCH};
 use tokio::process::Command;
-use tokio::time::Instant;
+use tokio::time::{Instant, timeout};
 
 /// Why agent-talk refuses a second writer (docs/agents/claude-code.md#writers-and-liveness).
 const SECOND_WRITER: &str = "a concurrent --resume would fork the transcript and silently drop one branch of the conversation";
+
+/// How long a send waits for a process whose turn has ended to exit. Without background work it
+/// takes about a second; with it, the process can stay up for as long as that work runs
+/// (docs/agents/claude-code.md#sending-and-turn-end).
+const EXIT_GRACE: Duration = Duration::from_secs(3);
 
 /// Claude Code has no listing interface; `--model` takes an alias for the latest model of a
 /// family (`claude --help`, plus `haiku`) and `--effort` one of these levels. The one model
@@ -120,7 +125,9 @@ fn add_agents(rows: &mut HashMap<String, Row>, agents: Vec<AgentEntry>, cwd: Opt
 /// Who, besides this command, is running the session right now.
 enum Live {
     /// A claude process agent-talk spawned (by an earlier, possibly finished, command).
-    Own(u32),
+    /// `turn_ended`: its run log has the turn's `result`, and it is exiting or kept up by
+    /// background work.
+    Own { pid: u32, turn_ended: bool },
     /// A process listed by `claude agents --json` that agent-talk did not spawn.
     Foreign(AgentEntry),
 }
@@ -215,7 +222,10 @@ impl<'a> Claude<'a> {
     async fn live(&self, id: &str) -> Result<Option<Live>> {
         let procs = self.store.processes(&handle(id))?;
         if let Some(pid) = self.runs.running(&procs) {
-            return Ok(Some(Live::Own(pid)));
+            return Ok(Some(Live::Own {
+                pid,
+                turn_ended: false,
+            }));
         }
         let agents = agents().await.map_err(|e| {
             Error::new(
@@ -226,7 +236,10 @@ impl<'a> Claude<'a> {
         Ok(agents.into_iter().find_map(|a| {
             let pid = a.pid.filter(|_| a.session_id.as_deref() == Some(id))?;
             Some(if procs.iter().any(|(_, p)| *p == pid) {
-                Live::Own(pid)
+                Live::Own {
+                    pid,
+                    turn_ended: true,
+                }
             } else {
                 Live::Foreign(a)
             })
@@ -234,17 +247,34 @@ impl<'a> Claude<'a> {
     }
 
     /// Refuse when anything else runs the session: the agent has no lock and a
-    /// second writer forks the transcript.
+    /// second writer forks the transcript. `wait` and `send --wait` return at the turn's
+    /// `result`, so a process that is only exiting is waited for.
     async fn refuse_live(&self, id: &str) -> Result<()> {
-        match self.live(id).await? {
+        let mut live = self.live(id).await?;
+        if let Some(Live::Own {
+            pid,
+            turn_ended: true,
+        }) = live
+            && timeout(EXIT_GRACE, exited(pid)).await.is_ok()
+        {
+            live = self.live(id).await?;
+        }
+        match live {
             None => Ok(()),
-            Some(Live::Own(pid)) => Err(Error::new(
-                ErrorCode::Locked,
-                format!(
-                    "a claude process started by another agent-talk command (pid {pid}) is still running {}; {SECOND_WRITER}",
-                    handle(id)
-                ),
-            )),
+            Some(Live::Own { pid, turn_ended }) => {
+                let holds = if turn_ended {
+                    "has ended its turn but still holds"
+                } else {
+                    "is still running"
+                };
+                Err(Error::new(
+                    ErrorCode::Locked,
+                    format!(
+                        "a claude process started by another agent-talk command (pid {pid}) {holds} {}; {SECOND_WRITER}",
+                        handle(id)
+                    ),
+                ))
+            }
             Some(Live::Foreign(a)) => {
                 let status = match (a.status.as_deref(), a.waiting_for.as_deref()) {
                     (Some(s), Some(w)) => format!("{s}: {w}"),
@@ -605,7 +635,7 @@ impl<'a> Claude<'a> {
         let end = match (end, &live) {
             (Some(end), _) => end,
             (None, None) => TurnEnd::ProcessGone,
-            (None, Some(Live::Own(pid))) => {
+            (None, Some(Live::Own { pid, .. })) => {
                 return Ok(Err(format!(
                     "waiting for the result event of the claude process agent-talk started (pid {pid})"
                 )));

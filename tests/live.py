@@ -474,10 +474,6 @@ def recover(a: Agent):
     prompts = cli("read", h, "--limit", "1000", env=a.env)["messages"]
     n = sum(1 for m in prompts if m["phase"] == "prompt" and a.slow in m["text"])
     expect(n == 1, f"the message was delivered once, found {n}")
-    if a.runs_in == "child":
-        # The turn ends a moment before its child exits, and a send in between is E_LOCKED.
-        gone = lambda: ls_row(a.name, h, env=a.env)["observations"]["loaded"] != "yes"
-        wait_for(gone, 10, "the child exits after its turn")
 
 
 def detach(a: Agent):
