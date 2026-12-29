@@ -187,35 +187,6 @@ impl Listed {
     }
 }
 
-/// How the `grok agent` child is started.
-struct Spawn<'a> {
-    /// `--leader` (a proxy into the live leader) instead of `--no-leader`.
-    leader: bool,
-    /// `--leader-socket`, passed only when `GROK_LEADER_SOCKET` is set.
-    leader_socket: Option<&'a Path>,
-}
-
-impl Spawn<'_> {
-    /// The child's command in `cwd`. GROK_HOME and GROK_LEADER_SOCKET are honoured by the
-    /// child as by agent-talk.
-    fn command(&self, cwd: &Path) -> tokio::process::Command {
-        let mut cmd = agent_cmd("grok");
-        // `grok agent` has no --no-auto-update (only `grok agent leader` does), so the
-        // environment switch instead (docs/agents/grok.md#interface).
-        cmd.env("GROK_DISABLE_AUTOUPDATER", "1").arg("agent");
-        cmd.arg(if self.leader {
-            "--leader"
-        } else {
-            "--no-leader"
-        });
-        if let Some(p) = self.leader_socket {
-            cmd.arg("--leader-socket").arg(p);
-        }
-        cmd.arg("stdio").current_dir(cwd);
-        cmd
-    }
-}
-
 /// The leader as seen at the start of this command: its socket answered a connect.
 struct Leader {
     /// The pid in `leader.lock` at the probe, to report a leader Grok spawned since.
@@ -305,13 +276,19 @@ impl<'a> Grok<'a> {
     }
 
     /// A `grok agent` child in `cwd`, initialized: `--leader` (only after `leader()`
-    /// found a live socket) or `--no-leader`.
+    /// found a live socket) or `--no-leader`. `GROK_HOME` and `GROK_LEADER_SOCKET` are
+    /// honoured by the child as by agent-talk.
     async fn connect(&self, cwd: &Path, leader: bool) -> Result<Conn> {
-        let opts = Spawn {
-            leader,
-            leader_socket: self.leader_socket.as_deref(),
-        };
-        acp::spawn(opts.command(cwd), "grok agent").await
+        let mut cmd = agent_cmd("grok");
+        // `grok agent` has no --no-auto-update (only `grok agent leader` does), so the
+        // environment switch instead (docs/agents/grok.md#interface).
+        cmd.env("GROK_DISABLE_AUTOUPDATER", "1").arg("agent");
+        cmd.arg(if leader { "--leader" } else { "--no-leader" });
+        if let Some(p) = &self.leader_socket {
+            cmd.arg("--leader-socket").arg(p);
+        }
+        cmd.arg("stdio").current_dir(cwd);
+        acp::spawn(cmd, "grok agent").await
     }
 
     /// The leader's own view of the sessions (`_x.ai/sessions/list`), when one runs; what
