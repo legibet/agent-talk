@@ -11,12 +11,11 @@ live in docs/agents/, not here.
 
     uv run tests/live.py (<tier> | <tier>/<check>) ... [--keep]    # or: all
 
-Tiers: offline codex claude opencode grok antigravity pi devin vibe. Several tiers run at the same
-time, one process each. `<tier>/<check>` runs `start` and the checks named, by the names printed.
+Tiers: offline codex claude opencode grok antigravity pi. Several tiers run at the same time, one
+process each. `<tier>/<check>` runs `start` and the checks named, by the names printed.
 
 Models: LIVE_CODEX_MODEL, LIVE_CLAUDE_MODEL, LIVE_OPENCODE_MODEL, LIVE_GROK_MODEL,
-LIVE_ANTIGRAVITY_MODEL, LIVE_PI_MODEL, LIVE_PI_OTHER_MODEL, LIVE_DEVIN_MODEL, LIVE_VIBE_MODEL,
-LIVE_VIBE_OTHER_MODEL override the defaults below. Exit 0 only when every requested check ran and passed.
+LIVE_ANTIGRAVITY_MODEL, LIVE_PI_MODEL, LIVE_PI_OTHER_MODEL override the defaults below. Exit 0 only when every requested check ran and passed.
 """
 
 import base64
@@ -57,9 +56,6 @@ GROK_MODEL = os.environ.get("LIVE_GROK_MODEL", "grok-4.7")
 ANTIGRAVITY_MODEL = os.environ.get("LIVE_ANTIGRAVITY_MODEL", "gemini-helium")
 PI_MODEL = os.environ.get("LIVE_PI_MODEL", "deepseek/deepseek-flash")
 PI_OTHER_MODEL = os.environ.get("LIVE_PI_OTHER_MODEL", "deepseek/deepseek-v4-pro")
-DEVIN_MODEL = os.environ.get("LIVE_DEVIN_MODEL", "swe-2-1-medium")
-VIBE_MODEL = os.environ.get("LIVE_VIBE_MODEL", "mistral-5-0-nano")
-VIBE_OTHER_MODEL = os.environ.get("LIVE_VIBE_OTHER_MODEL", "mistral-5-0-flash")
 
 SESSION_VARS = (
     "CODEX_THREAD_ID",
@@ -71,12 +67,12 @@ SESSION_VARS = (
     "AGENT_TALK_CALLER",
 )
 # Without the session variables, so that a sender is only what a check sets, and without herdr's,
-# so that the agents' hooks (Devin's among them) do not report the harness's sessions to herdr.
+# so that the agents' hooks do not report the harness's sessions to herdr.
 BASE_ENV = {k: v for k, v in os.environ.items() if k not in SESSION_VARS and not k.startswith("HERDR_")}
 
 # A turn long enough for a short deadline to pass, without tools (whose permissions are the
-# user's) on every agent but Codex, where `sleep` runs under any sandbox, and Vibe. The fast models need
-# the long count; the slower ones outlast it with the short one.
+# user's) on every agent but Codex, where `sleep` runs under any sandbox. The fast models
+# need the long count; the slower ones outlast it with the short one.
 COUNT = "count from 1 to 1000, one number per line, nothing else"
 SHORT_COUNT = "count from 1 to 300, one number per line, nothing else"
 
@@ -343,7 +339,7 @@ def run_init(agent: str, receipt_id: str) -> dict:
 class Agent:
     name: str
     model: str
-    caller_var: str  # the session variable an agent sets for its own shells (else the pin)
+    caller_var: str  # the session variable an agent sets for its own shells
     bogus_turn: str  # a well-formed turn id that does not exist
     # Where a turn runs. "service": in the agent's shared service, which queues a second message.
     # "child": in an agent child that outlives the command. "command": in a child that dies with
@@ -397,28 +393,6 @@ AGENTS = {
         effort="low",
     ),
     "pi": Agent("pi", PI_MODEL, "PI_SESSION_ID", "nothere", effort="low"),
-    # Devin sets no session variable, so the sender is pinned.
-    "devin": Agent(
-        "devin",
-        DEVIN_MODEL,
-        "AGENT_TALK_CALLER",
-        str(uuid.uuid4()),
-        runs_in="command",
-        slow_timeout="5",
-        forks=False,
-    ),
-    # Vibe sets no session variable either. A command takes about six seconds to an accepted
-    # turn, so the slow turn is a tool call that outlasts a deadline past that.
-    "vibe": Agent(
-        "vibe",
-        VIBE_MODEL,
-        "AGENT_TALK_CALLER",
-        "turn-0",
-        runs_in="command",
-        slow="run `sleep 30` with your shell tool, then reply with the single word done",
-        slow_timeout="15",
-        effort="low",
-    ),
 }
 
 
@@ -453,8 +427,9 @@ def converse(a: Agent):
     h = need(a.name)
     caller = f"{a.name}:{uuid.uuid4()}"
     header = f"[from {caller} via agent-talk; answer in your final response]"
-    pin = caller if a.caller_var == "AGENT_TALK_CALLER" else native(caller)
-    out = cli("send", h, "reply with the single word kiwi", "--steer", "--wait", env={**a.env, a.caller_var: pin})
+    out = cli(
+        "send", h, "reply with the single word kiwi", "--steer", "--wait", env={**a.env, a.caller_var: native(caller)}
+    )
     expect(out["from"].get("session") == caller, f"from.session == {caller}")
     expect(out["turn"]["status"] == "completed" and "kiwi" in final(out), "completed ~ kiwi")
     turn = out["turn"]["turn_id"]
@@ -557,9 +532,7 @@ def stop_turn(a: Agent):
         out = cli("wait", h, "--receipt", out["receipt"]["receipt_id"], "--timeout", "120", env=a.env)
         expect(out["turn"]["status"] == "completed" and "fig" in final(out), "its turn: completed ~ fig")
         again = cli("stop", h, "--receipt", rid, env=a.env)["turn"]
-        # Vibe reports the status of a session's latest turn only.
-        ended = "unknown" if a.name == "vibe" else "interrupted"
-        expect((again["status"], again["turn_id"]) == (ended, t["turn_id"]), f"a second stop: the same turn, {ended}")
+        expect((again["status"], again["turn_id"]) == ("interrupted", t["turn_id"]), "a second stop: the same turn")
 
 
 def fork(a: Agent):
@@ -620,7 +593,7 @@ def seed_message(handle: str, depth: int):
 
 def offline():
     # The agents' own variables come before HOME.
-    dirs = ("VIBE_HOME", "GROK_HOME", "CLAUDE_CONFIG_DIR", "PI_CODING_AGENT_DIR", "DEVIN_SESSIONS_DIR")
+    dirs = ("GROK_HOME", "CLAUDE_CONFIG_DIR", "PI_CODING_AGENT_DIR")
     home = {"HOME": str(T), "AGENT_TALK_HOME": str(OFFLINE_STATE), **{var: str(T / var) for var in dirs}}
     cli("ls", "--agent", "pi", env=home)  # creates the store that seed_message writes to
 
@@ -640,7 +613,6 @@ def offline():
             (("send", "codex:x", "hi", "--from", "bogus"), "E_PRECONDITION"),
             (("send", f"claude:{uuid.uuid4()}", "x", "--effort", "low"), "E_PRECONDITION"),
             (("fork", "antigravity:x", "hi"), "E_UNSUPPORTED"),
-            (("fork", "devin:x", "hi"), "E_UNSUPPORTED"),
         ):
             out = cli(*args, env=home, expect_exit=2)
             expect(code(out) == want, f"{' '.join(args)}: {want}")
@@ -724,7 +696,6 @@ def offline():
 
     for name, fn in (("unreachable", unreachable), ("refusals", refusals), ("hop-limit", hop_limit), ("mcp", mcp)):
         check("offline", name, fn)
-    check("offline", "devin-store-override", devin_store_override)
 
 
 # ---------------------------------------------------------------- codex
@@ -1216,10 +1187,32 @@ def grok_tier():
         expect(out["turn"]["status"] == "interrupted", f"interrupted, got {out['turn']['status']}")
         expect(not probe.exists(), "the command did not run")
 
+    def sigterm():
+        # SIGTERM ends a send, which cancels its direct-mode turn.
+        h = need("grok")
+        p = subprocess.Popen(
+            [B, "send", h, a.slow, "--json"],
+            env=env_with(a.env),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            running = lambda: (ls_row("grok", h, env=a.env) or {}).get("state") == "running"
+            wait_for(running, 30, "ls shows the session running")
+        finally:
+            p.send_signal(signal.SIGTERM)
+            stdout, _ = p.communicate(timeout=60)
+        out = json.loads(stdout)
+        expect(code(out) == "E_INTERRUPTED", f"SIGTERM: E_INTERRUPTED, got {code(out)}")
+        out = cli("wait", h, "--receipt", err(out)["receipt"]["receipt_id"], "--timeout", "30", env=a.env)
+        expect(out["turn"]["status"] in ("interrupted", "completed"), f"the turn ended, got {out['turn']['status']}")
+
     for name, fn in (
         ("foreign-tui", foreign_tui),
         ("settings", settings),
         ("foreign-approval", foreign_approval),
+        ("sigterm", sigterm),
     ):
         check("grok", name, fn)
 
@@ -1427,452 +1420,6 @@ def pi_tier():
         check("pi", name, fn)
 
 
-# ---------------------------------------------------------------- devin
-
-DEVIN_DIR = Path(os.environ.get("DEVIN_SESSIONS_DIR", Path.home() / ".local/share/devin")) / "cli"
-
-
-def devin_store_override():
-    """Read history from the layout Devin creates under DEVIN_SESSIONS_DIR."""
-    root = T / "devin-override"
-    store = root / "cli"
-    store.mkdir(parents=True)
-    with contextlib.closing(sqlite3.connect(store / "sessions.db")) as db, db:
-        db.executescript("""
-            CREATE TABLE sessions (id TEXT, working_directory TEXT, agent_mode TEXT, main_chain_id TEXT);
-            CREATE TABLE message_nodes (session_id TEXT, node_id TEXT, parent_node_id TEXT, chat_message TEXT);
-            INSERT INTO sessions VALUES ('test-session', '/', 'accept-edits', 'one');
-            INSERT INTO message_nodes VALUES ('test-session', 'one', NULL,
-                '{"role":"user","message_id":"first","content":"hello","metadata":{"is_user_input":true}}');
-            """)
-    home = {"HOME": str(T), "AGENT_TALK_HOME": str(OFFLINE_STATE), "DEVIN_SESSIONS_DIR": str(root)}
-    out = cli("read", "devin:test-session", env=home)
-    expect([m["text"] for m in out["messages"]] == ["hello"], "read: history from the nested store")
-
-
-def devin_row(sid: str) -> dict:
-    """The session's row in sessions.db, opened read-only."""
-    db = sqlite3.connect(f"file:{DEVIN_DIR / 'sessions.db'}?mode=ro", uri=True)
-    with contextlib.closing(db):
-        db.row_factory = sqlite3.Row
-        row = db.execute("SELECT * FROM sessions WHERE id = ?", (sid,)).fetchone()
-    return dict(row) if row else {}
-
-
-# Every Devin command runs in-process, as agent-talk's do: none may start a Devin daemon.
-IN_PROCESS = ("--process-model", "in-process")
-
-
-class DevinAcp:
-    """A `devin acp` child of the harness, which holds a session once it loaded it."""
-
-    def __init__(self, cwd: Path):
-        self.p = subprocess.Popen(
-            ["devin", "acp", *IN_PROCESS],
-            cwd=cwd,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            text=True,
-            env=BASE_ENV,
-        )
-        self.next_id = 0
-        self.request("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *_):
-        self.p.stdin.close()
-        try:
-            self.p.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            self.p.kill()
-
-    def request(self, method: str, params: dict) -> dict:
-        self.next_id += 1
-        rid = self.next_id
-        self.p.stdin.write(json.dumps({"jsonrpc": "2.0", "id": rid, "method": method, "params": params}) + "\n")
-        self.p.stdin.flush()
-        while msg := self.p.stdout.readline():
-            msg = json.loads(msg)
-            if msg.get("id") == rid and "method" not in msg:
-                LAST.update(cmd=f"devin acp {method} {json.dumps(params)}", exit="-", out=msg)
-                return msg
-        raise Fail(f"devin acp exited while waiting for {method}")
-
-
-def devin_tier():
-    a = AGENTS["devin"]
-    if not shared(a):
-        return
-
-    def loaded_options(sid: str) -> dict:
-        with DevinAcp(DIR) as d:
-            r = d.request("session/load", {"sessionId": sid, "cwd": str(DIR), "mcpServers": []})
-        expect("result" in r, "load the session's config options")
-        return {o["id"]: o for o in r["result"]["configOptions"]}
-
-    def settings():
-        # Start at a different effort from the model's default, then switch back. Full
-        # access is checked even on models with no selectable effort.
-        options = loaded_options(native(need("devin")))
-        expect(options.get("model", {}).get("currentValue") == a.model, "load reports the requested model")
-        effort = options.get("thought_level", {})
-        default = effort.get("currentValue")
-        alternate = next((o["value"] for o in effort.get("options", []) if o["value"] != default), None)
-        new_effort = ("--effort", alternate) if alternate is not None else ()
-        out = new(a, "reply with the single word one", *new_effort, "--wait")
-        h = out["handle"]
-        if alternate is not None:
-            before = loaded_options(native(h)).get("thought_level", {}).get("currentValue")
-            expect(before == alternate, f"new --effort {alternate}: got {before!r}")
-        send_effort = ("--effort", default) if alternate is not None else ()
-        out = cli("send", h, "reply with the single word two", *send_effort, "--full-access", "--wait")
-        expect(out["turn"]["status"] == "completed" and "two" in final(out), "completed ~ two")
-        options = loaded_options(native(h))
-        expect(options.get("model", {}).get("currentValue") == a.model, "send kept the requested model")
-        expect(devin_row(native(h)).get("agent_mode") == "bypass", "send --full-access: the stored mode is bypass")
-        if alternate is None:
-            raise Inconclusive(f"{a.model} offers no alternate effort; model and full-access settings passed")
-        after = options.get("thought_level", {}).get("currentValue")
-        expect(after == default, f"send --effort {default}: got {after!r}")
-
-    def reject():
-        # accept-edits asks before a command the user has not allowed: agent-talk rejects it
-        # on its own session and the turn goes on.
-        probe = DIR / "live-devin-probe.txt"
-        probe.unlink(missing_ok=True)
-        out = new(
-            a, "run `touch live-devin-probe.txt` with your shell tool, then reply with the single word done", "--wait"
-        )
-        if not out["approvals"]:
-            raise Inconclusive("no permission request (the model ran no command, or the user allows touch)")
-        expect(out["approvals"][0]["outcome"] == "declined", "the request declined")
-        summary = out["approvals"][0]["summary"]
-        expect("live-devin-probe.txt" in summary, f"the summary names the command, got {summary!r}")
-        expect(out["turn"]["status"] == "completed", f"the turn went on, got {out['turn']['status']}")
-        expect(not probe.exists(), "the command did not run")
-
-    def foreign_approval():
-        # On a session agent-talk did not start the request is left to the user; the deadline's
-        # session/cancel then answers it `cancelled`, as ACP requires, and the command reports it.
-        with DevinAcp(DIR) as d:
-            sid = d.request("session/new", {"cwd": str(DIR), "mcpServers": []})["result"]["sessionId"]
-            track("devin", sid)
-            selected = d.request("session/set_config_option", {"sessionId": sid, "configId": "model", "value": a.model})
-            expect("result" in selected, "devin acp accepted the requested model")
-            prompt = [{"type": "text", "text": "reply with the single word ok"}]
-            expect("result" in d.request("session/prompt", {"sessionId": sid, "prompt": prompt}), "devin acp prompt")
-        probe = DIR / "live-devin-foreign.txt"
-        probe.unlink(missing_ok=True)
-        prompt = "run `touch live-devin-foreign.txt` with your shell tool, then reply with the single word done"
-        out = cli("send", f"devin:{sid}", prompt, "--wait", "--timeout", "25", expect_exit=(0, 3))
-        approvals = err(out).get("approvals") or out.get("approvals")
-        if not approvals:
-            raise Inconclusive("no permission request (the model ran no command, or the user allows touch)")
-        expect(code(out) == "E_TIMEOUT" and err(out)["state"] == "waiting", "E_TIMEOUT, state waiting")
-        expect(approvals[0]["outcome"] == "cancelled", f"the request cancelled, got {approvals[0]['outcome']}")
-        out = cli("wait", f"devin:{sid}", "--receipt", err(out)["receipt"]["receipt_id"], "--timeout", "30")
-        expect(out["turn"]["status"] == "interrupted", f"interrupted, got {out['turn']['status']}")
-        # Devin marks the call only on a cancel: a turn that died with its process has no marker.
-        msgs = cli("read", f"devin:{sid}", "--all", "--limit", "3")["messages"]
-        expect(any(m["text"].startswith("[exec] cancelled touch") for m in msgs), "read: the cancelled call")
-        raw = cli("read", f"devin:{sid}", "--raw", "--limit", "3")["raw"]
-        expect(raw and all("role" in r for r in raw), "raw: the chain's chat messages")
-        expect(not probe.exists(), "the command did not run")
-
-    def sigterm():
-        # SIGTERM ends a send, which cancels its turn.
-        h = need("devin")
-        p = subprocess.Popen(
-            [B, "send", h, a.slow, "--json"],
-            env=env_with(None),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        try:
-            wait_for(lambda: (ls_row("devin", h) or {}).get("state") == "running", 30, "ls shows the session running")
-        finally:
-            p.send_signal(signal.SIGTERM)
-            stdout, _ = p.communicate(timeout=60)
-        out = json.loads(stdout)
-        expect(code(out) == "E_INTERRUPTED", f"SIGTERM: E_INTERRUPTED, got {code(out)}")
-        out = cli("wait", h, "--receipt", err(out)["receipt"]["receipt_id"], "--timeout", "30")
-        expect(out["turn"]["status"] in ("interrupted", "completed"), f"the turn ended, got {out['turn']['status']}")
-
-    def foreign_live():
-        # A session another process holds is refused before anything is recorded.
-        h = need("devin")
-        with DevinAcp(DIR) as d:
-            resp = d.request("session/load", {"sessionId": native(h), "cwd": str(DIR), "mcpServers": []})
-            expect("error" not in resp, "the harness holds the session")
-            out = cli("send", h, "x", expect_exit=2)
-            expect(code(out) == "E_FOREIGN_LIVE", "E_FOREIGN_LIVE")
-            expect(f"pid {d.p.pid}" in err(out)["message"], "the error names the holder")
-            row = ls_row("devin", h)
-            expect(row["observations"]["loaded"] == "yes" and row["state"] == "unknown", "ls: loaded, unknown")
-        expect(ls_row("devin", h)["observations"]["loaded"] == "no", "ls: no longer loaded once the holder exited")
-
-    def normal_mode():
-        # A session in Devin's `normal` mode (from -p) is read and waited on, never sent to:
-        # ACP would open it in accept-edits and the prompt would store that. The directory is
-        # the run's own, so the one session listed there is the one this -p created.
-        cwd = T / "devin-normal"
-        cwd.mkdir()
-        p = subprocess.run(
-            [
-                "devin",
-                "-p",
-                "reply with the single word ok",
-                "--model",
-                a.model,
-                "--respect-workspace-trust",
-                "false",
-                *IN_PROCESS,
-            ],
-            cwd=cwd,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            env=BASE_ENV,
-            timeout=180,
-        )
-        listed = subprocess.run(
-            ["devin", "list", "--format", "json", *IN_PROCESS], cwd=cwd, capture_output=True, text=True, env=BASE_ENV
-        )
-        rows = json.loads(listed.stdout or "[]")
-        expect(p.returncode == 0, f"devin -p ran ({p.returncode}: {p.stderr[-300:]})")
-        expect(len(rows) == 1, f"devin list in {cwd}: one session ({[r['id'] for r in rows]})")
-        sid = rows[0]["id"]
-        track("devin", sid)
-        h = f"devin:{sid}"
-        expect(devin_row(sid).get("agent_mode") == "normal", "the session is stored in normal mode")
-        out = cli("send", h, "x", expect_exit=2)
-        expect(code(out) == "E_UNSUPPORTED", "send: E_UNSUPPORTED")
-        expect(devin_row(sid).get("agent_mode") == "normal", "the stored mode is unchanged")
-        msgs = cli("read", h)["messages"]
-        expect([m["phase"] for m in msgs] == ["prompt", "final"], "read: the prompt and the reply")
-        out = cli("wait", h, "--turn", msgs[0]["turn_id"], "--timeout", "30")
-        expect(out["turn"]["status"] == "completed" and "ok" in final(out), "wait --turn on a foreign turn ~ ok")
-
-    for name, fn in (
-        ("settings", settings),
-        ("reject", reject),
-        ("foreign-approval", foreign_approval),
-        ("sigterm", sigterm),
-        ("foreign-live", foreign_live),
-        ("normal-mode", normal_mode),
-    ):
-        check("devin", name, fn)
-
-
-# ---------------------------------------------------------------- vibe
-
-
-class VibeServer:
-    """A `vibe-app-server` child of the harness. It reads any session and holds the one it
-    started or resumed; it advertises no callback kind, as agent-talk's do."""
-
-    def __init__(self):
-        self.p = subprocess.Popen(
-            ["vibe-app-server"],
-            cwd=T,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            text=True,
-            env=BASE_ENV,
-        )
-        self.next_id = 0
-        client = {"name": "agent-talk-live", "version": "0", "entrypoint": "programmatic"}
-        self.pid = self.request("initialize", {"clientInfo": client})["result"]["processId"]
-        self.send({"jsonrpc": "2.0", "method": "initialized", "params": {}})
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *_):
-        try:
-            self.p.communicate(timeout=10)  # closes stdin and reads what the server still writes
-        except subprocess.TimeoutExpired:
-            self.p.kill()
-
-    def send(self, msg: dict):
-        self.p.stdin.write(json.dumps(msg) + "\n")
-        self.p.stdin.flush()
-
-    def until(self, what: str, match) -> dict:
-        while line := self.p.stdout.readline():
-            msg = json.loads(line)
-            if match(msg):
-                return msg
-        raise Fail(f"vibe-app-server exited while waiting for {what}")
-
-    def request(self, method: str, params: dict) -> dict:
-        self.next_id += 1
-        rid = self.next_id
-        self.send({"jsonrpc": "2.0", "id": rid, "method": method, "params": params})
-        msg = self.until(method, lambda m: m.get("id") == rid and "method" not in m)
-        LAST.update(cmd=f"vibe-app-server {method} {json.dumps(params)}", exit="-", out=msg)
-        return msg
-
-
-def vibe_session(sid: str) -> dict:
-    with VibeServer() as v:
-        return v.request("session/read", {"sessionId": sid, "history": None})["result"]["state"]["session"]
-
-
-def vibe_tier():
-    a = AGENTS["vibe"]
-    if not shared(a):
-        return
-
-    def settings():
-        # A send changes model, level and approval policy on the session, which Vibe keeps: the
-        # last check of the tier, so that the others run on the test model.
-        h = need("vibe")
-        args = ("--model", VIBE_OTHER_MODEL, "--effort", "high", "--full-access")
-        out = cli("send", h, "reply with the single word two", *args, "--wait")
-        expect(out["turn"]["status"] == "completed" and "two" in final(out), "completed ~ two")
-        s = vibe_session(native(h))
-        expect((s["model"], s["reasoningEffort"]) == (VIBE_OTHER_MODEL, "high"), f"model and level, got {s['model']}")
-        expect(s["approvalPolicy"]["name"] == "auto-approve", "send --full-access: the policy is auto-approve")
-        out = cli("send", h, "x", "--model", "no-such-model", expect_exit=2)
-        expect(code(out) == "E_PRECONDITION" and err(out).get("agent_error"), "an unknown model: E_PRECONDITION")
-        expect(vibe_session(native(h))["model"] == VIBE_OTHER_MODEL, "the refused model changed nothing")
-
-    def denied():
-        # A session the harness started under `ask`: Vibe itself denies the command, since
-        # agent-talk's server takes no approval requests, and the turn goes on. The session
-        # is not agent-talk's, so its settings are not changed.
-        sid = str(uuid.uuid4())
-        start = {
-            "sessionId": sid,
-            "agentConfig": {"cwd": str(DIR), "approvalPolicy": "ask"},
-            "model": a.model,
-            "reasoningEffort": "low",
-            "sessionOnly": True,
-            "firstTurn": {"message": [{"type": "text", "text": "reply with the single word ok"}]},
-        }
-        with VibeServer() as v:
-            expect("result" in v.request("session/start", start), "the harness started a session under ask")
-            track("vibe", sid)
-            v.until("turn/completed", lambda m: m.get("method") == "turn/completed")
-        h = f"vibe:{sid}"
-        probe = DIR / "live-vibe-probe.txt"
-        probe.unlink(missing_ok=True)
-        prompt = "run `touch live-vibe-probe.txt` with your shell tool, then reply with the single word done"
-        out = cli("send", h, prompt, "--wait")
-        expect(not probe.exists(), "the command did not run")
-        if not out["approvals"]:
-            raise Inconclusive("no denied tool call (the model ran no command)")
-        expect(out["approvals"][0]["outcome"] == "denied", "the tool call denied")
-        summary = out["approvals"][0]["summary"]
-        expect("live-vibe-probe.txt" in summary, f"the summary names the command, got {summary!r}")
-        expect(out["turn"]["status"] == "completed", f"the turn went on, got {out['turn']['status']}")
-        out = cli("send", h, "x", "--full-access", expect_exit=2)
-        expect(code(out) == "E_PRECONDITION", "send --full-access on a session agent-talk did not start")
-        expect(vibe_session(sid)["approvalPolicy"]["name"] == "ask", "the session's policy is unchanged")
-
-    def running(h: str) -> subprocess.Popen:
-        """A send of the slow turn, as its own process, once ls shows the session running."""
-        p = subprocess.Popen(
-            [B, "send", h, a.slow, "--json"],
-            env=env_with(None),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        try:
-            end = time.monotonic() + 30
-            while (ls_row("vibe", h) or {}).get("state") != "running":
-                if p.poll() is not None:
-                    raise Inconclusive("the turn ended before ls showed it running (the user's policy denies sleep?)")
-                expect(time.monotonic() < end, "ls shows the session running within 30 s")
-        except BaseException:
-            p.kill()
-            raise
-        return p
-
-    def cut_by(h: str, turn_id: str) -> str | None:
-        """Why Vibe cancelled the turn's tool call: "client interrupt" after `turn/interrupt`, while a
-        turn merely left by its process reads "Interrupted by process restart". None without such a call."""
-        with VibeServer() as v:
-            page = {"sessionId": native(h), "turnId": turn_id, "page": {"limit": 200}}
-            entries = v.request("session/history/list", page)["result"]["items"]
-        cancelled = [e for e in entries if e["type"] == "effect" and e["state"]["status"] == "cancelled"]
-        return cancelled[-1]["state"].get("reason") if cancelled else None
-
-    def deadline():
-        # `recover`'s deadline ended its turn with turn/interrupt, which Vibe records; closing the
-        # child alone would leave the turn for the next opener.
-        h = need("vibe")
-        msgs = cli("read", h, "--limit", "1000")["messages"]
-        turn = next((m["turn_id"] for m in msgs if m["phase"] == "prompt" and a.slow in m["text"]), None)
-        if turn is None:
-            raise Skip("needs the turn of recover")
-        reason = cut_by(h, turn)
-        if reason is None:
-            raise Inconclusive("interrupted before the tool call started")
-        expect(reason == "client interrupt", f"the tool call was cancelled by the interrupt, got {reason!r}")
-
-    def sigterm():
-        # SIGTERM ends a send, which interrupts its turn.
-        h = need("vibe")
-        p = running(h)
-        p.send_signal(signal.SIGTERM)
-        stdout, _ = p.communicate(timeout=60)
-        out = json.loads(stdout)
-        expect(code(out) == "E_INTERRUPTED", f"SIGTERM: E_INTERRUPTED, got {code(out)}")
-        turn = cli("wait", h, "--receipt", err(out)["receipt"]["receipt_id"], "--timeout", "30")["turn"]
-        expect(turn["status"] in ("interrupted", "completed"), f"the turn ended, got {turn['status']}")
-        if turn["status"] == "interrupted" and (reason := cut_by(h, turn["turn_id"])):
-            expect(reason == "client interrupt", f"SIGTERM interrupted the turn itself, got {reason!r}")
-
-    def killed():
-        # SIGKILL gives the command no chance to interrupt its turn, which Vibe keeps as left
-        # running: wait reads it interrupted, and the next send ends it instead of running it
-        # again, so its own turn starts.
-        h = need("vibe")
-        p = running(h)
-        p.kill()
-        p.communicate()
-        wait_for(lambda: (ls_row("vibe", h) or {}).get("state") == "idle", 30, "ls shows the session idle")
-        prompts = [m for m in cli("read", h, "--limit", "4")["messages"] if m["phase"] == "prompt"]
-        out = cli("wait", h, "--turn", prompts[-1]["turn_id"], "--timeout", "30")
-        expect(out["turn"]["status"] == "interrupted", f"the left turn reads interrupted, got {out['turn']['status']}")
-        out = cli("send", h, "do not run anything; reply with the single word free", "--wait")
-        expect(out["turn"]["status"] == "completed" and "free" in final(out), "the next send: completed ~ free")
-
-    def foreign_live():
-        # A session another process holds is refused before anything is recorded, as a fork
-        # source too.
-        h = need("vibe")
-        with VibeServer() as v:
-            expect("result" in v.request("session/resume", {"sessionId": native(h)}), "the harness holds the session")
-            out = cli("send", h, "x", expect_exit=2)
-            expect(code(out) == "E_FOREIGN_LIVE", "E_FOREIGN_LIVE")
-            expect(f"pid {v.pid}" in err(out)["message"], "the error names the holder")
-            expect(err(out).get("agent_error"), "the agent's session_busy error is kept")
-            out = cli("fork", h, "x", expect_exit=2)
-            expect(code(out) == "E_FOREIGN_LIVE", "fork: E_FOREIGN_LIVE")
-            row = ls_row("vibe", h)
-            expect(row["observations"]["loaded"] == "yes" and row["state"] == "unknown", "ls: loaded, unknown")
-        expect(ls_row("vibe", h)["observations"]["loaded"] == "no", "ls: no longer loaded once the holder exited")
-
-    for name, fn in (
-        ("denied", denied),
-        ("deadline", deadline),
-        ("sigterm", sigterm),
-        ("killed", killed),
-        ("foreign-live", foreign_live),
-        ("settings", settings),
-    ):
-        check("vibe", name, fn)
-
-
 # ---------------------------------------------------------------- run
 
 
@@ -1887,23 +1434,9 @@ def preconditions() -> dict[str, str | None]:
     return reasons
 
 
-DEVIN_LOCKS: set[Path] = set()  # Devin's lock files before the run
-
-
-def pid_alive(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        pass
-    return True
-
-
-def cleanup(tier: str):
-    """Remove what the run created, never anything else: Codex threads are archived, OpenCode,
-    Devin and Vibe sessions deleted through the agent (with Devin's lock files), Claude and pi
-    session files and agent-talk's run logs unlinked, and `T` removed with Grok's `GROK_HOME`
+def cleanup():
+    """Remove what the run created, never anything else: Codex threads are archived, OpenCode
+    sessions deleted through the agent, Claude and pi session files and agent-talk's run logs unlinked, and `T` removed with Grok's `GROK_HOME`
     and its sessions, Antigravity conversations with `agy conversations clean`."""
     if ids := [sid for sid, _ in created.get("codex", [])]:
         try:
@@ -1927,32 +1460,6 @@ def cleanup(tier: str):
             if path := find(sid):
                 path.unlink()
                 print(f"cleanup: deleted {path}")
-    locks = DEVIN_DIR / "session_locks"
-    for sid, _ in created.get("devin", []):
-        p = subprocess.run(
-            ["devin", "rm", "--force", *IN_PROCESS, sid], cwd=DIR, capture_output=True, text=True, env=BASE_ENV
-        )
-        print(f"cleanup: devin rm {sid}: {(p.stdout or p.stderr).strip().splitlines()[-1:]}")
-        # A refused rm leaves the session to a client that may still hold this lock file;
-        # unlinking it would let a later opener take a second lock.
-        if p.returncode == 0 and not devin_row(sid):
-            (locks / f"{sid}.lock").unlink(missing_ok=True)
-    # `models` opens a session it never prompts: a lock file without a session row. Only
-    # files that appeared during the run, whose holder is gone and that no row names.
-    new_locks = set(locks.glob("*.lock")) - DEVIN_LOCKS if tier == "devin" else set()
-    for path in new_locks:
-        pid = path.read_text().strip()
-        if not devin_row(path.stem) and pid.isdigit() and not pid_alive(int(pid)):
-            path.unlink()
-            print(f"cleanup: deleted {path}")
-    if ids := [sid for sid, _ in created.get("vibe", [])]:
-        try:
-            with VibeServer() as v:
-                for sid in ids:
-                    resp = v.request("session/delete", {"sessionId": sid})
-                    print(f"cleanup: delete vibe session {sid}: {(resp.get('error') or {}).get('message', 'ok')}")
-        except Exception as e:  # report and go on with the rest
-            print(f"cleanup: could not delete vibe sessions: {e}")
     for sid, _ in created.get("antigravity", []):
         p = subprocess.run(["agy", "conversations", "clean", "--yes", sid], capture_output=True, text=True)
         print(f"cleanup: agy conversations clean {sid}: {(p.stdout or p.stderr).strip().splitlines()[-1:]}")
@@ -1983,8 +1490,6 @@ TIERS = {
     "grok": grok_tier,
     "antigravity": antigravity_tier,
     "pi": pi_tier,
-    "devin": devin_tier,
-    "vibe": vibe_tier,
 }
 
 
@@ -1993,7 +1498,6 @@ def run_tier(tier: str, picked: list[str], keep: bool) -> bool:
     if tier not in picked:
         PICKED.update(picked)
     T.mkdir(mode=0o700)
-    DEVIN_LOCKS.update((DEVIN_DIR / "session_locks").glob("*.lock"))
     try:
         if reason := preconditions().get(tier):
             print(f"SKIP {tier}: {reason}")
@@ -2005,7 +1509,7 @@ def run_tier(tier: str, picked: list[str], keep: bool) -> bool:
         if keep:
             print(f"--keep: left {created} and {T}")
         else:
-            cleanup(tier)
+            cleanup()
     for label in sorted(set(picked) - {tier} - {label for _, label in RESULTS}):
         print(f"SKIP {label}: did not run (no such check, or `start` failed)")
         RESULTS.append(("SKIP", label))

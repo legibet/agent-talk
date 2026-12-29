@@ -34,13 +34,12 @@ existing one, including sessions agent-talk did not start. Both record the inten
 anything reaches the agent.
 
 - Without `--wait`, the command returns once the agent accepted the message, and the turn goes on
-  in the agent's shared process or in the agent child. Grok, Devin and Vibe turns need agent-talk
-  until they end, so on them the CLI observes to the end anyway, and the MCP server returns at
-  acceptance and keeps the turn ([MCP server](#mcp-server)). At a deadline, Ctrl-C or SIGTERM the
-  command cancels a turn in Grok's direct mode, on Devin or on Vibe. When agent-talk is killed
-  instead, a turn in Grok's direct mode or on Devin dies with its child, and a Vibe turn is left for
-  the next process that opens the session. A turn in a Grok leader goes on in every case, but nobody
-  declines its approval requests.
+  in the agent's shared process or in the agent child. Grok turns need agent-talk until
+  they end (in direct mode to run at all, through a leader to have approval requests declined), so on
+  them the CLI observes to the end anyway, and the MCP server returns at acceptance and keeps the
+  turn ([MCP server](#mcp-server)). At a deadline, Ctrl-C or SIGTERM the command
+  cancels a turn in Grok's direct mode; when agent-talk is killed instead, the turn dies with its
+  child. A turn in a Grok leader goes on in every case, but nobody declines its approval requests.
 - Where a shared agent process holds the session (Codex daemon, OpenCode service, Grok leader),
   a message sent during a turn is queued and runs after the current reply. With `--steer`, the
   message joins the running turn instead, and the agent reads the message at its next step. When
@@ -54,10 +53,10 @@ anything reaches the agent.
   agent-talk (a Codex TUI in the daemon, any OpenCode client, a Grok TUI in the leader).
   Otherwise the send is refused with `E_FOREIGN_LIVE`, or with `E_LOCKED` when the holder is an
   agent-talk command or child. So on the agents driven through one child per command (Claude,
-  Grok in direct mode, Antigravity, pi, Devin, Vibe), a send while a turn runs is refused rather
-  than queued. A steered send is refused the same way and with the same code, because the caller's
-  remedy is the same: send once the holder has released the session. `status` reports `steer` as
-  unavailable on the agents where no running turn can be joined.
+  Grok in direct mode, Antigravity, pi), a send while a turn runs is refused rather than queued. A
+  steered send is refused the same way and with the same code, because the caller's remedy is the
+  same: send once the holder has released the session. `status` reports `steer` as unavailable on
+  the agents where no running turn can be joined.
 
 ## Forking
 
@@ -72,25 +71,20 @@ both follow from the source.
   process holds or runs a turn in: no agent's fork writes to its source, so neither the lock nor
   the liveness checks of `send` apply. A turn still running in the source is copied only as far
   as the agent had saved it and does not go on in the fork, so a complete history needs an idle
-  source. Vibe is the exception: it copies only a session that no process has open, and a held
-  source is refused like a `send` ([vibe.md](agents/vibe.md#writers-and-liveness)). It also refuses
-  a source with a turn that a dead process left unfinished ([vibe.md](agents/vibe.md#limitations)).
+  source.
 - The fork runs in the source's working directory. Another directory is not offered: the history
   it starts with refers to that directory's files.
 - `--model`, `--effort`, `--full-access` and `--name` are the fork's own, as on `new`. Its access
   is `new`'s too: the agent's configuration, or full access when given; the source's full access
   is not handed on. A model, effort or name not given is what the agent hands a fork: the
   source's model on every agent but Codex; the source's effort on Grok and pi, and on OpenCode
-  and Vibe when no model is given; the source's name (with `(fork #<n>)` appended on OpenCode,
-  none on Vibe).
+  when no model is given; the source's name (with `(fork #<n>)` appended on OpenCode).
 - Codex, Claude, Grok and pi copy turns under their ids, so one turn id can name a turn in the
   source and in the fork; `wait` and `stop` take the handle with it, and a receipt stays with the
-  session its message went to. OpenCode gives the copied messages new ids, and Vibe copies
-  messages without turns, which `read` lists under their own ids.
-- On Antigravity and Devin `fork` is refused with `E_UNSUPPORTED`, and `status` reports it
-  unavailable. agent-talk could not read a fork's inherited history on Antigravity
-  ([antigravity.md](agents/antigravity.md#native-forks)), and does not use Devin's undocumented fork
-  method yet ([devin.md](agents/devin.md#limitations)).
+  session its message went to. OpenCode gives the copied messages new ids.
+- On Antigravity `fork` is refused with `E_UNSUPPORTED`, and `status` reports it unavailable:
+  agent-talk could not read a fork's inherited history
+  ([antigravity.md](agents/antigravity.md#native-forks)).
 
 ## Receipts
 
@@ -151,8 +145,7 @@ corrected request to the same session, which keeps its history and what the turn
   does not matter.
 - The result is the turn as `wait` reports it, normally `interrupted`. A turn that had already
   ended is returned as it ended. Both exit 0. On OpenCode, a new turn starting between
-  the ownership check and the session interrupt can take the interrupt instead. On Vibe only a
-  session's latest turn has a status; an earlier one is returned `unknown`, with its reply.
+  the ownership check and the session interrupt can take the interrupt instead.
 - A message still queued behind another turn is refused with `E_PRECONDITION` and stays queued:
   it has no turn to end, and agent-talk removes nothing from an agent's queue.
 - The interrupt is the agent's own: its interrupt request, ACP's `session/cancel`, or the signal
@@ -176,12 +169,10 @@ agent-talk never approves: decline or reject is the strongest answer it gives, a
   Where the agent allows it they never ask, and what still reaches agent-talk is declined.
 - **Sessions agent-talk did not start** belong to the user. agent-talk never answers their
   requests, since an answer would change a turn the user's client is attached to; it records them
-  and lets the deadline pass with `state: waiting`. On Vibe no other client can be attached while
-  agent-talk runs a turn, and Vibe denies the request itself
-  ([vibe.md](agents/vibe.md#approvals)).
+  and lets the deadline pass with `state: waiting`.
 
 The one other answer is ACP's `cancelled`. When agent-talk ends a turn itself with
-`session/cancel` (Grok in direct mode, Devin), ACP requires the client to answer every pending
+`session/cancel` (Grok in direct mode), ACP requires the client to answer every pending
 permission request of that turn with `cancelled`, so agent-talk answers each one still pending,
 and any that arrives later, right after the cancel. `cancelled` approves nothing: the tool does
 not run and the turn ends `cancelled`. A request that Grok in direct mode withdrew because its
@@ -215,25 +206,20 @@ What agent-talk stores follows what the session took. Where a change travels wit
 (Codex, Claude, Antigravity, pi, and full access on Grok), it is stored after the send unless the
 message is refused; a send that waits stores it when its turn ends, and leaves a setting that a
 later send changed meanwhile.
-Where each setting is a request of its own made before the message (OpenCode, Devin, Grok's model
-and effort, and full access on Vibe), the session keeps every value the agent took, even when a
-later request or the message is refused, so each is stored at once. Vibe's model and effort are set
-before the message but stored after it, so a refused message can leave them on the session unstored
-([vibe.md](agents/vibe.md#limitations)).
+Where each setting is a request of its own made before the message (OpenCode, Grok's model and
+effort), the session keeps every value the agent took, even when a later request or the message is
+refused, so each is stored at once.
 
 **Full access** gives a session the agent's widest permissions, without approval prompts. On
 OpenCode it allows what the user's rules would ask and keeps what they deny
 ([opencode.md](agents/opencode.md#approvals)). On Antigravity, too, the user's `deny` rules still
 hold ([antigravity.md](agents/antigravity.md#approvals)). On Grok the user's `ask` rules still ask,
-and agent-talk declines ([grok.md](agents/grok.md#approvals)). Vibe still refuses disabled tools and
-some commands that involve a password ([vibe.md](agents/vibe.md#approvals)). On pi it changes
-nothing: tools there never ask. Without it the session runs under the agent's own configuration,
-except on Devin, whose ACP interface starts every session in `accept-edits`
-([devin.md](agents/devin.md#approvals)). Once given, full access is not taken back. Restricted
-levels (read-only, workspace write) were left out: tested in October 2026, only Claude could enforce
-one with web tools allowed; Codex loses the sandbox when a thread unloads and its queue path cannot
-carry one; OpenCode's shell bypasses its edit rules; and Grok and Antigravity have no per-session
-control.
+and agent-talk declines ([grok.md](agents/grok.md#approvals)). On pi it changes nothing: tools there
+never ask. Without it the session runs under the agent's own configuration. Once given, full access
+is not taken back. Restricted levels (read-only, workspace write) were left out: tested in October
+2026, only Claude could enforce one with web tools allowed; Codex loses the sandbox when a thread
+unloads and its queue path cannot carry one; OpenCode's shell bypasses its edit rules; and Grok and
+Antigravity have no per-session control.
 
 ## Provenance and hops
 
@@ -263,12 +249,10 @@ The sender is taken, in this order, from:
 
 The order exists because environments are inherited. Claude's variable reaches every shell
 command below it, so it goes last; a Codex daemon started from a Claude shell carries an unrelated
-`CLAUDE_CODE_SESSION_ID`, so `_meta` goes before the environment. pi, Devin and Vibe send no
-session in `_meta` and set none in an MCP server's environment. pi and Devin messages through the
-MCP server therefore need `--caller`; one Vibe MCP server serves all its sessions, so a pin cannot
-name one of them. Devin and Vibe set no session variable in shell commands either, so a CLI
-send from one of their sessions needs `--from`; without a pin it is `unknown`, or attributed to
-whichever agent's variable the agent inherited.
+`CLAUDE_CODE_SESSION_ID`, so `_meta` goes before the environment. pi sends no session in
+`_meta` and sets none in an MCP server's environment, so its messages through the MCP server need
+`--caller`; without a pin they are `unknown`, or attributed to whichever agent's variable pi
+inherited.
 
 ## MCP server
 
@@ -284,13 +268,13 @@ so every tool declares an `outputSchema` generated from the CLI's types and retu
 `structuredContent` as well as text. The server speaks both the stateless 2026-07-28 protocol and
 the `initialize` handshake of earlier versions. Logging goes to stderr only.
 
-`new` and `send` with `wait=false` return once the agent accepted the message. A Grok, Devin or Vibe
-turn needs agent-talk until it ends ([Sending](#sending)), so the server keeps the turn a prompt
+`new` and `send` with `wait=false` return once the agent accepted the message. A Grok turn
+needs agent-talk until it ends ([Sending](#sending)), so the server keeps the turn a prompt
 starts: the call returns the receipt at acceptance, and the server goes on observing the turn,
 declining permission requests on sessions agent-talk started, until it ends. A steer message that
 joins a running turn is observed only until it joined. A client's cancellation or tool timeout ends
 only the client's wait: the call runs on to its own end. A turn is interrupted only by `stop` and,
-on Grok outside a leader, Devin and Vibe, by the call's own `timeout_s`. When the client closes
+on Grok outside a leader, by the call's own `timeout_s`. When the client closes
 stdin, the server exits once its running calls and kept turns have ended, however long that takes (a
 turn on the user's session may wait for the user to answer an approval).
 
@@ -324,11 +308,10 @@ CLI exit codes: 0 ok, 2 refused with a stable code, 3 the deadline or a signal e
 - A connection lost mid-`wait` ends with `E_TRANSPORT`; recovery is `wait --receipt`.
 - Sender attribution cannot detect a daemon or service started from another agent's shell. A
   message through it is attributed to that agent's session, and its hop depth counted from there.
-- `stop` on a Grok direct-mode, Devin or Vibe turn is carried out by the agent-talk process that
-  holds the turn. If that process is stuck, or runs a version from before `stop`, the turn is not
-  cancelled and `stop` ends with `E_TIMEOUT`. That process closes its agent child when the agent
-  has not answered the cancel within ten seconds, as at any deadline, and the turn dies with it
-  (on Vibe it is left for the next process that opens the session).
+- `stop` on a Grok direct-mode turn is carried out by the agent-talk process that holds the turn.
+  If that process is stuck, or runs a version from before `stop`, the turn is not cancelled and
+  `stop` ends with `E_TIMEOUT`. That process closes its agent child when the agent has not answered
+  the cancel within ten seconds, as at any deadline, and the turn dies with it.
 - Claude, Grok, Antigravity and pi identify a recorded agent-talk child by pid and an unfinished
   turn. After a crash and pid reuse, a session can stay `E_LOCKED` until the row ages out of the
   newest ten.

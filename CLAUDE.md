@@ -1,8 +1,8 @@
 # agent-talk
 
 Rust CLI and stdio MCP server that sends messages to other agents' sessions (Codex, Claude Code,
-OpenCode, Grok CLI, Antigravity CLI, pi, Devin CLI, Mistral Vibe) through each agent's official
-interface, and reads the replies.
+OpenCode, Grok CLI, Antigravity CLI, pi) through each agent's official interface, and reads the
+replies.
 
 ## Docs
 
@@ -28,16 +28,14 @@ The agents on this machine hold the user's own sessions, configuration and daemo
 alongside them:
 
 - Read agent configuration (`~/.codex`, `~/.claude*`, `~/.config/opencode`, `~/.grok`,
-  `~/.gemini`, `~/.pi`, `~/.config/devin`, `~/.local/share/devin`, `~/.vibe`), never edit it.
-  Every Vibe `session/start` and `config/model/write` carries `sessionOnly: true`; without it
-  Vibe writes the model to the user's `config.toml`.
+  `~/.gemini`, `~/.pi`), never edit it.
 - Connect to running daemons, services and leaders; leave starting and stopping them to the
   user. Grok leader experiments use an isolated `GROK_HOME` and a short socket path.
 - Clean up only sessions and files you created. The user's sessions are never deleted,
   archived or written to by tests.
 - Answer approval requests with decline or reject only, in code and in experiments. On OpenCode
   that is `reject` with a message; `once` and `always` are never sent. The one other answer is
-  ACP's `cancelled`, to the requests still pending when agent-talk cancels a Grok or Devin turn.
+  ACP's `cancelled`, to the requests still pending when agent-talk cancels a Grok turn.
 - Reach sessions through agent interfaces only: no PTY, no terminal input injection. TUI cases
   run in terminal panes you open for them without taking focus (in Rex, a session of your own:
   `rex new`, `rex window new --focus=false`); type only into those panes and close only what
@@ -50,7 +48,7 @@ alongside them:
 cargo test
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
-uv run tests/live.py offline <tier>  # codex claude opencode grok antigravity pi devin vibe, or all
+uv run tests/live.py offline <tier>  # codex claude opencode grok antigravity pi, or all
 uv run tests/live.py <tier>/<check>  # only `start` and that check
 ```
 

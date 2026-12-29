@@ -398,9 +398,9 @@ pub struct Message {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub from: Option<Caller>,
     /// When the message was written, ISO 8601.
-    // Claude, Grok (`updates.jsonl`), Antigravity, pi: the transcript line. OpenCode, Devin,
-    // Vibe: the message's time. Codex: the item's start for a prompt and its end for a reply or
-    // tool call, else the turn's (docs/agents/codex.md#sessions-and-history).
+    // Claude, Grok (`updates.jsonl`), Antigravity, pi: the transcript line. OpenCode: the
+    // message's time. Codex: the item's start for a prompt and its end for a reply or tool
+    // call, else the turn's (docs/agents/codex.md#sessions-and-history).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timestamp: Option<String>,
 }
@@ -416,8 +416,7 @@ pub struct Page<T> {
 pub struct Model {
     /// Model ID accepted by `model` (for example `provider/model` on OpenCode and pi).
     pub id: String,
-    /// Effort values accepted with this model; empty when the model has no effort setting or
-    /// the agent does not list per-model efforts (Devin).
+    /// Effort values accepted with this model; empty when the agent lists none for it.
     pub efforts: Vec<String>,
 }
 

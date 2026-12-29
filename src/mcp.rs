@@ -33,9 +33,9 @@ use tokio_util::task::TaskTracker;
 const INSTRUCTIONS: &str = "\
 Tools for sending messages to local agent sessions and reading their replies. The agents are \
 codex (Codex), claude (Claude Code), opencode (OpenCode), grok (Grok CLI), antigravity \
-(Antigravity CLI), pi, devin (Devin CLI) and vibe (Mistral Vibe). A session is identified by a handle, <agent>:<id>, \
-which new, fork and ls return. agent-talk connects to running shared services (Codex daemon, \
-OpenCode service, Grok leader) without starting them.
+(Antigravity CLI) and pi. A session is identified by a handle, <agent>:<id>, which new, fork and \
+ls return. agent-talk connects to running shared services (Codex daemon, OpenCode service, Grok \
+leader) without starting them.
 
 A turn can take minutes, and new, fork or send with wait=true holds the call until it ends. For \
 parallel work across sessions, or when a turn may outlast the client's tool-call time limit, \
@@ -69,20 +69,18 @@ yet), and pass turn to stop.
 
 send also continues sessions created outside agent-talk. A session open in another client accepts \
 messages when shared (a Codex TUI on the daemon, any OpenCode client, or a Grok TUI on the \
-leader); other detectable live clients cause E_FOREIGN_LIVE, and user-started Devin sessions in \
-normal or autonomous mode are refused with E_UNSUPPORTED. In user-started sessions, settings \
-cannot be changed and agent-talk never approves requests; on a user-started Devin session, pass \
-wait=true so an unanswered prompt times out instead of holding the session lock. Clients that \
-hold no lock cannot be detected, so send is not refused: an open pi TUI branches on its next \
-message, an Antigravity TUI that switched away with /new overwrites added messages on /resume, \
-and agy acp, grok -p and direct grok agent also hold no lock.
+leader); other detectable live clients cause E_FOREIGN_LIVE. In user-started sessions, settings \
+cannot be changed and agent-talk never approves requests; on a user-started Grok session outside \
+a leader, pass wait=true so an unanswered prompt times out instead of holding the session lock. \
+Clients that hold no lock cannot be detected, so send is not refused: an open pi TUI branches \
+on its next message, an Antigravity TUI that switched away with /new overwrites added messages \
+on /resume, and agy acp, grok -p and direct grok agent also hold no lock.
 
 If new, fork or send times out or loses its connection, the message may already have been \
 delivered, and resending can duplicate it: check with wait (using the error's receipt_id when \
 present) or ls and read first. A non-error call can still return a failed or interrupted turn in \
 turn.status (see turn.error), or a completed turn with final_text null when a denied or \
-declined action in approvals stopped the agent. Vibe keeps a status only for the latest turn. \
-Earlier turns report unknown with their replies.";
+declined action in approvals stopped the agent.";
 
 #[derive(Clone)]
 pub struct Server {
@@ -94,7 +92,7 @@ pub struct Server {
     /// `_meta` (docs/behaviour.md#provenance-and-hops). Grok's goes first because Claude's
     /// is also inherited by every shell command.
     env: Option<Caller>,
-    /// The operations running, including the Grok, Devin and Vibe turns kept after their call
+    /// The operations running, including the Grok turns kept after their call
     /// returned; the server exits once they have ended (docs/behaviour.md#mcp-server).
     tasks: TaskTracker,
     tool_router: ToolRouter<Self>,
@@ -103,7 +101,7 @@ pub struct Server {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct ModelsParams {
-    /// `codex`, `claude`, `opencode`, `grok`, `antigravity`, `pi`, `devin` or `vibe`.
+    /// `codex`, `claude`, `opencode`, `grok`, `antigravity` or `pi`.
     agent: String,
     /// Filter model IDs by a case-insensitive substring.
     query: Option<String>,
@@ -116,7 +114,7 @@ struct ModelsParams {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct LsParams {
-    /// Filter by agent: `codex`, `claude`, `opencode`, `grok`, `antigravity`, `pi`, `devin` or `vibe`. Lists all agents when omitted.
+    /// Filter by agent: `codex`, `claude`, `opencode`, `grok`, `antigravity` or `pi`. Lists all agents when omitted.
     agent: Option<String>,
     /// Only sessions in this directory, given as an absolute path.
     cwd: Option<String>,
@@ -129,7 +127,7 @@ struct LsParams {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct NewParams {
-    /// `codex`, `claude`, `opencode`, `grok`, `antigravity`, `pi`, `devin` or `vibe`.
+    /// `codex`, `claude`, `opencode`, `grok`, `antigravity` or `pi`.
     agent: String,
     /// Working directory of the session, given as an absolute path.
     cwd: String,
@@ -145,14 +143,14 @@ struct NewParams {
     full_access: Option<bool>,
     /// Wait for the first turn to end and include `turn` in the result (default false; otherwise pass `receipt.receipt_id` to `wait`).
     wait: Option<bool>,
-    /// Seconds to wait when `wait=true` (default 600). On Grok outside a leader, Devin and Vibe, this timeout cancels the turn; use `wait=false` plus `wait` for long turns.
+    /// Seconds to wait when `wait=true` (default 600). On Grok outside a leader, this timeout cancels the turn; use `wait=false` plus `wait` for long turns.
     timeout_s: Option<u64>,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct ForkParams {
-    /// Handle (`<agent>:<id>`) of the session to copy. Only read, so it may belong to the user or (except on `vibe`) be open or have a turn running; `vibe` refuses a source open in any process (`E_FOREIGN_LIVE` or `E_LOCKED`) and copies messages without tool calls. `vibe` also refuses a source whose turn a dead process left unfinished, although it reads as idle; a `send` to the source ends that turn. An unfinished turn is copied up to what was already saved and does not continue in the fork.
+    /// Handle (`<agent>:<id>`) of the session to copy. Only read, so it may belong to the user, be open or have a turn running. An unfinished turn is copied up to what was already saved and does not continue in the fork.
     handle: String,
     /// The first message. The fork knows only the source session's copied history, so include whatever else the task needs.
     prompt: String,
@@ -160,19 +158,19 @@ struct ForkParams {
     model: Option<String>,
     /// Session title shown by `ls` (defaults to the agent's title for a fork).
     name: Option<String>,
-    /// Effort value for the model, from `models` where listed (`claude` and `pi` silently ignore an invalid one; defaults to the source's effort on `grok` and `pi`, and on `opencode` and `vibe` without `model`; otherwise the agent's setting).
+    /// Effort value for the model, from `models` where listed (`claude` and `pi` silently ignore an invalid one; defaults to the source's effort on `grok` and `pi`, and on `opencode` without `model`; otherwise the agent's setting).
     effort: Option<String>,
     /// Allow file edits, commands and network access without approval prompts (user deny rules on OpenCode and Antigravity and ask rules on Grok still apply; pi's tools always run unrestricted). Defaults to false (not inherited from the source); unattended approval requests are denied or declined.
     full_access: Option<bool>,
     /// Wait for the first turn to end and include `turn` in the result (default false; otherwise pass `receipt.receipt_id` to `wait`).
     wait: Option<bool>,
-    /// Seconds to wait when `wait=true` (default 600). On Grok outside a leader and on Vibe, this timeout cancels the turn; use `wait=false` plus `wait` for long turns.
+    /// Seconds to wait when `wait=true` (default 600). On Grok outside a leader, this timeout cancels the turn; use `wait=false` plus `wait` for long turns.
     timeout_s: Option<u64>,
 }
 
 /// What `new` and `send` wait for: with wait=true the end of the turn, until the timeout;
 /// otherwise the acceptance of the message, with a keeper for a turn that needs agent-talk
-/// until it ends (Grok, Devin, Vibe): its outcome arrives on the receiver at acceptance,
+/// until it ends (Grok): its outcome arrives on the receiver at acceptance,
 /// and the turn goes on in the server (docs/behaviour.md#mcp-server).
 fn wait_for(wait: Option<bool>, timeout_s: Option<u64>) -> (Wait, oneshot::Receiver<Outcome>) {
     let (keeper, kept) = oneshot::channel();
@@ -202,7 +200,7 @@ struct SendParams {
     full_access: Option<bool>,
     /// Wait for the turn to end and include `turn` in the result (default false; otherwise pass `receipt.receipt_id` to `wait`).
     wait: Option<bool>,
-    /// Seconds to wait when `wait=true` (default 600). On Grok outside a leader, Devin and Vibe, this timeout cancels the turn; use `wait=false` plus `wait` for long turns on sessions `agent-talk` started.
+    /// Seconds to wait when `wait=true` (default 600). On Grok outside a leader, this timeout cancels the turn; use `wait=false` plus `wait` for long turns on sessions `agent-talk` started.
     timeout_s: Option<u64>,
 }
 
@@ -402,7 +400,7 @@ impl Server {
         title = "List models",
         output_schema = schema_for_type::<Models>(),
         annotations(read_only_hint = true, open_world_hint = false),
-        description = "List model IDs and supported effort values for new, fork and send, sorted by model ID. OpenCode and pi use provider/model IDs (use query to narrow large provider lists); Devin lists models with empty efforts. Pass next_cursor as cursor with the same query for the next page."
+        description = "List model IDs and supported effort values for new, fork and send, sorted by model ID. OpenCode and pi use provider/model IDs (use query to narrow large provider lists). Pass next_cursor as cursor with the same query for the next page."
     )]
     async fn models(&self, Parameters(p): Parameters<ModelsParams>) -> CallToolResult {
         let args = ModelsArgs {
@@ -479,7 +477,7 @@ impl Server {
         title = "Fork session",
         output_schema = schema_for_type::<Outcome>(),
         annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false),
-        description = "Start a new session from a copy of another session's history and send its first message, leaving the source session unchanged (supported on codex, claude, opencode, grok, pi and vibe; E_UNSUPPORTED on antigravity and devin). Use it for a side question, an alternative approach or parallel follow-ups that need the source session's context. The fork runs unattended in the source's working directory, on the same files (only the history is copied). Returns the new session's handle and receipt, plus turn (with the reply in turn.final_text) and approvals when wait=true."
+        description = "Start a new session from a copy of another session's history and send its first message, leaving the source session unchanged (supported on codex, claude, opencode, grok and pi; E_UNSUPPORTED on antigravity). Use it for a side question, an alternative approach or parallel follow-ups that need the source session's context. The fork runs unattended in the source's working directory, on the same files (only the history is copied). Returns the new session's handle and receipt, plus turn (with the reply in turn.final_text) and approvals when wait=true."
     )]
     async fn fork(
         &self,

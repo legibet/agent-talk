@@ -38,9 +38,8 @@ CREATE TABLE IF NOT EXISTS owned (
     args       TEXT NOT NULL,
     started_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 );
--- Agent processes agent-talk spawned for an intent (one `claude -p`, `grok agent`, `agy -p`,
--- `pi`, `devin acp` or `vibe-app-server` per mutation), so later commands can tell a run that is
--- still alive.
+-- Agent processes agent-talk spawned for an intent (one `claude -p`, `grok agent`, `agy -p`
+-- or `pi` per mutation), so later commands can tell a run that is still alive.
 CREATE TABLE IF NOT EXISTS processes (
     receipt_id TEXT PRIMARY KEY REFERENCES intents(receipt_id),
     handle     TEXT NOT NULL,
@@ -48,9 +47,9 @@ CREATE TABLE IF NOT EXISTS processes (
     started_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 );
 -- The receipts whose turn `agent-talk stop` interrupted through an agent-talk process: the
--- request to the command that holds the turn on its own connection (Grok in direct mode,
--- Devin, Vibe), which reads the row and cancels the turn, and the record of a signal to an agent
--- child, which can exit without an end event (docs/behaviour.md#stopping).
+-- request to the command that holds the turn on its own connection (Grok in direct mode),
+-- which reads the row and cancels the turn, and the record of a signal to an agent child, which
+-- can exit without an end event (docs/behaviour.md#stopping).
 CREATE TABLE IF NOT EXISTS stops (
     receipt_id   TEXT PRIMARY KEY REFERENCES intents(receipt_id),
     requested_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))

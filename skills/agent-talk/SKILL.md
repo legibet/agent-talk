@@ -1,13 +1,13 @@
 ---
 name: agent-talk
-description: Message local sessions of Codex, Claude Code, OpenCode, Grok, Antigravity, pi, Devin and Vibe through the agent-talk CLI. Use it to delegate a task or review, continue, fork or steer an existing session, read what a session did, or stop a turn you started.
+description: Message local sessions of Codex, Claude Code, OpenCode, Grok, Antigravity and pi through the agent-talk CLI. Use it to delegate a task or review, continue, fork or steer an existing session, read what a session did, or stop a turn you started.
 ---
 
 # agent-talk
 
 agent-talk sends messages to other agents' sessions on this machine (`codex`, `claude`, `opencode`,
-`grok`, `antigravity`, `pi`, `devin` and `vibe`) and reads their replies. A session is identified by
-a handle, `<agent>:<id>`, returned by `new`, `fork` or `ls`. Every command accepts `--json`; run
+`grok`, `antigravity` and `pi`) and reads their replies. A session is identified by a handle,
+`<agent>:<id>`, returned by `new`, `fork` or `ls`. Every command accepts `--json`; run
 `agent-talk <command> --help` for full options and defaults.
 
 ## Start a session
@@ -30,8 +30,7 @@ or without `--full-access`.
 Model and effort IDs use each agent's own format (such as `provider/model` on OpenCode and pi), and
 some agents reject an invalid value only when the turn runs. Claude and pi ignore an invalid effort
 without telling you, and pi can run another model for an unknown model ID. Check
-`agent-talk models <agent> [query]` when you need valid IDs or effort levels (Devin lists models
-with empty efforts).
+`agent-talk models <agent> [query]` when you need valid IDs or effort levels.
 
 Codex requires its app-server daemon to be running. OpenCode requires its background service, which
 an open OpenCode client also provides. agent-talk connects to these services without starting them.
@@ -68,12 +67,11 @@ While a turn is running in the session:
 
 A session open in another client accepts messages when that client shares it with agent-talk: a
 Codex TUI on the shared app-server daemon, any OpenCode client, or a Grok TUI using the leader.
-Other live clients, including Claude Code, Antigravity, Devin and Vibe TUIs, cause `E_FOREIGN_LIVE`
-until they release the session, and user-started Devin sessions in `normal` or `autonomous` mode are
-refused with `E_UNSUPPORTED`. In user-started sessions, agent-talk never approves requests: shared
-services leave prompts for the user, while headless Claude and Antigravity runs and Vibe deny
-unapproved actions themselves. On a user-started Devin session, pass `--wait` so an unanswered
-prompt eventually times out instead of holding the session lock.
+Other live clients, including Claude Code and Antigravity TUIs, cause `E_FOREIGN_LIVE` until they
+release the session. In user-started sessions, agent-talk never approves requests: shared services
+leave prompts for the user, while headless Claude and Antigravity runs deny unapproved actions
+themselves. On a user-started Grok session outside a leader, pass `--wait` so an unanswered prompt
+eventually times out instead of holding the session lock.
 
 Some active clients cannot be detected, so `send` to a session they hold is not refused:
 
@@ -91,16 +89,13 @@ agent-talk fork <handle> "<prompt>" --wait
 ```
 
 `fork` starts a new session from a copy of `<handle>`'s history and sends `<prompt>` (`codex`,
-`claude`, `opencode`, `grok`, `pi` and `vibe`; `E_UNSUPPORTED` on `antigravity` and `devin`). Use it
-when a side question, an alternative approach or parallel follow-ups need context the session has
-already built without adding turns to the source session.
+`claude`, `opencode`, `grok` and `pi`; `E_UNSUPPORTED` on `antigravity`). Use it when a side
+question, an alternative approach or parallel follow-ups need context the session has already built
+without adding turns to the source session.
 
-The source session is only read, so it can belong to the user or (except on Vibe) be open or have
-a turn running; Vibe refuses a source open in any process (`E_FOREIGN_LIVE` or `E_LOCKED`) and
-copies messages without tool calls. Vibe also refuses a source whose turn a dead process left
-unfinished, although it reads as idle; a `send` to the source ends that turn, and the fork then
-works. An unfinished turn in the source is copied only up to what was already saved and does not
-continue in the fork; wait for it to finish first if the fork needs its result.
+The source session is only read, so it can belong to the user, be open or have a turn running. An
+unfinished turn in the source is copied only up to what was already saved and does not continue in
+the fork; wait for it to finish first if the fork needs its result.
 
 The fork is an unattended session started by agent-talk in the source's working directory, on the
 same files (only the history is copied), with its own handle for `send`, `wait` and `stop`. It does
@@ -120,9 +115,9 @@ the message is accepted, then retrieve each result:
 agent-talk wait <handle> --receipt <receipt-id>
 ```
 
-When starting or queueing a turn on Grok, Devin or Vibe, `new`, `fork` and `send` run until the turn
-ends even without `--wait`, and include the reply only with `--wait`. For parallel CLI work with
-them, run each command as a separate background job with `--wait`.
+When starting or queueing a turn on Grok, `new`, `fork` and `send` run until the turn ends even
+without `--wait`, and include the reply only with `--wait`. For parallel CLI work with Grok, run
+each command as a separate background job with `--wait`.
 
 Nothing notifies you when a turn ends. Before ending your own turn, have a `wait` running or
 returned for every receipt whose result you still need. A turn that leaves background work running
@@ -133,19 +128,18 @@ moment (OpenCode) or starts a separate turn shown by `read` (while that reply is
 stays `E_LOCKED` for `send` until the background work exits.
 
 Exit code 0 can still accompany a failed turn. The turn status reports `completed`, `failed`,
-`interrupted` or `unknown`; a reply from an unfinished or failed turn may be partial. Vibe keeps a
-status only for a session's latest turn, so an earlier turn reports `unknown` with its reply. Each
-`approval declined`, `approval denied` or `approval cancelled` line identifies an action that did
-not run. When such an action stopped the agent, the turn can report `completed` with no reply.
+`interrupted` or `unknown`; a reply from an unfinished or failed turn may be partial. Each `approval
+declined`, `approval denied` or `approval cancelled` line identifies an action that did not run.
+When such an action stopped the agent, the turn can report `completed` with no reply.
 
 Exit code 3 means a timeout or an interrupt (Ctrl-C, or SIGTERM when a background job is stopped)
 left the outcome unknown; exit code 4 reports a transport failure, which can occur before or after
 delivery. Resending may duplicate the message, so check the outcome first: pass the error's receipt
 to `wait --receipt` when present, or use `ls --json` (`owned: true` marks sessions `new` or `fork`
 created) and `read` when no receipt was printed. When `new`, `fork` or `send` times out or is
-interrupted, Grok outside a leader, Devin and Vibe cancel the turn, whereas other agents leave it
-running. On Antigravity, if the timeout reports a reply in the transcript, use `read` to inspect
-it before waiting again. Background work can still change the answer.
+interrupted, Grok outside a leader cancels the turn, whereas other agents leave it running. On
+Antigravity, if the timeout reports a reply in the transcript, use `read` to inspect it before
+waiting again. Background work can still change the answer.
 
 If an accepted Grok `--steer` receipt lacks the joined turn ID, use `read` to check the reply.
 A sandbox that blocks local sockets, localhost HTTP or agent-talk's state directory

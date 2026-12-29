@@ -172,8 +172,8 @@ why it ranks before `CLAUDE_CODE_SESSION_ID` ([behaviour.md](../behaviour.md#pro
   they gain:
   - It takes no presence lock, so the user's TUI, agy's own `conversations` commands and other
     clients could not see that agent-talk has the conversation open.
-  - The turn dies with the ACP process, so a command would have to stay until its turn ends, as on
-    Devin. An `agy -p` run goes on after the command that started it.
+  - The turn dies with the ACP process, so a command would have to stay until its turn ends, as in
+    Grok's direct mode. An `agy -p` run goes on after the command that started it.
   - It reports no acceptance and no id for the user's step, and leaves no run log for a later
     `wait`.
   - Its steer, a second `session/prompt`, works only on the connection that runs the turn, which no
