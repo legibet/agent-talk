@@ -135,10 +135,18 @@ fn new_msg_id() -> String {
 /// full access, then a denied question tool, since nobody answers it. The last matching rule
 /// wins, so every other answer stays, the user's denials included; the rules before the
 /// first `ask` are left out so that sub-agents, which inherit session rules, keep their own
-/// there (docs/agents/opencode.md#approvals).
+/// there. The denials the browser plugin appends to every agent are left out too: it lifts
+/// its own for a session with a browser attached, but not a copy
+/// (docs/agents/opencode.md#approvals).
 fn session_rules(agent_rules: &[Value], full_access: bool) -> Value {
     let answer = if full_access { "allow" } else { "deny" };
+    let browser_plugin = [
+        json!({"action": "browser", "resource": "*", "effect": "deny"}),
+        json!({"action": "skill", "resource": "browser", "effect": "deny"}),
+    ];
     let mut rules: Vec<Value> = agent_rules
+        .strip_suffix(&browser_plugin)
+        .unwrap_or(agent_rules)
         .iter()
         .skip_while(|r| r["effect"] != "ask")
         .map(|r| {
@@ -770,7 +778,8 @@ mod tests {
 
     /// What asks is denied, or allowed under full access; everything else keeps its answer,
     /// including a narrower allow or deny after an ask; rules before the first ask are left
-    /// to the agent (shapes from `GET /api/agent`, opencode 2.2.0).
+    /// to the agent, and the browser plugin's to the plugin, but not the user's own denial of
+    /// the browser (shapes from `GET /api/agent`, opencode dev-1625).
     #[test]
     fn session_rules_answer_what_would_ask() {
         let agent = vec![
@@ -779,6 +788,8 @@ mod tests {
             json!({"action": "edit", "resource": "src/*", "effect": "allow"}),
             json!({"action": "edit", "resource": "*.lock", "effect": "deny"}),
             json!({"action": "browser", "resource": "*", "effect": "deny"}),
+            json!({"action": "browser", "resource": "*", "effect": "deny"}),
+            json!({"action": "skill", "resource": "browser", "effect": "deny"}),
         ];
         let question = json!({"action": "question", "resource": "*", "effect": "deny"});
         let rules = |asked: &str| {

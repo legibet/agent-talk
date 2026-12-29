@@ -150,7 +150,10 @@ answer:
   or into `allow` under full access. What the user allows or denies keeps its answer. Appending one
   `deny` or `allow` per `ask` rule instead would override a later, narrower rule of the user's. The
   rules before the first `ask` are left out because sub-sessions inherit session rules, and a full
-  copy, which starts with `* * allow`, overrode a sub-agent's own denials;
+  copy, which starts with `* * allow`, overrode a sub-agent's own denials. The two denials the
+  browser plugin appends to every agent (`browser *`, `skill browser`) are left out as well: the
+  plugin lifts its own while the desktop app has a browser attached to the session, but refuses the
+  tools when the session's rules deny them (dev-1625, read in source). A denial of the user's stays;
 - the question tool is denied: nobody answers it in these sessions.
 
 Full access keeps the user's denials rather than allowing everything: the user decided what the
@@ -178,7 +181,8 @@ each step, so a change also covers the rest of an execution already running and 
 behind it, and the user's TUI follows it. The variant is part of the model, so a new model is sent
 with the effort agent-talk stored for the session. An effort the user has set in the TUI since is
 replaced. `send --full-access` replaces all the session's rules, including any that were added
-since. A permission request already pending is not evaluated again (2.0.23).
+since; a browser attached in the desktop app then has to be attached again (read in source). A
+permission request already pending is not evaluated again (2.0.23).
 
 A changed toolset writes a `system` row into history and the model's context, and a model that was
 refused a tool earlier can go on treating it as missing (2.0.23). `send --full-access` adds only the
@@ -212,6 +216,5 @@ process serves every session of a location, so its environment does not name the
   the copied rules match: its own denial is lifted for what the default agent allows after its first
   `ask`, and under full access for what the default agent asks. A lifted ask was observed (2.2.7), a
   lifted denial only read in source.
-- The browser plugin denies its tools to every agent, and that rule is part of the copy. The plugin
-  then refuses them also while the desktop app has a browser attached to the session (read in
-  source).
+- When the default agent asks for every action (`* * ask`), full access also shows the model the
+  browser tools while no browser is attached to the session (read in source).

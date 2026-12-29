@@ -1041,10 +1041,15 @@ def opencode_tier():
         rules = opencode_api("GET", f"/api/session/{native(h)}")["data"].get("permissions") or []
         location = urllib.parse.urlencode({"location[directory]": str(DIR)})
         agent = opencode_api("GET", f"/api/agent?{location}")["data"][0]["permissions"]
+        browser_plugin = [("browser", "*", "deny"), ("skill", "browser", "deny")]
+        if [(r["action"], r["resource"], r["effect"]) for r in agent[-2:]] == browser_plugin:
+            agent = agent[:-2]
         first_ask = next((i for i, r in enumerate(agent) if r["effect"] == "ask"), len(agent))
         mirror = [{**r, "effect": "allow"} if r["effect"] == "ask" else r for r in agent[first_ask:]]
         mirror.append({"action": "question", "resource": "*", "effect": "deny"})
-        expect(rules == mirror, f"the default agent's rules with asks allowed, got {rules}")
+        expect(
+            rules == mirror, f"the default agent's rules with asks allowed, without the browser plugin's, got {rules}"
+        )
 
     def foreign_approval():
         # A session agent-talk did not start whose rules ask before an edit: agent-talk leaves
