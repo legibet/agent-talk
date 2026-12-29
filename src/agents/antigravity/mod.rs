@@ -23,7 +23,7 @@ mod transcript;
 
 use self::run::{Run, agent_error, args, decode, wait_init};
 use self::transcript::{load, messages, preview, turn_outcome, turn_span, user_input};
-use crate::agents::child::{Runs, agent_cmd, cli_version, lock, pid_alive, tail};
+use crate::agents::child::{Runs, agent_cmd, cli_version, lock, pid_alive, probe, tail};
 use crate::agents::history::{Cut, ReadPage, ReadQuery};
 use crate::agents::lifecycle::{
     bounded, note_waiting, record, reject_unstarted, settle, stop_receipt, wait_receipt,
@@ -555,10 +555,7 @@ fn parse_models(out: &str) -> Vec<Model> {
 
 impl Agent for Antigravity<'_> {
     async fn models(&self) -> Result<Vec<Model>> {
-        let out = agent_cmd("agy")
-            .arg("models")
-            .stdin(std::process::Stdio::null())
-            .output()
+        let out = probe("agy", &["models"], None)
             .await
             .map_err(|e| Error::transport("cannot run `agy models`", e))?;
         if !out.status.success() {

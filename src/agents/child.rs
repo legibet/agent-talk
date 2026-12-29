@@ -7,10 +7,36 @@ use rustix::process::{Pid, Signal};
 use serde_json::json;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
-use std::process::{ExitStatus, Stdio};
+use std::process::{ExitStatus, Output, Stdio};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
+use tokio::time::Instant;
+
+/// Maximum time a one-shot CLI probe (`--version`, `claude agents`, model listing, `ps`) may
+/// run when no tighter caller deadline applies. Matches `HANDSHAKE_TIMEOUT` and `LOAD_TIMEOUT`.
+pub const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Why a one-shot CLI probe produced no output.
+#[derive(Debug)]
+pub enum ProbeError {
+    /// Spawning or waiting on the process failed.
+    Io(std::io::Error),
+    /// The probe exceeded `PROBE_TIMEOUT` (not the caller's deadline).
+    ProbeTimeout(Duration),
+    /// The caller's deadline passed before the probe finished.
+    Deadline,
+}
+
+impl std::fmt::Display for ProbeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ProbeError::Io(e) => e.fmt(f),
+            ProbeError::ProbeTimeout(d) => write!(f, "timed out after {}s", d.as_secs()),
+            ProbeError::Deadline => f.write_str("deadline passed"),
+        }
+    }
+}
 
 /// The environment variables naming the session an agent-talk command runs in, with
 /// the agent each one belongs to, in the order the CLI derives its sender from them
@@ -39,23 +65,55 @@ pub fn agent_cmd(program: &str) -> Command {
     cmd
 }
 
+/// Run a one-shot CLI probe with `stdin(Stdio::null())` and `kill_on_drop(true)`, bounded by
+/// the earlier of `PROBE_TIMEOUT` and `deadline`. Detached turn children (`Runs::spawn`) do
+/// not use this helper because they must outlive agent-talk.
+pub async fn probe(
+    program: &str,
+    args: &[&str],
+    deadline: Option<Instant>,
+) -> std::result::Result<Output, ProbeError> {
+    probe_bounded(program, args, PROBE_TIMEOUT, deadline).await
+}
+
+async fn probe_bounded(
+    program: &str,
+    args: &[&str],
+    cap_duration: Duration,
+    deadline: Option<Instant>,
+) -> std::result::Result<Output, ProbeError> {
+    let now = Instant::now();
+    if deadline.is_some_and(|d| d <= now) {
+        return Err(ProbeError::Deadline);
+    }
+    let cap = now + cap_duration;
+    let (limit, caller_bound) = match deadline {
+        Some(d) if d <= cap => (d, true),
+        _ => (cap, false),
+    };
+    let mut cmd = agent_cmd(program);
+    cmd.args(args).stdin(Stdio::null()).kill_on_drop(true);
+    match tokio::time::timeout_at(limit, cmd.output()).await {
+        Ok(Ok(out)) => Ok(out),
+        Ok(Err(e)) => Err(ProbeError::Io(e)),
+        Err(_) if caller_bound => Err(ProbeError::Deadline),
+        Err(_) => Err(ProbeError::ProbeTimeout(cap_duration)),
+    }
+}
+
 /// `<program> --version`, or why it cannot run.
 pub async fn cli_version(program: &str) -> std::result::Result<String, String> {
-    match agent_cmd(program)
-        .arg("--version")
-        .stdin(std::process::Stdio::null())
-        .output()
-        .await
-    {
+    match probe(program, &["--version"], None).await {
         Ok(o) if o.status.success() => Ok(String::from_utf8_lossy(&o.stdout).trim().into()),
         Ok(o) => Err(format!(
             "`{program} --version` failed: {}",
             String::from_utf8_lossy(&o.stderr).trim()
         )),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+        Err(ProbeError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
             Err(format!("`{program}` is not on PATH"))
         }
-        Err(e) => Err(format!("cannot run `{program}`: {e}")),
+        Err(ProbeError::Io(e)) => Err(format!("cannot run `{program}`: {e}")),
+        Err(e) => Err(format!("`{program} --version`: {e}")),
     }
 }
 
@@ -98,10 +156,8 @@ pub async fn exited(pid: u32) {
 
 /// Seconds since the process started, from `ps -o etime=`; `None` when ps does not say.
 async fn elapsed(pid: u32) -> Option<u64> {
-    let out = Command::new("ps")
-        .args(["-o", "etime=", "-p", &pid.to_string()])
-        .stdin(Stdio::null())
-        .output()
+    let pid = pid.to_string();
+    let out = probe("ps", &["-o", "etime=", "-p", &pid], None)
         .await
         .ok()?;
     parse_etime(String::from_utf8_lossy(&out.stdout).trim())
@@ -507,5 +563,103 @@ mod tests {
         assert_eq!(parse_etime("01:02:03"), Some(3723));
         assert_eq!(parse_etime("2-01:02:03"), Some(2 * 86400 + 3723));
         assert_eq!(parse_etime(""), None);
+    }
+
+    /// Wait up to `limit` for `pid_file` to hold a spawned pid, returning it.
+    async fn wait_for_pid(pid_file: &Path, limit: Duration) -> u32 {
+        let start = std::time::Instant::now();
+        loop {
+            if let Ok(text) = std::fs::read_to_string(pid_file)
+                && let Ok(pid) = text.trim().parse::<u32>()
+            {
+                return pid;
+            }
+            assert!(
+                start.elapsed() < limit,
+                "timed out waiting for pid file {}",
+                pid_file.display()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Wait up to `limit` for `pid` to exit after kill-on-drop.
+    async fn wait_until_dead(pid: u32, limit: Duration) {
+        let start = std::time::Instant::now();
+        while pid_alive(pid) {
+            assert!(
+                start.elapsed() < limit,
+                "child pid {pid} is still alive after kill-on-drop"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// A probe with no tighter caller deadline times out at the probe cap (both when no
+    /// caller deadline is given and when the caller deadline is later than the cap) and kills
+    /// its stalled child.
+    #[tokio::test]
+    async fn probe_times_out_at_default_cap() {
+        let _children = crate::agents::acp::SPAWN_LOCK.lock().await;
+        let cap = Duration::from_millis(150);
+        let pid_file = std::env::temp_dir().join(format!("probe-cap-{}", uuid::Uuid::new_v4()));
+        let script = format!("echo $$ > '{}'; exec sleep 60", pid_file.display());
+        let later = Instant::now() + Duration::from_secs(30);
+        let err = probe_bounded("sh", &["-c", &script], cap, Some(later))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ProbeError::ProbeTimeout(d) if d == cap),
+            "expected ProbeTimeout({cap:?}), got {err:?}"
+        );
+        let pid = wait_for_pid(&pid_file, Duration::from_secs(1)).await;
+        let _ = std::fs::remove_file(&pid_file);
+        wait_until_dead(pid, Duration::from_secs(2)).await;
+    }
+
+    /// A caller deadline earlier than `PROBE_TIMEOUT` wins, returns `ProbeError::Deadline`,
+    /// and terminates the spawned child. An already-expired deadline fails without spawning.
+    #[tokio::test]
+    async fn probe_respects_caller_deadline_and_kills_child() {
+        let _children = crate::agents::acp::SPAWN_LOCK.lock().await;
+        let past = Instant::now() - Duration::from_millis(1);
+        let marker = std::env::temp_dir().join(format!("probe-past-{}", uuid::Uuid::new_v4()));
+        let err = probe("touch", &[marker.to_str().unwrap()], Some(past))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ProbeError::Deadline));
+        assert!(!marker.exists(), "expired deadline should not spawn child");
+
+        let pid_file = std::env::temp_dir().join(format!("probe-dl-{}", uuid::Uuid::new_v4()));
+        let script = format!("echo $$ > '{}'; exec sleep 60", pid_file.display());
+        let deadline = Instant::now() + Duration::from_millis(150);
+        let err = probe("sh", &["-c", &script], Some(deadline))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ProbeError::Deadline));
+        let pid = wait_for_pid(&pid_file, Duration::from_secs(1)).await;
+        let _ = std::fs::remove_file(&pid_file);
+        wait_until_dead(pid, Duration::from_secs(2)).await;
+    }
+
+    /// Dropping an in-flight probe future (as `bounded` does on timeout) kills its child.
+    #[tokio::test]
+    async fn probe_kills_child_when_dropped() {
+        let _children = crate::agents::acp::SPAWN_LOCK.lock().await;
+        let pid_file = std::env::temp_dir().join(format!("probe-drop-{}", uuid::Uuid::new_v4()));
+        let script = format!("echo $$ > '{}'; exec sleep 60", pid_file.display());
+        let args = ["-c", script.as_str()];
+        let pid = {
+            let fut = probe("sh", &args, None);
+            tokio::pin!(fut);
+            let pid = tokio::select! {
+                _ = &mut fut => panic!("sleep 60 probe should not finish first"),
+                pid = wait_for_pid(&pid_file, Duration::from_secs(2)) => pid,
+            };
+            assert!(pid_alive(pid));
+            pid
+        };
+        let _ = std::fs::remove_file(&pid_file);
+        wait_until_dead(pid, Duration::from_secs(2)).await;
     }
 }
