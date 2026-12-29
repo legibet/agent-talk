@@ -663,12 +663,46 @@ def offline():
     def mcp():
         for protocol in ("2025-06-18", "2026-07-28"):
             with Mcp(home, protocol=protocol) as m:
-                tools = m.request("tools/list", {})["result"]["tools"]
+                listed = m.request("tools/list", {})["result"]
+                called = m.request("tools/call", {"name": "ls", "arguments": {"agent": "pi"}})["result"]
+            want_rt = "complete" if protocol >= "2026-07-28" else None
+            expect(
+                listed.get("resultType") == want_rt,
+                f"({protocol}) tools/list resultType: {listed.get('resultType')!r}",
+            )
+            expect(
+                called.get("resultType") == want_rt,
+                f"({protocol}) tools/call resultType: {called.get('resultType')!r}",
+            )
+            tools = listed["tools"]
             names = {t["name"] for t in tools}
             want = {"models", "ls", "new", "fork", "send", "read", "wait", "stop"}
             expect(names == want, f"({protocol}) tools {names}")
             bare = [t["name"] for t in tools if not (t.get("title") and t.get("annotations") and t.get("outputSchema"))]
             expect(not bare, f"({protocol}) title, annotations and outputSchema on every tool; missing on {bare}")
+        # Stdio transport regressions: blank lines, malformed notifications (no reply), and large payloads.
+        with Mcp(home) as m:
+
+            def next_tools_list(after: str):
+                m.next_id += 1
+                rid = m.next_id
+                m.send({"jsonrpc": "2.0", "id": rid, "method": "tools/list", "params": {"_meta": m.meta}})
+                line = m.p.stdout.readline()
+                expect(line, f"mcp server closed stdout {after}")
+                msg = json.loads(line)
+                expect(msg.get("id") == rid and "error" not in msg, f"unexpected reply {after}: {msg}")
+
+            m.p.stdin.write("\n\n   \n")
+            m.p.stdin.flush()
+            next_tools_list("after blank lines")
+
+            m.send({"jsonrpc": "2.0", "method": "notifications/initialized", "params": "bad"})
+            next_tools_list("after malformed notification")
+
+            is_err, out = m.call("send", {"handle": "codex:x", "text": "x" * (256 * 1024)})
+            expect(is_err and code(out) == "E_NO_DAEMON", "large payload send: E_NO_DAEMON")
+            is_err, out = m.call("ls", {"agent": "pi"})
+            expect(not is_err and out.get("sessions") == [], "normal ls after large payload")
         # The sender comes from _meta (Codex, OpenCode) or the server's environment (Claude);
         # each sender is at the hop limit, so its message is refused.
         for h in ("codex:T", "opencode:ses_x", "claude:C"):
