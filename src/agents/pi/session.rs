@@ -10,6 +10,7 @@ use crate::agents::history::{first_line, tool_detail};
 use crate::agents::strip_provenance;
 use crate::model::{self, Caller, Error, ErrorCode, Message, Phase, Result, Role, TurnStatus};
 use serde::Deserialize;
+use serde::de::IgnoredAny;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -152,8 +153,15 @@ impl Line {
 
 /// An entry kept both raw (for `--raw`) and decoded (best-effort).
 pub struct Entry {
-    pub raw: Value,
+    raw: String,
     pub line: Line,
+}
+
+impl Entry {
+    /// The original JSON line, parsed lazily for `read --raw`.
+    pub fn raw_value(&self) -> Value {
+        serde_json::from_str(&self.raw).expect("session entry was validated as JSON on load")
+    }
 }
 
 pub fn load(path: &Path) -> Result<Vec<Entry>> {
@@ -164,10 +172,17 @@ pub fn load(path: &Path) -> Result<Vec<Entry>> {
 /// The entries of a session file's text; lines that are not JSON are skipped.
 pub fn parse(text: &str) -> Vec<Entry> {
     text.lines()
-        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-        .map(|raw| Entry {
-            line: Line::deserialize(&raw).unwrap_or_default(),
-            raw,
+        .filter(|l| !l.trim().is_empty())
+        .filter_map(|l| match serde_json::from_str::<Line>(l) {
+            Ok(line) => Some(Entry {
+                raw: l.to_owned(),
+                line,
+            }),
+            Err(e) if e.is_data() && serde_json::from_str::<IgnoredAny>(l).is_ok() => Some(Entry {
+                raw: l.to_owned(),
+                line: Line::default(),
+            }),
+            Err(_) => None,
         })
         .collect()
 }
@@ -748,5 +763,22 @@ mod tests {
         assert_eq!(status(Some("error")), TurnStatus::Failed);
         assert_eq!(status(Some("aborted")), TurnStatus::Interrupted);
         assert_eq!(status(None), TurnStatus::Unknown);
+    }
+
+    #[test]
+    fn unparsable_lines_skipped_and_raw_value_lazy() {
+        let text = concat!(
+            r#"{"type":"message","id":"u1","message":{"role":"user","content":"hi"}}"#,
+            "\n",
+            r#"{"type":"message","truncated"#,
+            "\n",
+            "[1,2,3]\n",
+        );
+        let entries = parse(text);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].line.id.as_deref(), Some("u1"));
+        assert_eq!(entries[0].raw_value()["id"], "u1");
+        assert!(entries[1].line.id.is_none());
+        assert_eq!(entries[1].raw_value(), serde_json::json!([1, 2, 3]));
     }
 }

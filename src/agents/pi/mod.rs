@@ -560,7 +560,9 @@ impl Agent for Pi<'_> {
             }
         }
         // Every entry in the span, other branches included.
-        let raw = entries[cut.records.clone()].iter().map(|e| e.raw.clone());
+        let raw = entries[cut.records.clone()]
+            .iter()
+            .map(session::Entry::raw_value);
         Ok(cut.into_page(raw.collect()))
     }
 
