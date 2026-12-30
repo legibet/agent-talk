@@ -425,24 +425,71 @@ pub struct Head {
     pub preview: Option<String>,
 }
 
+/// Narrow record for post-head `session_info` scans so false-positive `toolResult` lines
+/// mentioning `"session_info"` skip `message` without allocating `serde_json::Value` trees.
+#[derive(Debug, Default, Deserialize)]
+struct SessionInfoLine {
+    #[serde(rename = "type", default, deserialize_with = "or_default")]
+    kind: String,
+    #[serde(default, deserialize_with = "or_default")]
+    name: Option<String>,
+}
+
+#[inline]
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    let Some((&first, rest)) = needle.split_first() else {
+        return true;
+    };
+    let mut slice = haystack;
+    while slice.len() >= needle.len() {
+        let Some(pos) = slice[..=slice.len() - needle.len()]
+            .iter()
+            .position(|&b| b == first)
+        else {
+            return false;
+        };
+        if slice[pos + 1..pos + needle.len()] == *rest {
+            return true;
+        }
+        slice = &slice[pos + 1..];
+    }
+    false
+}
+
 pub fn head(path: &Path) -> Head {
     let mut head = Head::default();
     let Ok(f) = File::open(path) else {
         return head;
     };
-    for l in BufReader::new(f).lines().map_while(std::result::Result::ok) {
-        let Ok(line) = serde_json::from_str::<Line>(&l) else {
-            continue;
-        };
-        match line.kind.as_str() {
-            "session" if head.cwd.is_none() => head.cwd = line.cwd,
-            "session_info" => head.name = line.name,
-            _ if head.preview.is_none() && line.is_prompt() => {
-                head.preview = line
-                    .message
-                    .map(|m| first_line(strip_provenance(&m.text()), 200));
+    let mut reader = BufReader::new(f);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        let need_cwd = head.cwd.is_none() && contains_bytes(&buf, b"\"session\"");
+        let need_preview = head.preview.is_none() && contains_bytes(&buf, b"\"user\"");
+        if need_cwd || need_preview {
+            let Ok(line) = serde_json::from_slice::<Line>(&buf) else {
+                continue;
+            };
+            match line.kind.as_str() {
+                "session" if head.cwd.is_none() => head.cwd = line.cwd,
+                "session_info" => head.name = line.name,
+                _ if head.preview.is_none() && line.is_prompt() => {
+                    head.preview = line
+                        .message
+                        .map(|m| first_line(strip_provenance(&m.text()), 200));
+                }
+                _ => {}
             }
-            _ => {}
+        } else if contains_bytes(&buf, b"\"session_info\"")
+            && let Ok(line) = serde_json::from_slice::<SessionInfoLine>(&buf)
+            && line.kind == "session_info"
+        {
+            head.name = line.name;
         }
     }
     head
@@ -748,5 +795,87 @@ mod tests {
         assert_eq!(status(Some("error")), TurnStatus::Failed);
         assert_eq!(status(Some("aborted")), TurnStatus::Interrupted);
         assert_eq!(status(None), TurnStatus::Unknown);
+    }
+
+    #[test]
+    fn head_reads_cwd_preview_and_renames() {
+        let dir = std::env::temp_dir().join(format!("pi-head-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |name: &str, body: &str| {
+            let p = dir.join(name);
+            std::fs::write(&p, body).unwrap();
+            p
+        };
+
+        // Standard transcript: cwd, initial session_info, provenance-stripped first prompt.
+        let h = head(&write("base.jsonl", FILE));
+        assert_eq!(h.cwd.as_deref(), Some("/tmp/work"));
+        assert_eq!(h.name.as_deref(), Some("probe1"));
+        assert_eq!(h.preview.as_deref(), Some("Run sleep then reply done"));
+
+        // Spaced JSON, malformed lines, unknown user content shape, false-positive toolResult
+        // payloads mentioning "user" and "session_info", and multiple late renames.
+        let rich = concat!(
+            "{not valid json\n",
+            r#"{"type": "session", "cwd": "/tmp/spaced"}"#,
+            "\n",
+            r#"{"type":"message","message":{"role":"toolResult","content":[{"type":"text","text":"output mentioning \"user\" and \"session_info\""}]}}"#,
+            "\n",
+            r#"{"type":"message","message":{"role":"user","content":{"kind":"future"}}}"#,
+            "\n",
+            r#"{"type": "message", "message": {"role": "user", "content": "[from codex:abc via agent-talk; answer in your final response]\n\nFirst real prompt\nsecond line"}}"#,
+            "\n",
+            r#"{"type":"session_info","name":"first-name"}"#,
+            "\n",
+            r#"{"type":"message","message":{"role":"toolResult","content":[{"type":"text","text":"{\"type\":\"session_info\",\"name\":\"spoofed\"}"}]}}"#,
+            "\n",
+            r#"{"type":"session_info","name":"latest-name"}"#,
+            "\n",
+            "truncated line with \"session_info\"",
+            "\n",
+            r#"{"type":"message","message":{"role":"user","content":"Later prompt ignored"}}"#,
+            "\n",
+        );
+        let h = head(&write("rich.jsonl", rich));
+        assert_eq!(h.cwd.as_deref(), Some("/tmp/spaced"));
+        assert_eq!(h.name.as_deref(), Some("latest-name"));
+        assert_eq!(h.preview.as_deref(), Some("First real prompt"));
+
+        // A later session_info with null or absent name clears head.name back to None.
+        let cleared = concat!(
+            r#"{"type":"session","cwd":"/tmp/clear"}"#,
+            "\n",
+            r#"{"type":"message","message":{"role":"user","content":"hello"}}"#,
+            "\n",
+            r#"{"type":"session_info","name":"named"}"#,
+            "\n",
+            r#"{"type":"session_info","name":null}"#,
+            "\n",
+        );
+        let h = head(&write("cleared.jsonl", cleared));
+        assert_eq!(h.cwd.as_deref(), Some("/tmp/clear"));
+        assert_eq!(h.name, None);
+        assert_eq!(h.preview.as_deref(), Some("hello"));
+
+        let omitted = concat!(
+            r#"{"type":"session","cwd":"/tmp/omit"}"#,
+            "\n",
+            r#"{"type":"session_info","name":"named"}"#,
+            "\n",
+            r#"{"type":"session_info"}"#,
+            "\n",
+        );
+        let h = head(&write("omitted.jsonl", omitted));
+        assert_eq!(h.cwd.as_deref(), Some("/tmp/omit"));
+        assert_eq!(h.name, None);
+        assert_eq!(h.preview, None);
+
+        // Missing file returns default Head.
+        let h = head(&dir.join("missing.jsonl"));
+        assert_eq!(h.cwd, None);
+        assert_eq!(h.name, None);
+        assert_eq!(h.preview, None);
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
