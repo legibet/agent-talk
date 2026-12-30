@@ -364,8 +364,9 @@ impl Runs {
     /// Why the child of `receipt_id` exited before taking the message: its stderr, or how it
     /// exited when it wrote none. `status` is `None` when this command did not see the exit.
     pub fn startup_error(&self, receipt_id: &str, status: Option<ExitStatus>) -> AgentError {
-        let stderr = std::fs::read_to_string(self.log(receipt_id).with_extension("stderr"))
-            .unwrap_or_default();
+        let bytes =
+            std::fs::read(self.log(receipt_id).with_extension("stderr")).unwrap_or_default();
+        let stderr = String::from_utf8_lossy(&bytes);
         let exited = format!("{} exited before taking the message", self.program);
         AgentError {
             code: status.and_then(|s| s.code()).unwrap_or(-1).into(),
@@ -403,17 +404,21 @@ pub async fn tail(
         .await
         .map_err(|e| Error::transport(log.display(), e))?;
     let mut reader = tokio::io::BufReader::new(file);
-    let mut buf = String::new();
+    let mut buf = Vec::new();
     let mut exited = None;
     loop {
         let n = reader
-            .read_line(&mut buf)
+            .read_until(b'\n', &mut buf)
             .await
             .map_err(|e| Error::transport("read run log", e))?;
         if n > 0 {
             // A partial line is completed by the next read, unless the process is gone.
-            if buf.ends_with('\n') || exited.is_some() {
-                let done = !buf.trim().is_empty() && on_line(buf.trim())?;
+            if buf.ends_with(b"\n") || exited.is_some() {
+                let done = {
+                    let line = String::from_utf8_lossy(&buf);
+                    let trimmed = line.trim();
+                    !trimmed.is_empty() && on_line(trimmed)?
+                };
                 buf.clear();
                 if done {
                     return Ok(None);
@@ -423,7 +428,9 @@ pub async fn tail(
         }
         // End of what has been written so far.
         if let Some(status) = exited {
-            if !buf.trim().is_empty() && on_line(buf.trim())? {
+            let line = String::from_utf8_lossy(&buf);
+            let trimmed = line.trim();
+            if !trimmed.is_empty() && on_line(trimmed)? {
                 return Ok(None);
             }
             return Ok(Some(status));
@@ -521,5 +528,48 @@ mod tests {
         assert_eq!(parse_etime("01:02:03"), Some(3723));
         assert_eq!(parse_etime("2-01:02:03"), Some(2 * 86400 + 3723));
         assert_eq!(parse_etime(""), None);
+    }
+
+    #[tokio::test]
+    async fn tail_decodes_invalid_utf8_and_split_multibyte_lines() {
+        let _children = crate::agents::acp::SPAWN_LOCK.lock().await;
+        let path = std::env::temp_dir().join(format!("tail-{}.ndjson", uuid::Uuid::new_v4()));
+        let out = File::create(&path).unwrap();
+        let mut child = Command::new("sh")
+            .args([
+                "-c",
+                "printf 'bad\\377line\\n'; printf '\\303'; sleep 0.1; printf '\\251\\n'; printf 'end\\376'",
+            ])
+            .stdout(out)
+            .spawn()
+            .unwrap();
+        let mut lines = Vec::new();
+        let status = tail(&mut child, &path, |line| {
+            lines.push(line.to_string());
+            Ok(false)
+        })
+        .await
+        .unwrap();
+        std::fs::remove_file(&path).unwrap();
+
+        assert!(status.is_some_and(|s| s.success()));
+        assert_eq!(lines, ["bad\u{FFFD}line", "é", "end\u{FFFD}"]);
+    }
+
+    #[test]
+    fn startup_error_decodes_invalid_utf8_stderr() {
+        let runs = Runs {
+            program: "claude",
+            dir: std::env::temp_dir().join(format!("stderr-{}", uuid::Uuid::new_v4())),
+            end_event: "result",
+            ended: |_| false,
+            interrupt: Signal::INT,
+        };
+        std::fs::create_dir_all(&runs.dir).unwrap();
+        std::fs::write(runs.log("r").with_extension("stderr"), b"boom \xff\xfe\n").unwrap();
+        let err = runs.startup_error("r", None);
+        std::fs::remove_dir_all(&runs.dir).unwrap();
+
+        assert_eq!(err.message, "boom \u{FFFD}\u{FFFD}");
     }
 }

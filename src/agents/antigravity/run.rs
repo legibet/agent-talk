@@ -150,7 +150,8 @@ fn is_denial(tool_info: &Value) -> bool {
 impl Run {
     pub fn from_log(path: &Path) -> Run {
         let mut run = Run::default();
-        let text = std::fs::read_to_string(path).unwrap_or_default();
+        let bytes = std::fs::read(path).unwrap_or_default();
+        let text = String::from_utf8_lossy(&bytes);
         for ev in text.lines().filter_map(|l| decode(l).ok()) {
             run.apply(ev);
         }
@@ -444,5 +445,27 @@ mod tests {
                 "--dangerously-skip-permissions"
             ]
         );
+    }
+
+    #[test]
+    fn from_log_recovers_events_past_invalid_utf8() {
+        let path = std::env::temp_dir().join(format!("agy-log-{}.ndjson", uuid::Uuid::new_v4()));
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(INIT.as_bytes());
+        bytes.extend_from_slice(b"\njunk \xff\xfe\n");
+        for line in SLEEP_RUN {
+            bytes.extend_from_slice(line.as_bytes());
+            bytes.push(b'\n');
+        }
+        std::fs::write(&path, bytes).unwrap();
+        let run = Run::from_log(&path);
+        std::fs::remove_file(&path).unwrap();
+
+        assert_eq!(
+            run.conversation_id.as_deref(),
+            Some("06615f44-46a4-4237-8139-581ebfb0c167")
+        );
+        let t = run.turn("antigravity:x".into()).unwrap();
+        assert_eq!(t.final_text.as_deref(), Some("DONE1"));
     }
 }

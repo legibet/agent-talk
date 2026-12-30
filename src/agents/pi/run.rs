@@ -61,9 +61,10 @@ pub struct Run {
 impl Run {
     pub fn from_log(path: &Path) -> Run {
         let mut run = Run::default();
-        let Ok(text) = std::fs::read_to_string(path) else {
+        let Ok(bytes) = std::fs::read(path) else {
             return run;
         };
+        let text = String::from_utf8_lossy(&bytes);
         for l in text.lines() {
             run.apply(l);
         }
@@ -200,5 +201,23 @@ mod tests {
                 "n"
             ]
         );
+    }
+
+    #[test]
+    fn from_log_recovers_events_past_invalid_utf8() {
+        let path = std::env::temp_dir().join(format!("pi-log-{}.ndjson", uuid::Uuid::new_v4()));
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"junk \xff\xfe\n");
+        bytes.extend_from_slice(USER.as_bytes());
+        bytes.push(b'\n');
+        bytes.extend_from_slice(ASSISTANT.as_bytes());
+        bytes.extend_from_slice(b"\n{\"type\":\"agent_settled\"}\n");
+        std::fs::write(&path, bytes).unwrap();
+        let run = Run::from_log(&path);
+        std::fs::remove_file(&path).unwrap();
+
+        assert!(run.settled);
+        let t = run.turn("pi:s".into(), "8bd197f0".into());
+        assert_eq!(t.final_text.as_deref(), Some("stdin OK"));
     }
 }
