@@ -364,13 +364,16 @@ async fn read_loop(
     shared: Arc<Shared>,
     events: mpsc::UnboundedSender<Event>,
 ) {
-    let mut lines = BufReader::new(stdout).lines();
+    let mut reader = BufReader::new(stdout);
+    let mut buf = Vec::new();
     let reason = loop {
-        let line = match lines.next_line().await {
-            Ok(Some(l)) => l,
-            Ok(None) => break format!("{} exited", shared.agent),
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf).await {
+            Ok(0) => break format!("{} exited", shared.agent),
+            Ok(_) => {}
             Err(e) => break e.to_string(),
-        };
+        }
+        let line = String::from_utf8_lossy(&buf);
         if line.trim().is_empty() {
             continue;
         }
@@ -490,6 +493,40 @@ mod tests {
             })
             .collect();
         assert_eq!(order, ["request 7", "notification c"]);
+        conn.close().await;
+    }
+
+    #[tokio::test]
+    async fn read_loop_survives_invalid_utf8_stdout() {
+        let _children = SPAWN_LOCK.lock().await;
+        let response = |id: u64| {
+            format!(
+                "echo '{}'",
+                json!({"jsonrpc": "2.0", "id": id, "result": {}})
+            )
+        };
+        let script = [
+            "read l".into(),
+            response(1),
+            "read l".into(),
+            r"printf 'junk \377\376\n'".into(),
+            r#"printf '{"jsonrpc":"2.0","method":"update","params":{"text":"hi \377"}}\n'"#.into(),
+            response(2),
+        ]
+        .join("; ");
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", &script]);
+        let mut conn = spawn(cmd, "test agent").await.unwrap();
+        conn.request("x", json!({})).await.unwrap();
+        let events = conn.drain();
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            Event::Notification { method, params } => {
+                assert_eq!(method, "update");
+                assert_eq!(params["text"], "hi \u{FFFD}");
+            }
+            Event::Request(_) => panic!("expected notification"),
+        }
         conn.close().await;
     }
 }

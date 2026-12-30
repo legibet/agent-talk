@@ -158,7 +158,8 @@ pub struct Run {
 impl Run {
     pub fn from_log(path: &Path) -> Run {
         let mut run = Run::default();
-        let text = std::fs::read_to_string(path).unwrap_or_default();
+        let bytes = std::fs::read(path).unwrap_or_default();
+        let text = String::from_utf8_lossy(&bytes);
         for ev in text.lines().filter_map(|l| decode(l).ok()) {
             run.apply(ev);
             if run.result.is_some() {
@@ -362,5 +363,26 @@ mod tests {
         let t = run.result.as_ref().unwrap().turn("x".into(), "y".into());
         assert_eq!(t.final_text.as_deref(), Some("started"));
         assert!(run.denials("x", "y").next().is_none());
+    }
+
+    #[test]
+    fn from_log_recovers_events_past_invalid_utf8() {
+        let path = std::env::temp_dir().join(format!("claude-log-{}.ndjson", uuid::Uuid::new_v4()));
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(INIT.as_bytes());
+        bytes.extend_from_slice(b"\njunk \xff\xfe\n");
+        bytes.extend_from_slice(RESULT.as_bytes());
+        bytes.push(b'\n');
+        std::fs::write(&path, bytes).unwrap();
+        let run = Run::from_log(&path);
+        std::fs::remove_file(&path).unwrap();
+
+        assert_eq!(run.prompt(), Some("0a5e44e6-19a9-4bf5-8d6d-028c5db679aa"));
+        let t = run
+            .result
+            .as_ref()
+            .unwrap()
+            .turn("claude:s".into(), "u".into());
+        assert_eq!(t.final_text.as_deref(), Some("started"));
     }
 }
