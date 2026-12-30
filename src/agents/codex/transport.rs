@@ -58,6 +58,19 @@ struct Pending {
     waiters: HashMap<u64, Waiter>,
 }
 
+struct WaiterGuard<'a> {
+    id: u64,
+    pending: &'a Mutex<Pending>,
+}
+
+impl Drop for WaiterGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut p) = self.pending.lock() {
+            p.waiters.remove(&self.id);
+        }
+    }
+}
+
 pub struct Conn {
     sink: tokio::sync::Mutex<Sink>,
     pending: Arc<Mutex<Pending>>,
@@ -187,6 +200,10 @@ impl Conn {
             }
             p.waiters.insert(id, tx);
         }
+        let _guard = WaiterGuard {
+            id,
+            pending: &self.pending,
+        };
         tracing::debug!(id, method, %params, "send");
         self.write(json!({"id": id, "method": method, "params": params}))
             .await?;
@@ -197,17 +214,10 @@ impl Conn {
                 let reason = self.pending.lock().expect("lock poisoned").closed.clone();
                 Err(closed(reason.as_deref().unwrap_or("connection closed")))
             }
-            Err(_) => {
-                self.pending
-                    .lock()
-                    .expect("lock poisoned")
-                    .waiters
-                    .remove(&id);
-                Err(Error::new(
-                    ErrorCode::Timeout,
-                    format!("no response to {method} within {}s", RPC_TIMEOUT.as_secs()),
-                ))
-            }
+            Err(_) => Err(Error::new(
+                ErrorCode::Timeout,
+                format!("no response to {method} within {}s", RPC_TIMEOUT.as_secs()),
+            )),
         }
     }
 
@@ -391,5 +401,93 @@ mod tests {
             "{:?}",
             started.elapsed()
         );
+    }
+
+    async fn mock_handshake(listener: tokio::net::UnixListener) -> WebSocketStream<UnixStream> {
+        let (stream, _) = listener.accept().await.expect("accept client");
+        let mut ws = tokio_tungstenite::accept_async(stream)
+            .await
+            .expect("websocket handshake");
+        let init = ws
+            .next()
+            .await
+            .expect("initialize frame")
+            .expect("valid frame");
+        let req: Value = serde_json::from_str(init.to_text().expect("text frame")).expect("json");
+        ws.send(WsMessage::text(
+            json!({"id": req["id"], "result": {}}).to_string(),
+        ))
+        .await
+        .expect("send initialize response");
+        // Consume the `initialized` notification before returning.
+        let _ = ws.next().await.expect("initialized frame").expect("valid");
+        ws
+    }
+
+    #[tokio::test]
+    async fn cancelled_request_removes_waiter() {
+        let socket = std::env::temp_dir().join(format!("agent-talk-{}.sock", uuid::Uuid::new_v4()));
+        let listener = tokio::net::UnixListener::bind(&socket).expect("bind socket");
+        let (req_seen_tx, req_seen_rx) = oneshot::channel();
+        let (done_tx, done_rx) = oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let mut ws = mock_handshake(listener).await;
+            let _ = ws.next().await.expect("request frame").expect("valid");
+            let _ = req_seen_tx.send(());
+            let _ = done_rx.await;
+        });
+
+        let conn = connect(&socket, None).await.expect("connect");
+        let _ = std::fs::remove_file(&socket);
+        {
+            let req = conn.request("test/hang", json!({}));
+            tokio::pin!(req);
+            tokio::select! {
+                _ = &mut req => panic!("request should stay pending"),
+                _ = req_seen_rx => {}
+            }
+        }
+        {
+            let p = conn.pending.lock().expect("lock poisoned");
+            assert!(p.closed.is_none(), "connection should still be open");
+            assert!(p.waiters.is_empty(), "cancelled waiter should be removed");
+        }
+        let _ = done_tx.send(());
+        drop(conn);
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn failed_write_removes_waiter() {
+        let socket = std::env::temp_dir().join(format!("agent-talk-{}.sock", uuid::Uuid::new_v4()));
+        let listener = tokio::net::UnixListener::bind(&socket).expect("bind socket");
+        let (done_tx, done_rx) = oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let _ws = mock_handshake(listener).await;
+            // Hold the WebSocket open without reading so a local sink close does not
+            // trigger a server close reply that would terminate the client reader task.
+            let _ = done_rx.await;
+        });
+
+        let conn = connect(&socket, None).await.expect("connect");
+        let _ = std::fs::remove_file(&socket);
+        conn.sink.lock().await.close().await.expect("close sink");
+
+        let e = conn
+            .request("test/write_fail", json!({}))
+            .await
+            .expect_err("write on closed sink fails");
+        assert_eq!(e.code, ErrorCode::Transport, "{}", e.message);
+        {
+            let p = conn.pending.lock().expect("lock poisoned");
+            assert!(p.closed.is_none(), "reader task should still be open");
+            assert!(
+                p.waiters.is_empty(),
+                "waiter should be removed after write error"
+            );
+        }
+        let _ = done_tx.send(());
+        drop(conn);
+        let _ = server.await;
     }
 }
