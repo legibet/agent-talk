@@ -743,7 +743,9 @@ impl Agent for Antigravity<'_> {
                 m.from = self.store.sender_by_turn(&h, &m.turn_id)?;
             }
         }
-        let raw = lines[cut.records.clone()].iter().map(|l| l.raw.clone());
+        let raw = lines[cut.records.clone()]
+            .iter()
+            .map(transcript::Entry::raw_value);
         Ok(cut.into_page(raw.collect()))
     }
 

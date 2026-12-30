@@ -7,6 +7,7 @@ use crate::agents::history::{first_line, tool_detail};
 use crate::agents::strip_provenance;
 use crate::model::{self, Caller, Error, Message, Phase, Result, Role, TurnStatus};
 use serde::Deserialize;
+use serde::de::IgnoredAny;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -102,6 +103,8 @@ struct Line {
     #[serde(rename = "type")]
     kind: String,
     #[serde(default, deserialize_with = "or_default")]
+    uuid: Option<String>,
+    #[serde(default, deserialize_with = "or_default")]
     subtype: Option<String>,
     #[serde(default, deserialize_with = "or_default")]
     parent_uuid: Option<String>,
@@ -149,6 +152,19 @@ struct Line {
     /// Set on the `[Request interrupted by user]` line.
     #[serde(default, deserialize_with = "or_default")]
     interrupted_message_id: Option<String>,
+    /// Set on an assistant line Claude wrote in place of a reply the API refused.
+    #[serde(default, deserialize_with = "or_default")]
+    is_api_error_message: bool,
+    #[serde(default)]
+    error: Value,
+    #[serde(default)]
+    api_error_status: Value,
+    /// `system/turn_duration`: duration of the turn in milliseconds.
+    #[serde(default, deserialize_with = "or_default")]
+    duration_ms: Option<i64>,
+    /// `system/turn_duration`: background agents still running when the turn ended.
+    #[serde(default, deserialize_with = "or_default")]
+    pending_background_agent_count: Option<i64>,
 }
 
 impl Line {
@@ -239,31 +255,39 @@ impl Line {
     }
 }
 
-/// A transcript line kept both raw (for `--raw` and tolerant id reads) and decoded
-/// (decoding is best-effort).
+/// A transcript line kept both raw (for `--raw`) and decoded (decoding is best-effort).
 pub struct Entry {
-    pub raw: Value,
+    raw: String,
     line: Option<Line>,
 }
 
 impl Entry {
     pub fn uuid(&self) -> Option<&str> {
-        self.raw["uuid"].as_str()
+        self.line.as_ref().and_then(|l| l.uuid.as_deref())
     }
 
     pub fn is_prompt(&self) -> bool {
         self.line.as_ref().is_some_and(Line::is_prompt)
+    }
+
+    /// The original JSON line, parsed lazily for `read --raw`.
+    pub fn raw_value(&self) -> Value {
+        serde_json::from_str(&self.raw).expect("transcript entry was validated as JSON on load")
     }
 }
 
 fn parse_entries(text: &str) -> Vec<Entry> {
     text.lines()
         .filter(|l| !l.trim().is_empty())
-        .filter_map(|l| match serde_json::from_str::<Value>(l) {
-            Ok(raw) => {
-                let line = Line::deserialize(&raw).ok();
-                Some(Entry { raw, line })
-            }
+        .filter_map(|l| match serde_json::from_str::<Line>(l) {
+            Ok(line) => Some(Entry {
+                raw: l.to_owned(),
+                line: Some(line),
+            }),
+            Err(e) if e.is_data() && serde_json::from_str::<IgnoredAny>(l).is_ok() => Some(Entry {
+                raw: l.to_owned(),
+                line: None,
+            }),
             // A line still being written; the next read sees it whole.
             Err(e) => {
                 tracing::debug!("skipping unparsable transcript line: {e}");
@@ -409,18 +433,17 @@ pub fn transcript_turn(
         TurnEnd::Interrupt(i) | TurnEnd::NextPrompt(i) => i,
         TurnEnd::ProcessGone => entries.len(),
     };
-    let assistants: Vec<(&Entry, &Line)> = (start..stop)
+    let assistants: Vec<&Line> = (start..stop)
         .filter(|i| branch.contains(i))
-        .filter_map(|i| Some((&entries[i], entries[i].line.as_ref()?)))
-        .filter(|(_, l)| l.kind == "assistant")
+        .filter_map(|i| entries[i].line.as_ref())
+        .filter(|l| l.kind == "assistant")
         .collect();
     // An assistant line Claude wrote in place of a reply the API refused.
-    let is_api_error = |e: &Entry| e.raw["isApiErrorMessage"] == true;
     let final_text = assistants
         .iter()
         .rev()
-        .filter(|(e, _)| !is_api_error(e))
-        .filter_map(|(_, l)| l.message.as_ref())
+        .filter(|l| !l.is_api_error_message)
+        .filter_map(|l| l.message.as_ref())
         .map(|m| m.text.as_str())
         .find(|t| !t.is_empty())
         .map(String::from);
@@ -428,18 +451,18 @@ pub fn transcript_turn(
     // `turn_duration` like any other (docs/agents/claude-code.md#sending-and-turn-end).
     let api_error = assistants
         .last()
-        .filter(|(e, _)| is_api_error(e))
-        .map(|(e, l)| {
+        .filter(|l| l.is_api_error_message)
+        .map(|l| {
             json!({
-                "type": e.raw["error"],
-                "status": e.raw["apiErrorStatus"],
+                "type": l.error,
+                "status": l.api_error_status,
                 "message": l.message.as_ref().map(|m| m.text.as_str()),
             })
         });
     // Without a marker, the last assistant line stopping on end_turn is the only hint.
     let by_stop_reason = if assistants
         .last()
-        .and_then(|(_, l)| l.message.as_ref())
+        .and_then(|l| l.message.as_ref())
         .and_then(|m| m.stop_reason.as_deref())
         == Some("end_turn")
     {
@@ -449,13 +472,14 @@ pub fn transcript_turn(
     };
     let (status, duration_ms, basis) = match end {
         TurnEnd::Duration(i) => {
-            let td = &entries[i].raw;
+            let td = entries[i].line.as_ref();
             (
                 TurnStatus::Completed,
-                td["durationMs"].as_i64(),
+                td.and_then(|l| l.duration_ms),
                 format!(
                     "transcript-derived, best effort: system/turn_duration after the prompt (pendingBackgroundAgentCount {}; claude agents status {})",
-                    td["pendingBackgroundAgentCount"].as_i64().unwrap_or(0),
+                    td.and_then(|l| l.pending_background_agent_count)
+                        .unwrap_or(0),
                     agent_status.unwrap_or("not listed")
                 ),
             )
@@ -1175,5 +1199,31 @@ mod tests {
         assert_eq!(slug("/Users/me/项目/😀x"), "-Users-me------x");
         let long = format!("/Users/me/{}/x", "é".repeat(195));
         assert_eq!(slug(&long), format!("-Users-me-{}-37awmp", "-".repeat(190)));
+    }
+
+    #[test]
+    fn unparsable_lines_skipped_and_raw_value_lazy() {
+        let text = [
+            USER_LINE,
+            r#"{"type":"user","truncated"#,
+            r#"{"note":"valid json without type"}"#,
+            r#"{"type":"system","subtype":"turn_duration","uuid":"td1","parentUuid":"fd2165bd-f040-4bc7-95d7-79241d222fbb","durationMs":"bad","pendingBackgroundAgentCount":[1]}"#,
+        ]
+        .join("\n");
+        let entries = parse_entries(&text);
+        assert_eq!(entries.len(), 3);
+        assert_eq!(
+            entries[0].uuid(),
+            Some("fd2165bd-f040-4bc7-95d7-79241d222fbb")
+        );
+        assert!(entries[1].line.is_none());
+        assert_eq!(
+            entries[1].raw_value(),
+            json!({"note": "valid json without type"})
+        );
+        let td = entries[2].line.as_ref().unwrap();
+        assert!(td.is_turn_duration());
+        assert_eq!(td.duration_ms, None);
+        assert_eq!(td.pending_background_agent_count, None);
     }
 }

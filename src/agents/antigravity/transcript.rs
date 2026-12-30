@@ -55,7 +55,7 @@ impl Default for ToolCalls {
 
 impl<'de> Deserialize<'de> for ToolCalls {
     fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
-        Ok(match read_entries(Value::deserialize(d)?) {
+        Ok(match read_entries(d)? {
             (calls, true) => ToolCalls::Known(calls),
             (calls, false) => ToolCalls::Unknown(calls),
         })
@@ -116,18 +116,24 @@ impl Step {
 
 /// A transcript line kept both raw (for `--raw`) and decoded (decoding is best-effort).
 pub struct Entry {
-    pub raw: Value,
+    raw: String,
     /// `None` for a line that is not a step object.
     step: Option<Step>,
+}
+
+impl Entry {
+    /// The original line as JSON, parsed lazily for `read --raw`.
+    pub fn raw_value(&self) -> Value {
+        serde_json::from_str(&self.raw).unwrap_or_else(|_| json!({"unparsed": self.raw}))
+    }
 }
 
 pub fn parse_entries(text: &str) -> Vec<Entry> {
     text.lines()
         .filter(|l| !l.trim().is_empty())
-        .map(|l| {
-            let raw: Value = serde_json::from_str(l).unwrap_or_else(|_| json!({"unparsed": l}));
-            let step = Step::deserialize(&raw).ok();
-            Entry { raw, step }
+        .map(|l| Entry {
+            step: serde_json::from_str::<Step>(l).ok(),
+            raw: l.to_owned(),
         })
         .collect()
 }
@@ -572,5 +578,22 @@ mod tests {
         assert_eq!(preview(&path), (true, None));
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(preview(&path), (false, None));
+    }
+
+    #[test]
+    fn unparsable_line_materializes_unparsed_raw_value() {
+        let text = format!("{}\nnot-json-line\n", CHAT.lines().next().unwrap());
+        let entries = parse_entries(&text);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].raw_value()["type"], "USER_INPUT");
+        assert_eq!(entries[1].raw_value(), json!({"unparsed": "not-json-line"}));
+
+        // ToolCalls decodes identically from &Value as from &str.
+        let val: Value = serde_json::from_str(
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"run_command","args":{}},42],"content":"OK"}"#,
+        )
+        .unwrap();
+        let step = Step::deserialize(&val).unwrap();
+        assert!(matches!(step.tool_calls, ToolCalls::Unknown(ref c) if c.len() == 1));
     }
 }

@@ -812,7 +812,9 @@ impl Agent for Claude<'_> {
             }
         }
         // Every line in the span, orphaned branches and sub-agent lines included.
-        let raw = entries[cut.records.clone()].iter().map(|e| e.raw.clone());
+        let raw = entries[cut.records.clone()]
+            .iter()
+            .map(transcript::Entry::raw_value);
         Ok(cut.into_page(raw.collect()))
     }
 
