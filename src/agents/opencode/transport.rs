@@ -618,6 +618,31 @@ impl Events {
     }
 }
 
+/// Whether `raw` is an `http` URL pointing at a loopback host (`localhost`, `127.0.0.0/8`,
+/// or `[::1]`). The OpenCode service listens on localhost (docs/agents/opencode.md#interface),
+/// so other URLs are rejected before sending Basic Auth credentials.
+fn is_loopback_http_url(raw: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(raw) else {
+        return false;
+    };
+    if url.scheme() != "http" {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let unbracketed = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    unbracketed
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
 /// Read the registration and check it against the live service (`/api/info` pid).
 pub async fn connect(registration: &Path) -> Result<Service> {
     let raw = tokio::fs::read_to_string(registration).await.map_err(|e| {
@@ -635,8 +660,23 @@ pub async fn connect(registration: &Path) -> Result<Service> {
             format!("unreadable registration {}: {e}", registration.display()),
         )
     })?;
+    if !is_loopback_http_url(&reg.url) {
+        return Err(Error::new(
+            ErrorCode::NoDaemon,
+            format!(
+                "invalid OpenCode service URL {} in {}: expected an http loopback address",
+                reg.url,
+                registration.display()
+            ),
+        ));
+    }
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| Error::transport("opencode service", e))?;
     let svc = Service {
-        http: reqwest::Client::new(),
+        http,
         url: reg.url.trim_end_matches('/').to_string(),
         password: reg.password,
         registration: registration.to_path_buf(),
@@ -680,6 +720,231 @@ pub async fn connect(registration: &Path) -> Result<Service> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::OsString;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    /// Restores modified environment variables when dropped.
+    struct EnvGuard {
+        saved: Vec<(&'static str, Option<OsString>)>,
+    }
+
+    impl EnvGuard {
+        fn set(updates: &[(&'static str, Option<&str>)]) -> Self {
+            let mut saved = Vec::with_capacity(updates.len());
+            for &(key, value) in updates {
+                saved.push((key, std::env::var_os(key)));
+                match value {
+                    Some(v) => {
+                        // SAFETY: Only this test mutates proxy environment variables in the
+                        // test process, and `EnvGuard::drop` restores every changed variable.
+                        unsafe {
+                            std::env::set_var(key, v);
+                        }
+                    }
+                    None => {
+                        // SAFETY: Only this test mutates proxy environment variables in the
+                        // test process, and `EnvGuard::drop` restores every changed variable.
+                        unsafe {
+                            std::env::remove_var(key);
+                        }
+                    }
+                }
+            }
+            Self { saved }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for (key, value) in self.saved.drain(..).rev() {
+                match value {
+                    Some(v) => {
+                        // SAFETY: Restoring the original value saved by `EnvGuard::set`.
+                        unsafe {
+                            std::env::set_var(key, v);
+                        }
+                    }
+                    None => {
+                        // SAFETY: Removing a variable that was unset before `EnvGuard::set`.
+                        unsafe {
+                            std::env::remove_var(key);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    async fn serve_once(listener: TcpListener, response: String, hits: Arc<AtomicUsize>) {
+        if let Ok((mut stream, _)) = listener.accept().await {
+            hits.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0_u8; 4096];
+            let _ = stream.read(&mut buf).await;
+            let _ = stream.write_all(response.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        }
+    }
+
+    fn write_registration(url: &str, pid: u32) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "agent-talk-opencode-reg-{}.json",
+            uuid::Uuid::new_v4()
+        ));
+        let body = json!({
+            "url": url,
+            "pid": pid,
+            "version": "1.0.0",
+            "password": "secret-password",
+        });
+        std::fs::write(&path, body.to_string()).unwrap();
+        path
+    }
+
+    #[test]
+    fn loopback_http_url_validation() {
+        for valid in [
+            "http://localhost:4096",
+            "http://LOCALHOST:4096/",
+            "http://127.0.0.1:4096",
+            "http://127.0.0.1:4096/",
+            "http://127.0.0.2:4096",
+            "http://[::1]:4096",
+            "http://[::1]:4096/",
+        ] {
+            assert!(is_loopback_http_url(valid), "expected valid: {valid}");
+        }
+        for invalid in [
+            "https://127.0.0.1:4096",
+            "https://localhost:4096",
+            "http://0.0.0.0:4096",
+            "http://[::]:4096",
+            "http://192.168.1.10:4096",
+            "http://example.com:4096",
+            "http://localhost.example.com:4096",
+            "file:///tmp/service.json",
+            "not a url",
+            "",
+        ] {
+            assert!(
+                !is_loopback_http_url(invalid),
+                "expected invalid: {invalid}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn connect_rejects_non_loopback_urls() {
+        for bad_url in [
+            "https://127.0.0.1:4096",
+            "http://0.0.0.0:4096",
+            "http://example.com:4096",
+            "not-a-url",
+        ] {
+            let reg_path = write_registration(bad_url, std::process::id());
+            let err = connect(&reg_path).await.err().unwrap();
+            let _ = std::fs::remove_file(&reg_path);
+            assert_eq!(err.code, ErrorCode::NoDaemon, "for url {bad_url}");
+            assert!(
+                err.message.contains(bad_url),
+                "expected URL in error message: {}",
+                err.message
+            );
+            assert!(
+                err.message.contains(&reg_path.display().to_string()),
+                "expected registration path in error message: {}",
+                err.message
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn connect_bypasses_http_proxy() {
+        let pid = std::process::id();
+        let service_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let service_addr = service_listener.local_addr().unwrap();
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+
+        let service_hits = Arc::new(AtomicUsize::new(0));
+        let proxy_hits = Arc::new(AtomicUsize::new(0));
+
+        let info_body = json!({"pid": pid, "version": "2.4.3"}).to_string();
+        let service_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{info_body}",
+            info_body.len()
+        );
+        let service_task = tokio::spawn(serve_once(
+            service_listener,
+            service_resp,
+            Arc::clone(&service_hits),
+        ));
+        let proxy_task = tokio::spawn(serve_once(
+            proxy_listener,
+            "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
+            Arc::clone(&proxy_hits),
+        ));
+
+        let proxy_url = format!("http://{proxy_addr}");
+        let _env = EnvGuard::set(&[
+            ("HTTP_PROXY", Some(proxy_url.as_str())),
+            ("http_proxy", Some(proxy_url.as_str())),
+            ("NO_PROXY", None),
+            ("no_proxy", None),
+        ]);
+
+        let reg_path = write_registration(&format!("http://{service_addr}/"), pid);
+        let svc = connect(&reg_path).await.unwrap();
+        let _ = std::fs::remove_file(&reg_path);
+
+        service_task.await.unwrap();
+        proxy_task.abort();
+
+        assert_eq!(svc.url, format!("http://{service_addr}"));
+        assert_eq!(svc.pid, pid);
+        assert_eq!(svc.version, "2.4.3");
+        assert_eq!(service_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(proxy_hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn connect_rejects_redirect() {
+        let pid = std::process::id();
+        let redirect_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redirect_addr = redirect_listener.local_addr().unwrap();
+        let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+
+        let redirect_hits = Arc::new(AtomicUsize::new(0));
+        let target_hits = Arc::new(AtomicUsize::new(0));
+
+        let redirect_resp = format!(
+            "HTTP/1.1 302 Found\r\nLocation: http://{target_addr}/api/info\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        let redirect_task = tokio::spawn(serve_once(
+            redirect_listener,
+            redirect_resp,
+            Arc::clone(&redirect_hits),
+        ));
+        let target_task = tokio::spawn(serve_once(
+            target_listener,
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".into(),
+            Arc::clone(&target_hits),
+        ));
+
+        let reg_path = write_registration(&format!("http://{redirect_addr}"), pid);
+        let err = connect(&reg_path).await.err().unwrap();
+        let _ = std::fs::remove_file(&reg_path);
+
+        redirect_task.await.unwrap();
+        target_task.abort();
+
+        assert_eq!(err.code, ErrorCode::Transport);
+        assert_eq!(redirect_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(target_hits.load(Ordering::SeqCst), 0);
+    }
 
     #[tokio::test]
     async fn sse_frames_are_split_on_blank_lines() {
